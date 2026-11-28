@@ -64,6 +64,51 @@ final class FinancialOutstandingPeriodEvidence
     }
 
 
+    /** Read one outstanding transit source in the current open writer gate.
+     * No user-supplied amount, identity or source digest is accepted.
+     */
+    public function prospectiveTransitCarry(int $transferId, DateTimeImmutable $now): array
+    {
+        $context = FinancialWriteGate::currentContext();
+        $today = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        if ($transferId <= 0 || $context['scope'] !== 'water' || $context['effective_on'] !== $today
+            || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+            throw new DomainException('carry_transit_requires_current_gate');
+        }
+        $this->checkedPeriods = [];
+        $period = DB::table('financial_periods')->where('id', $context['period_id'])
+            ->where('scope_key', 'water')->lockForUpdate()->sole();
+        $transfer = DB::table('treasury_transfers')->where('id', $transferId)->lockForUpdate()->first();
+        if (! $transfer || $transfer->dispatched_on > $today
+            || DB::table('treasury_transfer_receipts')->where('treasury_transfer_id', $transferId)->lockForUpdate()->first()) {
+            throw new DomainException('carry_transit_not_outstanding');
+        }
+        $dispatch = DB::table('treasury_postings')->where('treasury_transfer_id', $transferId)->lockForUpdate()->first();
+        if (! $dispatch) throw new DomainException('transit_dispatch_missing');
+        $leg = $this->transfers->leg((int) $dispatch->id);
+        $hash = $this->registered($dispatch, $leg);
+        $operation = DB::table('financial_posting_events as e')
+            ->join('financial_posting_operations as o', 'o.operation_uuid', '=', 'e.operation_uuid')
+            ->where('e.scope_key', 'water')->where('e.source_type', $leg['source_type'])
+            ->where('e.source_id', $leg['source_id'])->where('e.leg', $leg['leg'])
+            ->select('o.recorded_at_utc')->lockForUpdate()->sole();
+        if (new DateTimeImmutable($operation->recorded_at_utc, new DateTimeZone('UTC')) > $now) {
+            throw new DomainException('carry_transit_source_not_yet_recorded');
+        }
+        $amount = SignedMinor::parseUnsigned($transfer->amount_minor);
+        $opening = $transfer->dispatched_on < $period->start_on ? $amount : 0;
+        // Match the exact period-end row representation if nothing changes.
+        $row = ['transfer_id' => $transferId, 'from_account_id' => (int) $transfer->from_account_id,
+            'to_account_id' => (int) $transfer->to_account_id, 'sender_id' => (int) $transfer->dispatched_by,
+            'opening_minor' => $opening, 'dispatched_minor' => $opening === 0 ? $amount : 0,
+            'received_minor' => 0, 'closing_minor' => $amount, 'dispatch_hash' => $hash,
+            'receipt_hash' => null, 'dispatch_posting_id' => (int) $dispatch->id, 'receipt_posting_id' => null];
+        return ['row' => 'transit:'.$transferId, 'amount_minor' => $amount,
+            'source_identity' => ['sender_user_id' => $row['sender_id'], 'from_account_id' => $row['from_account_id'],
+                'to_account_id' => $row['to_account_id']],
+            'source_hash' => hash('sha256', json_encode($row, JSON_THROW_ON_ERROR))];
+    }
+
     /**
      * Enumerate positive outstanding balances from registered cutoff sources.
      * Source identities are typed: a subscriber or treasury account is not
