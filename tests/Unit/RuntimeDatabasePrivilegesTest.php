@@ -98,7 +98,13 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         self::assertTrue($service->evaluateAppendOnlyIsolation('water_test', $safe)['accepted']);
         foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
             'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings', 'cash_handovers',
-            'treasury_transfer_receipts', 'custody_shortage_recoveries'] as $table) {
+            'treasury_transfer_receipts', 'custody_shortage_recoveries',
+            'treasury_held_cash_liabilities', 'treasury_held_cash_assignments',
+            'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
+            'treasury_held_cash_payouts', 'treasury_held_cash_credits',
+            'held_cash_release_proposals', 'held_cash_release_withdrawals',
+            'held_cash_release_journal', 'held_cash_shadow_reinstatements',
+            'payment_refunds', 'payment_account_transfers'] as $table) {
             foreach (['UPDATE', 'DELETE'] as $privilege) {
                 $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
                 $result = $service->evaluateAppendOnlyIsolation('water_test', [...$safe, $grant]);
