@@ -87,10 +87,12 @@ final class FinancialCloseEvidenceDiagnostic
         $subscriberCutoff = $ended ? app(FinancialSubscriberPeriodEvidence::class)->inspect($periodId) : null;
         $predecessor = $ended ? $this->continuity->predecessor($periodId) : null;
         $continuity = null;
+        $journalState = null;
         if ($period->state === 'CLOSED' || $period->state === 'FROZEN') {
             $state = app(FinancialCloseJournalReader::class)->inspect('water', $periodId)['state'];
             if ($state['state'] === 'CLOSED' || is_array($state['attempt']['prepared'] ?? null)) {
                 $continuity = $this->continuity->inspect($periodId);
+                $journalState = $state;
             }
         }
         $blockers = ['complete_writer_coverage_unverified', 'independent_opening_source_unverified',
@@ -139,12 +141,18 @@ final class FinancialCloseEvidenceDiagnostic
         if ($candidateRows !== null && ! $candidateRows['matched']) $blockers[] = 'candidate_snapshot_rows_unmatched';
         $recoverable = $ended ? $outstanding['recoverable_recognition'] : null;
         if ($recoverable !== null && ! $recoverable['recoverable_balance_verified']) $blockers[] = 'recoverable_recognition_unverified';
-        sort($blockers, SORT_STRING);
         $manifest = $ended ? $this->cutoffManifest($period, $cashEvidence,
             $settlement['bank_period_evidence'], $subscriberCutoff, $outstanding, $claims, $source, $movement, $accountMovements, $heldMovements, $physicalMovements, $settlement) : null;
+        $snapshotComparison = $ended && $journalState !== null
+            ? app(FinancialCloseSnapshotComparison::class)->inspect($journalState, $candidateRows, $manifest['manifest_hash']) : null;
+        if ($snapshotComparison !== null && (! $snapshotComparison['snapshot_rows_matched'] || ! $snapshotComparison['manifest_matched'])) {
+            $blockers[] = 'stored_snapshot_source_mismatch';
+        }
+        sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
-        $readiness = ['format_version' => 7, 'scope' => 'water', 'period_id' => $periodId,
+        $readiness = ['format_version' => 8, 'scope' => 'water', 'period_id' => $periodId,
+            'stored_snapshot_comparison_hash' => $snapshotComparison === null ? null : hash('sha256', json_encode($snapshotComparison, JSON_THROW_ON_ERROR)),
             'candidate_snapshot_rows_hash' => $candidateRows === null ? null : hash('sha256', json_encode($candidateRows, JSON_THROW_ON_ERROR)),
             'predecessor_evidence_hash' => $predecessor === null ? null : hash('sha256', json_encode($predecessor, JSON_THROW_ON_ERROR)),
             'predecessor_journal_verified' => $predecessor['predecessor_journal_verified'] ?? false,
@@ -170,6 +178,7 @@ final class FinancialCloseEvidenceDiagnostic
             'collection_period_evidence' => $claims,
             'predecessor_opening_reconciliation' => $predecessorOpenings,
             'candidate_snapshot_rows' => $candidateRows,
+            'stored_snapshot_comparison' => $snapshotComparison,
             'cutoff_account_movements' => $accountMovements, 'cutoff_held_movements' => $heldMovements, 'cutoff_physical_movements' => $physicalMovements, 'cutoff_evidence_manifest' => $manifest, 'readiness_inventory' => $readiness, 'blockers' => $blockers, 'source_coverage_verified' => false,
             'period_end_balances_verified' => false, 'closure_authorized' => false];
     }

@@ -10401,7 +10401,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         unset($manifest['manifest_hash']);
         $this->assertSame(hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR)), $hash);
         $readiness = $report['readiness_inventory'];
-        $this->assertSame(7, $readiness['format_version']);
+        $this->assertSame(8, $readiness['format_version']);
+        $this->assertNull($readiness['stored_snapshot_comparison_hash']);
         $candidate = $report['candidate_snapshot_rows'];
         $this->assertTrue($candidate['matched'], json_encode($candidate));
         $this->assertFalse($candidate['closure_authorized']);
@@ -10797,6 +10798,15 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
                     'opening' => 0, 'movement' => $row['available_minor'], 'closing' => $row['available_minor'],
                     'allocated' => $row['allocated_minor'], 'surplus' => $row['unallocated_minor'], 'source_hash' => $row['source_hash']],
             ], 'carries' => []];
+        $expectedRows = $snapshot['rows'];
+        if ($zero !== null) {
+            $zeroRow = $before['rows'][1];
+            $expectedRows[] = ['sector' => 'subscriber', 'key' => (string) $zero->id,
+                'opening' => 0, 'movement' => 0, 'closing' => 0, 'source_hash' => $zeroRow['source_hash']];
+            $expectedRows[] = ['sector' => 'allocation', 'key' => (string) $zero->id,
+                'opening' => 0, 'movement' => 0, 'closing' => 0, 'allocated' => 0, 'surplus' => 0,
+                'source_hash' => $zeroRow['source_hash']];
+        }
         // A self-consistent journal hash is not evidence that its source
         // rows were complete or correct. Persist intentionally wrong fixtures
         // through the same coordinator to exercise that distinction.
@@ -10840,6 +10850,25 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame('CLOSED', $closed['state']);
         $this->assertDatabaseCount('financial_close_commands', 3);
         $this->assertDatabaseCount('financial_period_closures', 1);
+        $savedState = DB::transaction(fn () => app(\App\Services\FinancialCloseJournalReader::class)->inspect('water', $nov)['state']);
+        $comparison = app(\App\Services\FinancialCloseSnapshotComparison::class);
+        $candidate = ['matched' => true, 'rows' => $expectedRows];
+        $check = $comparison->inspect($savedState, $candidate, $manifest);
+        $this->assertTrue($check['manifest_matched']);
+        $this->assertSame($variant === 'matching', $check['snapshot_rows_matched'], json_encode($check));
+        $this->assertFalse($check['closure_authorized']);
+        if ($variant === 'matching') {
+            $this->assertCount(2, $check['matched_rows']);
+            $wrongSource = $candidate;
+            $wrongSource['rows'][0]['source_hash'] = str_repeat('b', 64);
+            $wrong = $comparison->inspect($savedState, $wrongSource, $manifest);
+            $this->assertFalse($wrong['snapshot_rows_matched']);
+            $this->assertSame([['code' => 'snapshot_comparison_row_mismatch', 'row' => 'subscriber:'.$subscriber->id,
+                'fields' => ['source_hash']]], $wrong['issues']);
+            $wrongManifest = $comparison->inspect($savedState, $candidate, str_repeat('c', 64));
+            $this->assertTrue($wrongManifest['snapshot_rows_matched']);
+            $this->assertFalse($wrongManifest['manifest_matched']);
+        }
         $predecessor = DB::transaction(fn () => app(\App\Services\FinancialOpeningContinuityDiagnostic::class)->predecessor($dec));
         $this->assertTrue($predecessor['predecessor_journal_verified']);
         $this->assertSame($closed['closure']['hash'], $predecessor['predecessor_hash']);
