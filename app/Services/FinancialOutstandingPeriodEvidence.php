@@ -23,6 +23,7 @@ use Illuminate\Support\Facades\DB;
 final class FinancialOutstandingPeriodEvidence
 {
     private array $checkedPeriods = [];
+    private ?DateTimeImmutable $prospectiveAt = null;
 
     public function __construct(private FinancialPostingRegistry $registry,
         private TreasuryTransferEvidence $transfers,
@@ -106,6 +107,66 @@ final class FinancialOutstandingPeriodEvidence
         return ['row' => 'transit:'.$transferId, 'amount_minor' => $amount,
             'source_identity' => ['sender_user_id' => $row['sender_id'], 'from_account_id' => $row['from_account_id'],
                 'to_account_id' => $row['to_account_id']],
+            'source_hash' => hash('sha256', json_encode($row, JSON_THROW_ON_ERROR))];
+    }
+
+
+    /** Bounded prospective custody evidence: independently counted, variance-free
+     * physical cash only. Exceptional surplus/shortage dispositions are not
+     * implicitly certified. Reconstruct the same row as the cutoff diagnostic.
+     */
+    public function prospectiveCustodyCarry(int $sessionId, DateTimeImmutable $now): array
+    {
+        $context = FinancialWriteGate::currentContext();
+        $local = $now->setTimezone(new DateTimeZone('Asia/Aden'));
+        $today = $local->format('Y-m-d');
+        if ($sessionId <= 0 || $context['scope'] !== 'water' || $context['effective_on'] !== $today
+            || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+            throw new DomainException('carry_custody_requires_current_gate');
+        }
+        $period = DB::table('financial_periods')->where('id', $context['period_id'])
+            ->where('scope_key', 'water')->lockForUpdate()->sole();
+        $session = CashSession::query()->lockForUpdate()->find($sessionId);
+        if (! $session || ! $session->isApproved() || $session->settlement_basis !== 'physical_cash'
+            || ! $session->getRawOriginal('approved_at')) {
+            throw new DomainException('carry_custody_not_outstanding');
+        }
+        $approved = new DateTimeImmutable($session->getRawOriginal('approved_at'), new DateTimeZone('UTC'));
+        if ($approved > $now || $session->session_date->toDateString() > $today) {
+            throw new DomainException('carry_custody_not_yet_recorded');
+        }
+        if (Cash::stored($session->getRawOriginal('variance_amount'), $session->getConnection()->getDriverName(),
+                signed: true) !== 0) {
+            throw new DomainException('carry_custody_variance_requires_proof');
+        }
+        $audit = AuditEvent::query()->where('event', 'cash_session.approved')->where('entity_type', CashSession::class)
+            ->where('entity_id', (string) $sessionId)->lockForUpdate()->get();
+        if ($audit->count() !== 1 || new DateTimeImmutable($audit[0]->getRawOriginal('occurred_at'), new DateTimeZone('UTC')) > $now) {
+            throw new DomainException('carry_custody_not_yet_recorded');
+        }
+        // Reject future handovers rather than silently ignoring inconsistent
+        // current source state. Same-day registry recording is checked below.
+        foreach (CashHandover::query()->where('cash_session_id', $sessionId)->lockForUpdate()->get() as $handover) {
+            if ($handover->received_on->toDateString() > $today) {
+                throw new DomainException('carry_custody_not_yet_recorded');
+            }
+        }
+        $this->checkedPeriods = [];
+        $this->prospectiveAt = $now;
+        try {
+            $section = $this->custody($period->start_on, $local->modify('+1 day')->format('Y-m-d'), $sessionId);
+        } finally {
+            $this->prospectiveAt = null;
+        }
+        if (! $section['recorded_rollforward_verified']) {
+            throw new DomainException($section['issues'][0]['code']);
+        }
+        $row = $section['rows'][0] ?? null;
+        if ($row === null || $row['closing_minor'] <= 0) {
+            throw new DomainException('carry_custody_not_outstanding');
+        }
+        return ['row' => 'custody:'.$sessionId, 'amount_minor' => $row['closing_minor'],
+            'source_identity' => ['collector_user_id' => $row['collector_id']],
             'source_hash' => hash('sha256', json_encode($row, JSON_THROW_ON_ERROR))];
     }
 
@@ -366,6 +427,10 @@ final class FinancialOutstandingPeriodEvidence
             // original physical custody/transit cutoff. Explicit review needed.
             throw new DomainException('outstanding_source_recorded_after_cutoff');
         }
+        if ($this->prospectiveAt !== null
+            && new DateTimeImmutable($event->recorded_at_utc, new DateTimeZone('UTC')) > $this->prospectiveAt) {
+            throw new DomainException('carry_custody_not_yet_recorded');
+        }
         if (! isset($this->checkedPeriods[$id])) {
             $this->registry->verifyPeriod('water', $id);
             $this->checkedPeriods[$id] = true;
@@ -411,14 +476,16 @@ final class FinancialOutstandingPeriodEvidence
         return $this->section($rows, $issues);
     }
 
-    private function custody(string $start, string $next): array
+    private function custody(string $start, string $next, ?int $sessionId = null): array
     {
         $rows = $issues = [];
         $zone = new DateTimeZone('Asia/Aden');
         $utc = new DateTimeZone('UTC');
         $from = (new DateTimeImmutable($start, $zone))->setTimezone($utc)->format('Y-m-d H:i:s');
         $until = (new DateTimeImmutable($next, $zone))->setTimezone($utc)->format('Y-m-d H:i:s');
-        foreach (CashSession::query()->where('session_date', '<', $next)->orderBy('id')->lockForUpdate()->get() as $session) {
+        foreach (CashSession::query()->where('session_date', '<', $next)
+            ->when($sessionId !== null, fn ($query) => $query->where('id', $sessionId))
+            ->orderBy('id')->lockForUpdate()->get() as $session) {
             $id = (int) $session->id;
             $driver = $session->getConnection()->getDriverName();
             $handovers = CashHandover::query()->where('cash_session_id', $id)->orderBy('id')->lockForUpdate()->get();
