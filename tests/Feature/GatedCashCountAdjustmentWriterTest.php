@@ -10480,7 +10480,20 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         unset($manifest['manifest_hash']);
         $this->assertSame(hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR)), $hash);
         $readiness = $report['readiness_inventory'];
-        $this->assertSame(9, $readiness['format_version']);
+        $this->assertSame(10, $readiness['format_version']);
+        $carryTermsEvidence = $report['carry_terms_evidence'];
+        $this->assertTrue($carryTermsEvidence['recorded_documents_matched'], json_encode($carryTermsEvidence));
+        $this->assertTrue($readiness['carry_terms_recorded_matched']);
+        $this->assertSame([], $carryTermsEvidence['issues']);
+        $this->assertCount(3, $carryTermsEvidence['rows']);
+        $this->assertCount(3, $carryTermsEvidence['candidate_carries']);
+        $this->assertSame(hash('sha256', json_encode($carryTermsEvidence, JSON_THROW_ON_ERROR)), $readiness['carry_terms_evidence_hash']);
+        $this->assertNull($readiness['stored_carry_terms_hash']);
+        $this->assertFalse($carryTermsEvidence['external_documents_verified']);
+        $this->assertFalse($carryTermsEvidence['actor_authority_verified']);
+        $this->assertFalse($carryTermsEvidence['carry_evidence_verified']);
+        $this->assertFalse($carryTermsEvidence['closure_authorized']);
+        $this->assertNotContains('carry_terms_documents_unmatched', $report['blockers']);
         $this->assertNull($readiness['stored_carry_comparison_hash']);
         $this->assertNull($report['stored_carry_comparison']);
         $this->assertNull($readiness['stored_snapshot_comparison_hash']);
@@ -10690,17 +10703,9 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertDatabaseCount('financial_period_closures', 0);
         $this->assertSame($report, $diagnostic->inspect($reviewer, $period, $now));
 
-        // Exercise persisted journal normalization with all seven source-derived
-        // sectors. This adapter and carry metadata are disposable QA fixtures;
-        // neither independent carry rights nor production proof are certified.
-        $carries = [];
-        foreach ($candidate['rows'] as $item) {
-            if (in_array($item['sector'], ['custody', 'liability', 'transit'], true) && $item['closing'] > 0) {
-                $carries[] = ['id' => 'qa-carry-'.count($carries), 'sector' => $item['sector'],
-                    'row_key' => $item['key'], 'amount' => $item['closing'], 'owner' => (int) $reviewer->id,
-                    'due_on' => '2026-12-01', 'evidence_hash' => $item['source_hash']];
-            }
-        }
+        // Exercise actual persisted carry candidates in a disposable QA close.
+        // The proof adapter and external document attestations remain fixtures.
+        $carries = $carryTermsEvidence['candidate_carries'];
         $snapshot = ['manifest_hash' => $hash,
             'coverage' => array_fill_keys(['allocation', 'bank', 'cash', 'custody', 'liability', 'recoverable', 'subscriber', 'transit'], true),
             'rows' => $candidate['rows'], 'carries' => $carries];
@@ -10730,6 +10735,11 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $frozen = $comparison->inspect($read(), $candidate, $hash);
         $this->assertTrue($frozen['snapshot_rows_matched'], json_encode($frozen));
         $this->assertTrue($frozen['manifest_matched']);
+        $frozenTerms = $comparison->inspectCarryTerms($read(), $carryTermsEvidence);
+        $this->assertTrue($frozenTerms['recorded_terms_matched'], json_encode($frozenTerms));
+        $this->assertSame(array_keys($expectedCarryRows), $frozenTerms['matched_rows']);
+        $this->assertFalse($frozenTerms['closure_authorized']);
+        $this->assertFalse($frozenTerms['carry_evidence_verified']);
         $frozenCarries = $comparison->inspectCarries($read(), $carryInventory);
         $this->assertTrue($frozenCarries['recorded_amounts_matched'], json_encode($frozenCarries));
         $this->assertSame(array_keys($expectedCarryRows), $frozenCarries['matched_rows']);
@@ -10749,6 +10759,27 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $check = $comparison->inspect($stored, $candidate, $hash);
         $this->assertSame($frozen, $check);
         $this->assertSame($frozenCarries, $comparison->inspectCarries($stored, $carryInventory));
+        $this->assertSame($frozenTerms, $comparison->inspectCarryTerms($stored, $carryTermsEvidence));
+        foreach (['owner', 'due_on', 'evidence_hash'] as $field) {
+            $wrongTerms = $carryTermsEvidence;
+            $item = &$wrongTerms['candidate_carries'][0];
+            $key = $item['sector'].':'.$item['row_key'];
+            $item[$field] = match ($field) {
+                'owner' => $item[$field] + 1,
+                'due_on' => '2026-12-04',
+                'evidence_hash' => str_repeat('f', 64),
+            };
+            unset($item);
+            $mismatch = $comparison->inspectCarryTerms($stored, $wrongTerms);
+            $this->assertFalse($mismatch['recorded_terms_matched']);
+            $this->assertSame([['code' => 'stored_carry_terms_mismatch', 'row' => $key,
+                'fields' => [$field]]], $mismatch['issues']);
+        }
+        $incomplete = $carryInventory;
+        $incomplete['rows'][0]['amount_minor']++;
+        $mismatch = DB::transaction(fn () => app(\App\Services\FinancialCarryTermsEvidence::class)->inspect($period, $incomplete));
+        $this->assertFalse($mismatch['recorded_documents_matched']);
+        $this->assertSame([['code' => 'carry_terms_source_changed', 'row' => $incomplete['rows'][0]['row']]], $mismatch['issues']);
         // Mutate only independent diagnostic inputs, never the immutable journal.
         $wrongCarry = $carryInventory;
         $wrongCarry['rows'][0]['amount_minor']++;
