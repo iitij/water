@@ -94,6 +94,16 @@ final class FinancialClosePrivilegeIntent
                 || ($action === 'approve' && $command['snapshot_hash'] !== ($state['attempt']['prepared']['hash'] ?? null)))) {
                 throw new DomainException('close_privilege_intent_attempt_mismatch');
             }
+            if ($action === 'prepare' && ($state['attempt']['prepared'] ?? null) !== null) {
+                throw new DomainException('close_privilege_intent_already_prepared');
+            }
+            if ($action === 'approve') {
+                $prepared = $state['attempt']['prepared'] ?? null;
+                if (! is_array($prepared)) throw new DomainException('close_privilege_intent_not_prepared');
+                if ((int) $actor->id === $state['attempt']['requester'] || (int) $actor->id === $prepared['actor']) {
+                    throw new DomainException('self_approval');
+                }
+            }
             // The manifest covers source inventories; bind the exact assembled
             // snapshot as well, including balances and carry terms. This remains
             // diagnostic evidence, not authority to freeze or close.
@@ -102,6 +112,19 @@ final class FinancialClosePrivilegeIntent
                 || ! is_string($candidate['candidate_hash'] ?? null)
                 || ! preg_match('/\\A[0-9a-f]{64}\\z/', $candidate['candidate_hash'])) {
                 throw new DomainException('close_privilege_intent_snapshot_unverified');
+            }
+            if ($action === 'approve') {
+                // The command hash alone identifies the saved snapshot, not
+                // whether the independently recomputed sources still agree.
+                if (($report['stored_snapshot_comparison']['snapshot_rows_matched'] ?? false) !== true
+                    || ($report['stored_snapshot_comparison']['manifest_matched'] ?? false) !== true
+                    || ($report['stored_carry_comparison']['recorded_amounts_matched'] ?? false) !== true
+                    || ($report['stored_carry_terms_comparison']['recorded_terms_matched'] ?? false) !== true
+                    || ($report['snapshot_continuity']['adjacent_snapshots_match'] ?? false) !== true
+                    || (($report['snapshot_continuity']['carry_snapshots_unchanged'] ?? false) !== true
+                        && ($report['snapshot_continuity']['recorded_carry_transitions_matched'] ?? false) !== true)) {
+                    throw new DomainException('close_privilege_intent_prepared_snapshot_mismatch');
+                }
             }
             $intent = ['scope' => 'water', 'period_id' => $periodId, 'month' => $period->month,
                 'action' => $action, 'actor' => (int) $actor->id, 'command' => $command,
