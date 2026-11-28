@@ -113,6 +113,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             }
         }
         foreach (["GRANT DELETE ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'",
+            "GRANT DELETE ON \x60water_test\x60.\x60treasury_accounts\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE ON \x60water\\_test\x60.* TO 'runtime'@'localhost'"] as $grant) {
             self::assertFalse($service->evaluateAppendOnlyIsolation('water_test', [...$safe, $grant])['accepted']);
         }
