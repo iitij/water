@@ -10205,7 +10205,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertFalse($report['closure_authorized']);
         $coordinator = new \App\Services\FinancialCloseCoordinator(new \App\Support\FinancialClosePolicy(),
             app(\App\Services\FinancialCloseReadinessProofSource::class));
-        $this->rejects('close_readiness_unverified:'.implode(',', $report['blockers']), fn () =>
+        $this->rejects('close_privilege_verification_required', fn () =>
             $coordinator->execute('water', '2026-11', 'freeze', (int) $reviewer->id,
                 ['uuid' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'version' => 0, 'reason' => 'Independent integrated accounting close review'], $now));
         $this->assertDatabaseCount('financial_close_commands', 0);
@@ -10708,7 +10708,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertFalse($report['closure_authorized']);
         $coordinator = new \App\Services\FinancialCloseCoordinator(new \App\Support\FinancialClosePolicy(),
             app(\App\Services\FinancialCloseReadinessProofSource::class));
-        $this->rejects('close_readiness_unverified:'.implode(',', $report['blockers']), fn () =>
+        $this->rejects('close_privilege_verification_required', fn () =>
             $coordinator->execute('water', '2026-11', 'freeze', (int) $reviewer->id,
                 ['uuid' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'version' => 0, 'reason' => 'Independent integrated accounting close review'], $now));
         $this->assertDatabaseCount('financial_close_commands', 0);
@@ -11515,7 +11515,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertFalse($report['closure_authorized']);
         $command = ['uuid' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'version' => 0,
             'reason' => 'Independent monthly close review'];
-        $this->rejects('close_readiness_unverified:'.implode(',', $report['blockers']),
+        $this->rejects('close_privilege_verification_required',
             fn () => $coordinator->execute('water', '2026-11', 'freeze', (int) $actor->id, $command, $now));
         $other = $this->actor();
         $this->rejects('close_unauthorized',
