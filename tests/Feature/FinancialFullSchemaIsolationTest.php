@@ -89,6 +89,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
                 $this->assertSame($role, $report['observed_role']);
                 $this->assertTrue($report[$role]['accepted'], json_encode($report));
+                $this->artisan('financial:database-preflight', ['--append-only' => true])
+                    ->assertExitCode($role === 'runtime' ? 0 : 1);
                 if ($role === 'runtime') {
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
@@ -640,6 +642,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($report['writer_coverage']['connection_privileges']['close']['accepted']);
             $this->assertNotContains('custody_count_variances_unresolved', $report['blockers']);
             $this->assertContains('complete_writer_coverage_unverified', $report['blockers']);
+            $this->assertContains('runtime_append_only_write_isolation_unverified', $report['blockers']);
+            $this->assertFalse($report['writer_coverage']['runtime_append_only_write_isolated']);
             $this->assertContains('trusted_close_proof_not_bound', $report['blockers']);
             $this->assertFalse($report['closure_authorized']);
             $actualCoordinator = new FinancialCloseCoordinator(new FinancialClosePolicy(),
