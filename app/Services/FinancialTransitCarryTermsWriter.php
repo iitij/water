@@ -144,10 +144,13 @@ final class FinancialTransitCarryTermsWriter
     {
         CompletedCashRefundRequest::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
+        $boundary = app(FinancialReviewExecutionBoundary::class);
+        $connection = $boundary->enter();
         $now = now()->toDateTimeImmutable();
         $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function (array $context) use ($actor, $now, $action): array {
+            function (array $context) use ($actor, $now, $action, $boundary, $connection): array {
+                $boundary->assertLocked($connection);
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()
                     || ! app(FinancialCarryTermsProtection::class)->active()) {
                     throw new DomainException('carry_terms_protection_required');
@@ -157,7 +160,9 @@ final class FinancialTransitCarryTermsWriter
                 $actor->setRelation('roles', $actor->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($actor);
                 $period = DB::table('financial_periods')->where('id', $context['period_id'])->lockForUpdate()->sole();
-                return $action($actor, $context, $now, $period);
+                $result = $action($actor, $context, $now, $period);
+                $boundary->assertLocked($connection);
+                return $result;
             });
     }
 
