@@ -12,7 +12,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 /** Dedicated prospective HTTP receipt process. Never falls back to an
  * uninitialized financial scope or switches connections on behalf of a caller.
- * This inventory is limited to reviewed receipt, reversal and reading issuance routes. */
+ * This inventory is limited to reviewed receipt, reversal, reading issuance and treasury routes. */
 final class FinancialHttpWriteBoundary
 {
     public function handle(Request $request, Closure $next): Response
@@ -28,10 +28,13 @@ final class FinancialHttpWriteBoundary
 
         $path = $request->path();
         $allowed = in_array($path, ['api/payments', 'api/invoices/pay',
-            'api/readings', 'api/readings/sync-batch', 'api/readings/bulk-invoice', 'api/readings/bulk-issue-invoices'], true)
+            'api/readings', 'api/readings/sync-batch', 'api/readings/bulk-invoice', 'api/readings/bulk-issue-invoices',
+            'api/treasury/accounts', 'api/treasury/transfers'], true)
             || preg_match('/\Aapi\/subscribers\/[1-9][0-9]*\/collect-payment\z/', $path) === 1
             || preg_match('/\Aapi\/invoices\/[1-9][0-9]*\/(?:pay|cancel)\z/', $path) === 1
-            || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/(?:void|void-decision)\z/', $path) === 1;
+            || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/(?:void|void-decision)\z/', $path) === 1
+            || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/fund-collector\z/', $path) === 1
+            || preg_match('/\Aapi\/treasury\/transfers\/[1-9][0-9]*\/receive\z/', $path) === 1;
         abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST' && $allowed, 403);
 
         try {
