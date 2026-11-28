@@ -96,7 +96,7 @@ jobs:
           GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_runtime'@'%';
           GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_runtime'@'%';
           GRANT UPDATE ON water_test.meters TO 'water_full_runtime'@'%';
-          GRANT UPDATE ON water_test.readings TO 'water_full_runtime'@'%';
+          GRANT INSERT, UPDATE ON water_test.readings TO 'water_full_runtime'@'%';
           GRANT INSERT, UPDATE ON water_test.document_sequences TO 'water_full_runtime'@'%';
           GRANT INSERT, UPDATE ON water_test.invoices TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.invoice_items TO 'water_full_runtime'@'%';
