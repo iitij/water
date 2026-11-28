@@ -79,7 +79,7 @@ final class FinancialPostingRegistry
         $hash = hash('sha256', $bytes);
 
         // A savepoint makes the registry itself atomic if an outer caller catches an exception.
-        return DB::transaction(function () use ($context, $uuid, $canonicalLegs, $bytes, $hash, $recordedAt): bool {
+        $created = DB::transaction(function () use ($context, $uuid, $canonicalLegs, $bytes, $hash, $recordedAt): bool {
             $gate = DB::table('financial_scopes')->where('scope_key', $context['scope'])->lockForUpdate()->first();
             $this->need($gate && $gate->scope_key === $context['scope'] && $gate->mode === 'ACTIVE'
                 && $gate->active_freeze_uuid === null && $gate->currency === 'YER'
@@ -128,6 +128,10 @@ final class FinancialPostingRegistry
             }
             return true;
         }, 1);
+        if ($created) {
+            FinancialWriteGate::recordRegistryWrite($context, $uuid, $hash, count($canonicalLegs));
+        }
+        return $created;
     }
 
     /**
