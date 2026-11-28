@@ -55,7 +55,7 @@ final class RuntimeDatabasePrivileges
         $base = $this->evaluate($database, $grants);
         $issues = $base['issues'];
         $appendOnly = ['financial_posting_operations', 'financial_posting_events',
-            'treasury_postings', 'payment_allocation_revisions', 'cash_session_fundings',
+            'treasury_postings', 'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings',
             'cash_handovers', 'treasury_transfer_receipts', 'custody_shortage_recoveries'];
         foreach ($grants as $grant) {
             if (! is_string($grant) || ! preg_match('/\AGRANT ([A-Z ,]+) ON (\S+) TO /', trim($grant), $parts)) continue;
