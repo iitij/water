@@ -13,7 +13,8 @@ final class RuntimeDatabasePrivileges
     {
         if (! in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
             return ['accepted' => false, 'issues' => ['runtime_mysql_required'],
-                'close_control_write_isolated' => false, 'close_control_issues' => ['runtime_mysql_required']];
+                'close_control_write_isolated' => false, 'close_control_issues' => ['runtime_mysql_required'],
+                'review_document_write_isolated' => false, 'review_document_issues' => ['runtime_mysql_required']];
         }
         $pdo = DB::connection()->getPdo();
         $database = $pdo->query('SELECT DATABASE()')->fetchColumn();
@@ -33,6 +34,9 @@ final class RuntimeDatabasePrivileges
         $isolation = $this->evaluateCloseControlIsolation((string) $database, $grants);
         $result['close_control_write_isolated'] = $result['accepted'] && $isolation['accepted'];
         $result['close_control_issues'] = array_values(array_unique(array_merge($result['issues'], $isolation['issues'])));
+        $documents = $this->evaluateReviewDocumentIsolation((string) $database, $grants);
+        $result['review_document_write_isolated'] = $result['accepted'] && $documents['accepted'];
+        $result['review_document_issues'] = array_values(array_unique(array_merge($result['issues'], $documents['issues'])));
         return $result;
     }
 
@@ -54,6 +58,32 @@ final class RuntimeDatabasePrivileges
             }
             $table = strtolower(trim(substr($scope, strrpos($scope, '.') + 1), chr(96)));
             if (in_array($table, $protected, true)) $issues[] = 'runtime_close_control_table_write';
+        }
+        $issues = array_values(array_unique($issues));
+        return ['accepted' => $issues === [], 'issues' => $issues];
+    }
+
+    /** Candidate review services need a separate narrowly authorized writer.
+     * Ordinary application DML must not be able to manufacture attestations.
+     * This is a grant diagnostic, not proof of that writer's implementation.
+     */
+    public function evaluateReviewDocumentIsolation(string $database, array $grants): array
+    {
+        $base = $this->evaluate($database, $grants);
+        $issues = $base['issues'];
+        $protected = ['financial_carry_terms', 'financial_carry_reviews',
+            'custody_recoverable_proposals', 'custody_recoverable_approvals'];
+        foreach ($grants as $grant) {
+            if (! is_string($grant) || ! preg_match('/\AGRANT ([A-Z ,]+) ON (\S+) TO /', trim($grant), $parts)) continue;
+            $privileges = array_map('trim', explode(',', $parts[1]));
+            if (array_intersect($privileges, ['INSERT', 'UPDATE', 'DELETE']) === []) continue;
+            $scope = $parts[2];
+            if (str_ends_with($scope, '.*')) {
+                $issues[] = 'runtime_review_document_schema_write';
+                continue;
+            }
+            $table = strtolower(trim(substr($scope, strrpos($scope, '.') + 1), chr(96)));
+            if (in_array($table, $protected, true)) $issues[] = 'runtime_review_document_table_write';
         }
         $issues = array_values(array_unique($issues));
         return ['accepted' => $issues === [], 'issues' => $issues];
