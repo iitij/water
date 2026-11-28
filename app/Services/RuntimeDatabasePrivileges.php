@@ -56,7 +56,13 @@ final class RuntimeDatabasePrivileges
         $issues = $base['issues'];
         $appendOnly = ['financial_posting_operations', 'financial_posting_events',
             'treasury_postings', 'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings',
-            'cash_handovers', 'treasury_transfer_receipts', 'custody_shortage_recoveries'];
+            'cash_handovers', 'treasury_transfer_receipts', 'custody_shortage_recoveries',
+            'treasury_held_cash_liabilities', 'treasury_held_cash_assignments',
+            'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
+            'treasury_held_cash_payouts', 'treasury_held_cash_credits',
+            'held_cash_release_proposals', 'held_cash_release_withdrawals',
+            'held_cash_release_journal', 'held_cash_shadow_reinstatements',
+            'payment_refunds', 'payment_account_transfers'];
         foreach ($grants as $grant) {
             if (! is_string($grant) || ! preg_match('/\AGRANT ([A-Z ,]+) ON (\S+) TO /', trim($grant), $parts)) continue;
             $privileges = array_map('trim', explode(',', $parts[1]));
