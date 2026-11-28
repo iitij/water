@@ -200,4 +200,74 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
             config($previous);
         }
     }
+
+    public function test_actual_mysql_observations_are_signed_and_challenge_is_consumed_once(): void
+    {
+        if (getenv('FINANCIAL_REVIEW_ISOLATION_QA') !== '1') {
+            $this->markTestSkipped('Requires disposable MySQL close isolation fixture.');
+        }
+        $db = app('db');
+        $default = $db->getDefaultConnection();
+        $settings = ['database.financial_runtime_identity' => 'water_runtime@%',
+            'database.financial_review_worker_identity' => 'water_review@%',
+            'database.financial_close_worker_identity' => 'water_close@%',
+            'database.financial_trigger_metadata_routine' => true,
+            'database.financial_close_worker' => false, 'database.financial_review_worker' => false];
+        $previous = [];
+        foreach ($settings as $key => $value) $previous[$key] = config($key);
+        config($settings);
+        $path = tempnam(sys_get_temp_dir(), 'water_privilege_qa_');
+        $this->assertNotFalse($path);
+        $store = new PDO('sqlite:'.$path, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $other = new PDO('sqlite:'.$path, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $journal = new \App\Services\FinancialPrivilegeChallengeJournal($store);
+        $second = new \App\Services\FinancialPrivilegeChallengeJournal($other);
+        $capture = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
+        try {
+            foreach (['runtime', 'review', 'close'] as $role) {
+                config(['database.connections.evidence_'.$role => array_replace(config('database.connections.mysql'), [
+                    'url' => null, 'host' => '127.0.0.1', 'port' => 3306, 'unix_socket' => '',
+                    'database' => 'reviewqa', 'timezone' => '+00:00',
+                    'username' => 'water_'.$role, 'password' => 'disposable_'.$role.'_qa',
+                ])]);
+            }
+            $db->setDefaultConnection('evidence_runtime');
+            $context = ['deployment' => 'disposable_qa', 'revision' => str_repeat('a', 40),
+                'database' => 'reviewqa', 'server_uuid' => (string) $db->connection()->getPdo()
+                    ->query('SELECT @@GLOBAL.server_uuid')->fetchColumn()];
+            $context['challenge'] = $journal->issue($context, time());
+            $keys = $identities = $envelopes = [];
+            foreach (['runtime', 'review', 'close'] as $role) {
+                config(['database.financial_close_worker' => $role === 'close',
+                    'database.financial_review_worker' => $role === 'review']);
+                $db->setDefaultConnection('evidence_'.$role);
+                $pair = sodium_crypto_sign_keypair();
+                $keys[$role] = sodium_crypto_sign_publickey($pair);
+                $identities[$role] = 'water_'.$role.'@%';
+                $e = $capture->capture($context['deployment'], $context['revision'], $context['challenge'],
+                    sodium_crypto_sign_secretkey($pair));
+                $this->assertSame($identities[$role], $e['observation']['identity']);
+                $this->assertTrue($e['observation']['accepted'], json_encode($e));
+                $envelopes[] = $e;
+            }
+            $wrong = $envelopes;
+            $wrong[0]['observation']['accepted'] = false;
+            $this->assertFalse($journal->consume($wrong, $context, $identities, $keys, time())['challenge_consumed']);
+            $result = $second->consume($envelopes, $context, $identities, $keys, time());
+            $this->assertTrue($result['bundle_verified'], json_encode($result));
+            $this->assertTrue($result['challenge_consumed']);
+            $this->assertFalse($result['closure_authorized']);
+            $this->assertSame(['privilege_challenge_already_consumed'],
+                $journal->consume($envelopes, $context, $identities, $keys, time())['issues']);
+            $this->assertSame(1, (int) $store->query('SELECT COUNT(*) FROM privilege_challenges WHERE consumed_at IS NOT NULL')->fetchColumn());
+            $this->assertSame(0, (int) $db->table('financial_close_commands')->count());
+            $this->assertSame(0, (int) $db->table('financial_period_closures')->count());
+        } finally {
+            $db->setDefaultConnection($default);
+            foreach (['runtime', 'review', 'close'] as $role) $db->purge('evidence_'.$role);
+            config($previous);
+            unset($journal, $second, $store, $other);
+            unlink($path);
+        }
+    }
 }
