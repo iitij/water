@@ -10480,7 +10480,13 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         unset($manifest['manifest_hash']);
         $this->assertSame(hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR)), $hash);
         $readiness = $report['readiness_inventory'];
-        $this->assertSame(12, $readiness['format_version']);
+        $this->assertSame(13, $readiness['format_version']);
+        $privileges = $report['writer_coverage']['connection_privileges'];
+        $this->assertSame('runtime_unbound', $privileges['observed_role']);
+        $this->assertFalse($privileges['review']['accepted']);
+        $this->assertFalse($privileges['close']['accepted']);
+        $this->assertSame(['review_account_not_observed'], $privileges['review']['issues']);
+        $this->assertSame(['close_account_not_observed'], $privileges['close']['issues']);
         $this->assertSame(hash('sha256', json_encode($report['combined_carry_evidence'], JSON_THROW_ON_ERROR)),
             $readiness['combined_carry_evidence_hash']);
         $this->assertTrue($report['writer_coverage']['guards']['carry_terms_documents']);
