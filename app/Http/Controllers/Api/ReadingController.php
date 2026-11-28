@@ -419,6 +419,9 @@ class ReadingController extends ApiController
         if (! empty($data['sync_uuid'])) {
             $data['sync_uuid'] = strtolower($data['sync_uuid']);
         }
+        if (config('database.financial_http_write_worker') === true && empty($data['sync_uuid'])) {
+            throw ValidationException::withMessages(['sync_uuid' => 'يلزم معرّف مزامنة ثابت للقراءة.']);
+        }
         $meter = Meter::with(['subscriber.square'])->findOrFail((int) $data['meter_id']);
         if ($replay = $this->existingReadingReplay($meter, $data, $request)) {
             return $this->finishProtectedReplay($replay, $data, $request);
