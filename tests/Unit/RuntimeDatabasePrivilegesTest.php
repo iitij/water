@@ -97,7 +97,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT INSERT ON \x60water_test\x60.\x60financial_posting_operations\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluateAppendOnlyIsolation('water_test', $safe)['accepted']);
         foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
-            'payment_allocation_revisions', 'cash_session_fundings', 'cash_handovers',
+            'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings', 'cash_handovers',
             'treasury_transfer_receipts', 'custody_shortage_recoveries'] as $table) {
             foreach (['UPDATE', 'DELETE'] as $privilege) {
                 $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
