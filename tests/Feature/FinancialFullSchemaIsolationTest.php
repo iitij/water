@@ -168,6 +168,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 new DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context): void {
                     $this->assertSame(10, $context['epoch']);
                 });
+            // Actual restricted workers may never register synthetic or
+            // unsupported source/leg families, even with a live gate.
+            foreach ([
+                ['source_type' => 'unsupported_source', 'leg' => 'subscriber'],
+                ['source_type' => 'ledger_transaction', 'leg' => 'treasury'],
+                ['source_type' => 'held_cash_payout', 'leg' => 'unidentified_liability'],
+            ] as $unsupported) {
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                        fn (array $context) => app(\App\Services\FinancialPostingRegistry::class)->record(
+                            $context, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', [
+                                $unsupported + ['source_id' => '1', 'amount_minor' => 100,
+                                    'currency' => 'YER', 'source_hash' => str_repeat('a', 64)],
+                            ], $postingNow));
+                    $this->fail('Unsupported registry source family accepted by real worker.');
+                } catch (DomainException $error) {
+                    $this->assertSame('posting_source_family_unverified', $error->getMessage());
+                }
+                $this->assertDatabaseCount('financial_posting_operations', 0);
+                $this->assertDatabaseCount('financial_posting_events', 0);
+                $this->assertSame(0, DB::transactionLevel());
+            }
             // A close worker cannot masquerade as a posting worker even
             // if its caller disables the close flag or swaps the default PDO.
             $probeGate = app(FinancialWriteGate::class);
