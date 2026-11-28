@@ -36,6 +36,29 @@ final class FinancialPrivilegeEvidenceCapture
             $accepted = $accepted && ($policy['close_control_write_isolated'] ?? false) === true
                 && ($policy['review_document_write_isolated'] ?? false) === true;
         }
+        // The runtime must observe the same UTC/metadata prerequisites as
+        // both privileged workers; a partial grant match is not enough.
+        $identities = array_map(static fn (string $role) => config('database.financial_'.
+            ($role === 'runtime' ? 'runtime_identity' : $role.'_worker_identity')),
+            FinancialPrivilegeEvidenceBundle::ROLES);
+        $valid = array_filter($identities, static fn ($identity): bool =>
+            is_string($identity) && preg_match('/\A[A-Za-z0-9_]+@[A-Za-z0-9_.:%-]+\z/', $identity) === 1);
+        $accepted = $accepted && count($valid) === 3
+            && count(array_unique(array_map(static fn ($identity) => explode('@', $identity, 2)[0], $valid))) === 3
+            && $pdo->query('SELECT @@SESSION.time_zone')->fetchColumn() === '+00:00'
+            && app(FinancialConnectionIntegrity::class)->active()
+            && config('database.financial_trigger_metadata_routine') === true;
+        if ($accepted) {
+            try {
+                $accepted = FinancialTriggerMetadata::query()->isNotEmpty();
+            } catch (\Throwable) {
+                $accepted = false;
+            }
+        }
+        if (DB::connection() !== $connection || $connection->getPdo() !== $pdo
+            || $read() !== $before || DB::transactionLevel() !== 0) {
+            throw new DomainException('privilege_evidence_capture_identity_unverified');
+        }
         $observation = $before + ['role' => $role, 'deployment' => $deployment,
             'revision' => $revision, 'challenge' => $challenge, 'observed_at' => time(), 'accepted' => $accepted];
         return app(FinancialPrivilegeEvidenceBundle::class)->sign($observation, $secretKey);

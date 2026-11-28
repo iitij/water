@@ -481,6 +481,48 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
             $this->assertSame(22, $coverage['matched_legs']);
             $this->assertSame(22, $coverage['registry_events']);
+            // Collect independently signed observations from the real three
+            // restricted PDOs, bound to this migrated database and CI revision.
+            // The verifier store and keys here are disposable test fixtures,
+            // not production trust roots.
+            $path = tempnam(sys_get_temp_dir(), 'water_full_privilege_');
+            $this->assertNotFalse($path);
+            $store = new \PDO('sqlite:'.$path, null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+            $journal = new \App\Services\FinancialPrivilegeChallengeJournal($store);
+            try {
+                $revision = (string) getenv('WATER_QA_REVISION');
+                $this->assertMatchesRegularExpression('/\A[0-9a-f]{40}\z/', $revision);
+                $context = ['deployment' => 'full_schema_qa', 'revision' => $revision,
+                    'database' => 'water_test', 'server_uuid' => (string) DB::connection()->getPdo()
+                        ->query('SELECT @@GLOBAL.server_uuid')->fetchColumn()];
+                $context['challenge'] = $journal->issue($context, time());
+                $capture = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
+                $keys = $identities = $envelopes = [];
+                foreach (['runtime', 'review', 'close'] as $role) {
+                    $use($role);
+                    $pair = sodium_crypto_sign_keypair();
+                    $identities[$role] = 'water_full_'.$role.'@%';
+                    $keys[$role] = sodium_crypto_sign_publickey($pair);
+                    $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
+                    $envelope = $capture->capture($context['deployment'], $revision,
+                        $context['challenge'], sodium_crypto_sign_secretkey($pair));
+                    $this->assertSame($identities[$role], $envelope['observation']['identity']);
+                    $this->assertTrue($envelope['observation']['accepted']);
+                    $envelopes[] = $envelope;
+                }
+                $wrongContext = array_replace($context, ['revision' => str_repeat('0', 40)]);
+                $this->assertFalse($journal->consume($envelopes, $wrongContext, $identities, $keys, time())['bundle_verified']);
+                $verified = $journal->consume($envelopes, $context, $identities, $keys, time());
+                $this->assertTrue($verified['bundle_verified'], json_encode($verified));
+                $this->assertTrue($verified['challenge_consumed']);
+                $this->assertFalse($verified['exclusive_entrypoints_verified']);
+                $this->assertFalse($verified['closure_authorized']);
+                $this->assertFalse($journal->consume($envelopes, $context, $identities, $keys, time())['challenge_consumed']);
+            } finally {
+                unset($journal, $store);
+                unlink($path);
+                $use('close');
+            }
             // The actual proof adapter must not certify an incomplete close,
             // even with valid account separation and matching source records.
             $closeActor = \App\Models\User::query()->findOrFail($actor->id);

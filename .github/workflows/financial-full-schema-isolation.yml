@@ -42,6 +42,7 @@ jobs:
       DB_PASSWORD: disposable_qa_password
       DB_URL: ''
       WATER_QA_FULL_SCHEMA_ISOLATION: '1'
+      WATER_QA_REVISION: ${{ github.event.pull_request.head.sha }}
       CACHE_STORE: array
       SESSION_DRIVER: array
       QUEUE_CONNECTION: sync

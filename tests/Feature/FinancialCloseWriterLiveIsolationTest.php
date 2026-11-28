@@ -265,6 +265,26 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
                 $this->assertTrue($e['observation']['accepted'], json_encode($e));
                 $envelopes[] = $e;
             }
+            $db->setDefaultConnection('evidence_runtime');
+            config(['database.financial_close_worker' => false, 'database.financial_review_worker' => false]);
+            $negativePair = sodium_crypto_sign_keypair();
+            $negative = fn () => $capture->capture($context['deployment'], $context['revision'],
+                $context['challenge'], sodium_crypto_sign_secretkey($negativePair));
+            config(['database.financial_trigger_metadata_routine' => false]);
+            $this->assertFalse($negative()['observation']['accepted']);
+            config(['database.financial_trigger_metadata_routine' => true,
+                'database.financial_close_worker_identity' => 'water_runtime@localhost']);
+            $this->assertFalse($negative()['observation']['accepted']);
+            config(['database.financial_close_worker_identity' => 'water_close@%']);
+            $db->connection()->getPdo()->exec("SET SESSION time_zone = '+03:00'");
+            try {
+                $this->assertFalse($negative()['observation']['accepted']);
+            } finally {
+                $db->connection()->getPdo()->exec("SET SESSION time_zone = '+00:00'");
+            }
+            $this->assertTrue($negative()['observation']['accepted']);
+            $db->setDefaultConnection('evidence_close');
+            config(['database.financial_close_worker' => true]);
             $wrong = $envelopes;
             $wrong[0]['observation']['accepted'] = false;
             $this->assertFalse($journal->consume($wrong, $context, $identities, $keys, time())['challenge_consumed']);
