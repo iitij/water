@@ -298,6 +298,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
+            // Reject a new operation with an inconsistent identity or digest
+            // using the real restricted runtime account, not a migration user.
+            $originalOperation = (array) DB::table('financial_posting_operations')
+                ->where('operation_uuid', $invoiceUuid)->sole();
+            $operationCount = DB::table('financial_posting_operations')->count();
+            $newUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+            $payload = json_decode($originalOperation['canonical_payload'], true, flags: JSON_THROW_ON_ERROR);
+            $payload['operation_uuid'] = $newUuid;
+            $bytes = json_encode($payload, JSON_THROW_ON_ERROR);
+            foreach ([
+                ['operation_uuid' => $newUuid],
+                ['operation_uuid' => $newUuid, 'canonical_payload' => $bytes, 'payload_hash' => str_repeat('0', 64)],
+            ] as $change) {
+                try {
+                    DB::table('financial_posting_operations')->insert(array_replace($originalOperation, $change));
+                    $this->fail('Malformed operation envelope accepted by restricted runtime.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertStringContainsString('Financial registry evidence is immutable or fenced', $error->getMessage());
+                }
+                $this->assertSame($operationCount, DB::table('financial_posting_operations')->count());
+            }
             // The runtime has INSERT rights, but cannot append an event
             // absent from the original immutable operation payload.
             $existingLeg = (array) DB::table('financial_posting_events')
