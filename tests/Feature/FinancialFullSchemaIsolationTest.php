@@ -883,6 +883,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'uuid' => '22222222-2222-4222-8222-222222222222', 'version' => 1, 'attempt_uuid' => $uuid], $now);
             $approve = ['uuid' => '33333333-3333-4333-8333-333333333333', 'version' => 2,
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
+            // A prepared root snapshot can be structurally valid without
+            // independent predecessor evidence. Never issue approval intent.
+            $approvalActor = \App\Models\User::query()->findOrFail($receiver->id);
+            $this->actingAs($approvalActor, 'sanctum');
+            try {
+                $intentService->context($approvalActor, $periodId, 'approve', $approve, $now, 'full_schema_qa', $revision);
+                $this->fail('Approval intent accepted without predecessor continuity.');
+            } catch (DomainException $error) {
+                $this->assertSame('close_privilege_intent_prepared_snapshot_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseCount('financial_close_commands', 2);
+            $this->assertDatabaseCount('financial_period_closures', 0);
+            $this->actingAs($closeActor, 'sanctum');
             $closed = $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now);
             $this->assertSame('CLOSED', $closed['current_state']);
             $comparison = app(\App\Services\FinancialCloseSnapshotComparison::class);
@@ -965,6 +978,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'attempt_uuid' => $nextUuid], $nextCutoff);
             $nextApprove = ['uuid' => '43333333-3333-4333-8333-333333333333', 'version' => 2,
                 'attempt_uuid' => $nextUuid, 'snapshot_hash' => $nextPrepared['result']['attempt']['prepared']['hash']];
+            // The requester and preparer cannot obtain approval evidence
+            // even when the next-period sources and stored snapshot match.
+            foreach ([$actor, $collector] as $excluded) {
+                $excluded = \App\Models\User::query()->findOrFail($excluded->id);
+                $this->actingAs($excluded, 'sanctum');
+                try {
+                    $intentService->context($excluded, $nextId, 'approve', $nextApprove,
+                        $nextCutoff, 'full_schema_qa', $revision);
+                    $this->fail('Self-approval intent accepted.');
+                } catch (DomainException $error) {
+                    $this->assertSame('self_approval', $error->getMessage());
+                }
+            }
+            $approvalActor = \App\Models\User::query()->findOrFail($receiver->id);
+            $this->actingAs($approvalActor, 'sanctum');
+            $approvalContext = $intentService->context($approvalActor, $nextId, 'approve', $nextApprove,
+                $nextCutoff, 'full_schema_qa', $revision);
+            $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $approvalContext['close_intent_hash']);
+            $this->assertDatabaseCount('financial_close_commands', 5);
+            $this->assertDatabaseCount('financial_period_closures', 1);
+            $this->actingAs($closeActor, 'sanctum');
             $nextClosed = $coordinator->execute('water', '2026-12', 'approve', 3, $nextApprove, $nextCutoff);
             $this->assertSame('CLOSED', $nextClosed['current_state']);
             $checked = $diagnostic->inspect($closeActor, $nextId, $nextCutoff);
