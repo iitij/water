@@ -36,6 +36,51 @@ final class FinancialWriteGate
         return self::$current['role'] !== 'unbound';
     }
 
+    /** Called after a successful registry savepoint. This is a transaction
+     * completeness check, not a capability against arbitrary application code. */
+    public static function recordRegistryWrite(array $context, string $uuid, string $hash, int $events): void
+    {
+        if (self::currentContext() !== $context || $events < 1
+            || isset(self::$current['registry_writes'][$uuid])) {
+            throw new DomainException('financial_gate_registry_tracking_conflict');
+        }
+        self::$current['registry_writes'][$uuid] = ['hash' => $hash, 'events' => $events];
+    }
+
+    private function registryCounts(string $scope): array
+    {
+        return [
+            'operations' => DB::table('financial_posting_operations')->where('scope_key', $scope)->count(),
+            'events' => DB::table('financial_posting_events')->where('scope_key', $scope)->count(),
+        ];
+    }
+
+    /** Scope lock serializes the two observations with registry INSERT guards.
+     * Reject extra SQL writes, missing events or rolled-back tracked writes. */
+    private function assertRegistryWrites(array $context, array $before): void
+    {
+        $writes = self::$current['registry_writes'];
+        $after = $this->registryCounts($context['scope']);
+        if ($after['operations'] !== $before['operations'] + count($writes)
+            || $after['events'] !== $before['events'] + array_sum(array_column($writes, 'events'))) {
+            throw new DomainException('financial_gate_registry_write_mismatch');
+        }
+        foreach ($writes as $uuid => $write) {
+            $row = DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->lockForUpdate()->first();
+            if (! $row || $row->scope_key !== $context['scope']
+                || (string) $row->period_id !== (string) $context['period_id']
+                || $row->effective_on !== $context['effective_on']
+                || (string) $row->fence_epoch !== (string) $context['epoch']
+                || (string) $row->period_version !== (string) $context['version']
+                || ! hash_equals($write['hash'], $row->payload_hash)
+                || ! hash_equals($write['hash'], hash('sha256', $row->canonical_payload))
+                || DB::table('financial_posting_events')->where('operation_uuid', $uuid)
+                    ->where('scope_key', $context['scope'])->count() !== $write['events']) {
+                throw new DomainException('financial_gate_registry_write_mismatch');
+            }
+        }
+    }
+
     public function __construct(private readonly FinancialClosePolicy $policy)
     {
     }
@@ -104,12 +149,15 @@ final class FinancialWriteGate
             $context = ['period_id' => $id, 'scope' => $scope, 'effective_on' => $effectiveOn,
                 'epoch' => $epoch, 'version' => $version];
             if (self::$current !== null) throw new DomainException('financial_gate_context_conflict');
-            self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role];
+            $registryBefore = $role === 'runtime' ? $this->registryCounts($scope) : null;
+            self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
+                'registry_writes' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
                 app(FinancialConnectionIntegrity::class)->requireActive();
                 if ($this->requireWriterIdentity() !== $role) throw new DomainException('financial_gate_writer_role_changed');
+                if ($registryBefore !== null) $this->assertRegistryWrites($context, $registryBefore);
                 return $result;
             } finally {
                 self::$current = null;
