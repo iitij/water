@@ -10274,6 +10274,36 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
             'to_account_id' => $bankId, 'amount' => '4.00', 'reference' => 'QA-FINAL-CYCLE-TRANSIT',
             'dispatched_on' => '2026-11-25', 'evidence' => self::EVIDENCE],
             '99999999-9999-4999-8999-999999999999', $this->nowAt());
+        $transferId = (int) DB::table('treasury_transfers')->where('reference', 'QA-FINAL-CYCLE-TRANSIT')->value('id');
+        $transitTerms = app(\App\Services\FinancialTransitCarryTermsWriter::class);
+        $documentHash = hash('sha256', 'disposable transit due-date attestation');
+        \Laravel\Sanctum\Sanctum::actingAs($receiver);
+        $this->rejects('carry_transit_not_outstanding', fn () => $transitTerms->propose($receiver, 999999999, '2026-12-03',
+            'QA-TRANSIT-TERMS', $documentHash));
+        $issued = $transitTerms->propose($receiver, $transferId, '2026-12-03', 'QA-TRANSIT-TERMS', $documentHash);
+        $this->assertTrue($issued['created']);
+        $this->assertFalse($issued['closure_authorized']);
+        $replayed = $transitTerms->propose($receiver, $transferId, '2026-12-03', 'QA-TRANSIT-TERMS', $documentHash);
+        $this->assertFalse($replayed['created']);
+        $this->assertSame($issued['proposal_id'], $replayed['proposal_id']);
+        $this->rejects('carry_terms_proposal_conflict', fn () => $transitTerms->propose($receiver, $transferId,
+            '2026-12-04', 'QA-TRANSIT-TERMS', $documentHash));
+        $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($receiver,
+            $issued['proposal_id'], $issued['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($sender);
+        $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($sender,
+            $issued['proposal_id'], $issued['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        $this->rejects('carry_terms_proposal_missing_or_changed', fn () => $transitTerms->approve($reviewer,
+            $issued['proposal_id'], str_repeat('f', 64)));
+        $approved = $transitTerms->approve($reviewer, $issued['proposal_id'], $issued['proposal_hash']);
+        $this->assertTrue($approved['created']);
+        $this->assertFalse($approved['closure_authorized']);
+        $replayed = $transitTerms->approve($reviewer, $issued['proposal_id'], $issued['proposal_hash']);
+        $this->assertFalse($replayed['created']);
+        $this->assertSame($approved['review_id'], $replayed['review_id']);
+        $this->assertDatabaseCount('financial_carry_terms', 1);
+        $this->assertDatabaseCount('financial_carry_reviews', 1);
         $this->travelTo(\Carbon\Carbon::parse('2026-11-30T15:00:00+03:00'));
         $counts = app(TreasuryCashCountService::class);
         $count = $counts->record($counter, $cashId, '97.85', 'QA-FINAL-CYCLE-CASH', self::EVIDENCE)['count'];
@@ -10419,6 +10449,24 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame(['allocation' => 320, 'bank' => 10000, 'cash' => 9785, 'custody' => 60,
             'liability' => 5, 'subscriber' => 310, 'transit' => 400], $totals);
         $carryInventory = $outstanding['carry_source_inventory'];
+        $storedTerms = DB::table('financial_carry_terms')->where('id', $issued['proposal_id'])->sole();
+        $storedReview = DB::table('financial_carry_reviews')->where('id', $approved['review_id'])->sole();
+        $persistedProposal = json_decode($storedTerms->proposal_json, true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame(400, $persistedProposal['amount_minor']);
+        $this->assertSame((int) $sender->id, $persistedProposal['responsible_user_id']);
+        $this->assertSame((int) $receiver->id, $persistedProposal['proposed_by']);
+        $this->assertSame((int) $reviewer->id, (int) $storedReview->approved_by);
+        $this->assertSame('2026-12-03', $persistedProposal['due_on']);
+        $transitSource = collect($carryInventory['rows'])->firstWhere('row', 'transit:'.$transferId);
+        $this->assertNotNull($transitSource);
+        $this->assertSame($transitSource['source_hash'], $persistedProposal['source_hash']);
+        $this->assertSame($transitSource['source_identity'], $persistedProposal['source_identity']);
+        $this->assertSame($issued['proposal_hash'], $storedReview->proposal_hash);
+        $termsCheck = app(\App\Support\FinancialCarryTermsPolicy::class)->inspect($transitSource, $persistedProposal,
+            ['proposal_hash' => $storedReview->proposal_hash, 'approved_by' => (int) $storedReview->approved_by,
+                'approved_on' => $storedReview->approved_on], '2026-12-01');
+        $this->assertTrue($termsCheck['document_terms_matched'], json_encode($termsCheck));
+        $this->assertFalse($termsCheck['closure_authorized']);
         $this->assertSame(hash('sha256', json_encode($carryInventory, JSON_THROW_ON_ERROR)), $readiness['carry_source_inventory_hash']);
         $this->assertTrue($carryInventory['recorded_sources_matched']);
         $this->assertFalse($carryInventory['due_dates_verified']);
