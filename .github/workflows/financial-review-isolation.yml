@@ -21,6 +21,7 @@ on:
       - 'app/Services/FinancialReviewExecutionBoundary.php'
       - 'app/Services/FinancialWriteGate.php'
       - 'app/Services/RuntimeDatabasePrivileges.php'
+      - 'tests/Unit/RuntimeDatabasePrivilegesTest.php'
       - 'tests/Unit/FinancialReviewWriterPrivilegesTest.php'
       - 'tests/Feature/FinancialReviewWriterLiveIsolationTest.php'
       - '.github/workflows/financial-review-isolation.yml'
@@ -120,3 +121,4 @@ jobs:
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseWriterPrivilegesTest.php
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseWriterLiveIsolationTest.php
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialPrivilegeEvidenceBundleTest.php
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RuntimeDatabasePrivilegesTest.php

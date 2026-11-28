@@ -89,6 +89,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
                 $this->assertSame($role, $report['observed_role']);
                 $this->assertTrue($report[$role]['accepted'], json_encode($report));
+                if ($role === 'runtime') {
+                    $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
+                    foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings', 'payment_allocation_revisions'] as $table) {
+                        $deny("UPDATE {$table} SET ".($table === 'financial_posting_operations' ? 'operation_uuid = operation_uuid' : 'id = id')." WHERE 1 = 0");
+                        $deny("DELETE FROM {$table} WHERE 1 = 0");
+                    }
+                    $deny('DELETE FROM transactions WHERE 1 = 0');
+                }
                 $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
                 if ($role !== 'close') {
                     $deny('UPDATE financial_scopes SET fence_epoch = fence_epoch WHERE 1 = 0');

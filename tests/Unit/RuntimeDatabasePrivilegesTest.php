@@ -88,6 +88,30 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         self::assertFalse($service->evaluateCloseControlIsolation('water_test', [...$safe, str_replace('financial_read_trigger_metadata', 'other_proc', $routine)])['accepted']);
     }
 
+    public function test_append_only_isolation_rejects_evidence_mutation_but_permits_meter_retirement(): void
+    {
+        $service = new RuntimeDatabasePrivileges();
+        $safe = [self::USAGE,
+            "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT ON \x60water_test\x60.\x60financial_posting_operations\x60 TO 'runtime'@'localhost'"];
+        self::assertTrue($service->evaluateAppendOnlyIsolation('water_test', $safe)['accepted']);
+        foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
+            'payment_allocation_revisions', 'cash_session_fundings', 'cash_handovers',
+            'treasury_transfer_receipts', 'custody_shortage_recoveries'] as $table) {
+            foreach (['UPDATE', 'DELETE'] as $privilege) {
+                $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+                $result = $service->evaluateAppendOnlyIsolation('water_test', [...$safe, $grant]);
+                self::assertFalse($result['accepted']);
+                self::assertContains('runtime_append_only_table_mutation:'.$table, $result['issues']);
+            }
+        }
+        foreach (["GRANT DELETE ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE ON \x60water\\_test\x60.* TO 'runtime'@'localhost'"] as $grant) {
+            self::assertFalse($service->evaluateAppendOnlyIsolation('water_test', [...$safe, $grant])['accepted']);
+        }
+    }
+
     public function test_rejects_elevated_unknown_global_and_wildcard_grants(): void
     {
         $service = new RuntimeDatabasePrivileges();

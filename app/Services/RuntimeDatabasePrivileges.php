@@ -37,7 +37,40 @@ final class RuntimeDatabasePrivileges
         $documents = $this->evaluateReviewDocumentIsolation((string) $database, $grants);
         $result['review_document_write_isolated'] = $result['accepted'] && $documents['accepted'];
         $result['review_document_issues'] = array_values(array_unique(array_merge($result['issues'], $documents['issues'])));
+        $appendOnly = $this->evaluateAppendOnlyIsolation((string) $database, $grants);
+        $result['append_only_write_isolated'] = $result['accepted'] && $appendOnly['accepted'];
+        $result['append_only_issues'] = array_values(array_unique(array_merge($result['issues'], $appendOnly['issues'])));
         return $result;
+    }
+
+    /** Defense in depth for immutable registry and ledger evidence. Ledger
+     * UPDATE remains available for exact meter retirement, but never DELETE.
+     * Not a complete application privilege manifest. */
+    public function evaluateAppendOnlyIsolation(string $database, array $grants): array
+    {
+        $base = $this->evaluate($database, $grants);
+        $issues = $base['issues'];
+        $appendOnly = ['financial_posting_operations', 'financial_posting_events',
+            'treasury_postings', 'payment_allocation_revisions', 'cash_session_fundings',
+            'cash_handovers', 'treasury_transfer_receipts', 'custody_shortage_recoveries'];
+        foreach ($grants as $grant) {
+            if (! is_string($grant) || ! preg_match('/\AGRANT ([A-Z ,]+) ON (\S+) TO /', trim($grant), $parts)) continue;
+            $privileges = array_map('trim', explode(',', $parts[1]));
+            if (array_intersect($privileges, ['UPDATE', 'DELETE']) === []) continue;
+            $scope = $parts[2];
+            if (str_ends_with($scope, '.*')) {
+                $issues[] = 'runtime_append_only_schema_mutation';
+                continue;
+            }
+            $table = strtolower(trim(substr($scope, strrpos($scope, '.') + 1), chr(96)));
+            if (in_array($table, $appendOnly, true)
+                || ($table === 'transactions' && in_array('DELETE', $privileges, true))) {
+                $issues[] = 'runtime_append_only_table_mutation:'.$table;
+            }
+        }
+        $issues = array_values(array_unique($issues));
+        sort($issues, SORT_STRING);
+        return ['accepted' => $issues === [], 'issues' => $issues];
     }
 
     /** Separate operational identity from the privileged close coordinator.
