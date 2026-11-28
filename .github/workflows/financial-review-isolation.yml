@@ -5,6 +5,9 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - 'app/Services/FinancialReviewWriterPrivileges.php'
+      - 'app/Services/FinancialCloseWriterPrivileges.php'
+      - 'tests/Unit/FinancialCloseWriterPrivilegesTest.php'
+      - 'tests/Feature/FinancialCloseWriterLiveIsolationTest.php'
       - 'app/Services/FinancialReviewExecutionBoundary.php'
       - 'app/Services/FinancialWriteGate.php'
       - 'app/Services/RuntimeDatabasePrivileges.php'
@@ -91,8 +94,17 @@ jobs:
           GRANT INSERT ON reviewqa.custody_recoverable_proposals TO 'water_review'@'%';
           GRANT INSERT ON reviewqa.custody_recoverable_approvals TO 'water_review'@'%';
           GRANT EXECUTE ON PROCEDURE reviewqa.financial_read_trigger_metadata TO 'water_review'@'%';
+          CREATE USER 'water_close'@'%' IDENTIFIED BY 'disposable_close_qa';
+          GRANT SELECT, LOCK TABLES ON reviewqa.* TO 'water_close'@'%';
+          GRANT UPDATE ON reviewqa.financial_scopes TO 'water_close'@'%';
+          GRANT UPDATE ON reviewqa.financial_periods TO 'water_close'@'%';
+          GRANT INSERT ON reviewqa.financial_close_commands TO 'water_close'@'%';
+          GRANT INSERT ON reviewqa.financial_period_closures TO 'water_close'@'%';
+          GRANT EXECUTE ON PROCEDURE reviewqa.financial_read_trigger_metadata TO 'water_close'@'%';
           SQL
       - name: Verify exact grant policy and actual separate connections
         run: |
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialReviewWriterPrivilegesTest.php
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialReviewWriterLiveIsolationTest.php
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseWriterPrivilegesTest.php
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseWriterLiveIsolationTest.php
