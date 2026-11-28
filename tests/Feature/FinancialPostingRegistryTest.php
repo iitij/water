@@ -162,11 +162,30 @@ final class FinancialPostingRegistryTest extends TestCase
                 DB::table('financial_posting_events')->insert(array_replace($row, $fields, ['source_id' => '9223372036854775807']));
                 $this->fail('Registry accepted a nonexistent financial source.');
             } catch (QueryException $error) {
-                $this->assertStringContainsString('Financial registry source identity is invalid', $error->getMessage());
+                $this->assertTrue(str_contains($error->getMessage(), 'Financial registry source identity is invalid')
+                    || str_contains($error->getMessage(), 'Financial registry event is outside operation payload'));
             }
             $this->assertEquals($before, DB::table('financial_posting_events')->orderBy('id')->get()->all());
         }
         $this->assertDatabaseCount('financial_posting_operations', 1);
+    }
+
+    public function test_registry_rejects_events_outside_original_operation_payload(): void
+    {
+        $this->assertTrue(app(\App\Services\RegistryPayloadMembershipProtection::class)->active());
+        $this->gate(fn (array $context) => $this->record($context, self::UUID, [$this->leg('10', 'bank', 10)]));
+        $event = (array) DB::table('financial_posting_events')->sole();
+        $row = array_diff_key($event, ['id' => true]);
+        foreach ([['source_id' => '20'], ['amount_minor' => 11], ['source_hash' => str_repeat('f', 64)]] as $change) {
+            try {
+                DB::table('financial_posting_events')->insert(array_replace($row, $change));
+                $this->fail('Event outside operation payload accepted.');
+            } catch (QueryException $error) {
+                $this->assertStringContainsString('Financial registry event is outside operation payload', $error->getMessage());
+            }
+            $this->assertDatabaseCount('financial_posting_events', 1);
+            $this->assertEquals($event, (array) DB::table('financial_posting_events')->sole());
+        }
     }
 
     public function test_registry_protection_rejects_direct_mutation_and_fenced_inserts(): void
