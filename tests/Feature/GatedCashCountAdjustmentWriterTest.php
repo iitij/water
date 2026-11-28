@@ -10304,6 +10304,30 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame($approved['review_id'], $replayed['review_id']);
         $this->assertDatabaseCount('financial_carry_terms', 1);
         $this->assertDatabaseCount('financial_carry_reviews', 1);
+        \Laravel\Sanctum\Sanctum::actingAs($receiver);
+        $custodyHash = hash('sha256', 'disposable custody due-date attestation');
+        $this->rejects('carry_custody_not_outstanding', fn () => $transitTerms->proposeCustody($receiver,
+            999999999, '2026-12-03', 'QA-CUSTODY-TERMS', $custodyHash));
+        $this->rejects('carry_custody_variance_requires_proof', fn () => $transitTerms->proposeCustody($receiver,
+            (int) $shortSession->id, '2026-12-03', 'QA-CUSTODY-TERMS', $custodyHash));
+        $custodyIssued = $transitTerms->proposeCustody($receiver, (int) $session->id, '2026-12-03',
+            'QA-CUSTODY-TERMS', $custodyHash);
+        $this->assertTrue($custodyIssued['created']);
+        $this->assertFalse($custodyIssued['closure_authorized']);
+        $this->assertFalse($transitTerms->proposeCustody($receiver, (int) $session->id, '2026-12-03',
+            'QA-CUSTODY-TERMS', $custodyHash)['created']);
+        $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($receiver,
+            $custodyIssued['proposal_id'], $custodyIssued['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($collector);
+        $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($collector,
+            $custodyIssued['proposal_id'], $custodyIssued['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        $custodyApproved = $transitTerms->approve($reviewer, $custodyIssued['proposal_id'], $custodyIssued['proposal_hash']);
+        $this->assertTrue($custodyApproved['created']);
+        $this->assertFalse($custodyApproved['closure_authorized']);
+        $this->assertFalse($transitTerms->approve($reviewer, $custodyIssued['proposal_id'], $custodyIssued['proposal_hash'])['created']);
+        $this->assertDatabaseCount('financial_carry_terms', 2);
+        $this->assertDatabaseCount('financial_carry_reviews', 2);
         $this->travelTo(\Carbon\Carbon::parse('2026-11-30T15:00:00+03:00'));
         $counts = app(TreasuryCashCountService::class);
         $count = $counts->record($counter, $cashId, '97.85', 'QA-FINAL-CYCLE-CASH', self::EVIDENCE)['count'];
@@ -10467,6 +10491,20 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
                 'approved_on' => $storedReview->approved_on], '2026-12-01');
         $this->assertTrue($termsCheck['document_terms_matched'], json_encode($termsCheck));
         $this->assertFalse($termsCheck['closure_authorized']);
+        $custodyStored = DB::table('financial_carry_terms')->where('id', $custodyIssued['proposal_id'])->sole();
+        $custodyReview = DB::table('financial_carry_reviews')->where('id', $custodyApproved['review_id'])->sole();
+        $custodyProposal = json_decode($custodyStored->proposal_json, true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame(60, $custodyProposal['amount_minor']);
+        $this->assertSame((int) $collector->id, $custodyProposal['responsible_user_id']);
+        $custodySource = collect($carryInventory['rows'])->firstWhere('row', 'custody:'.$session->id);
+        $this->assertNotNull($custodySource);
+        $this->assertSame($custodySource['source_hash'], $custodyProposal['source_hash']);
+        $this->assertSame($custodySource['source_identity'], $custodyProposal['source_identity']);
+        $custodyCheck = app(\App\Support\FinancialCarryTermsPolicy::class)->inspect($custodySource, $custodyProposal,
+            ['proposal_hash' => $custodyReview->proposal_hash, 'approved_by' => (int) $custodyReview->approved_by,
+                'approved_on' => $custodyReview->approved_on], '2026-12-01');
+        $this->assertTrue($custodyCheck['document_terms_matched'], json_encode($custodyCheck));
+        $this->assertFalse($custodyCheck['closure_authorized']);
         $this->assertSame(hash('sha256', json_encode($carryInventory, JSON_THROW_ON_ERROR)), $readiness['carry_source_inventory_hash']);
         $this->assertTrue($carryInventory['recorded_sources_matched']);
         $this->assertFalse($carryInventory['due_dates_verified']);
