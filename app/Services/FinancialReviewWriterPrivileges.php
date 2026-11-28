@@ -28,6 +28,10 @@ final class FinancialReviewWriterPrivileges
                 $expectedWorker, $ordinaryRuntime,
                 $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(\PDO::FETCH_COLUMN),
                 $pdo->query('SELECT CURRENT_ROLE()')->fetchColumn());
+            if ($pdo->query('SELECT @@SESSION.time_zone')->fetchColumn() !== '+00:00') {
+                $result['accepted'] = false;
+                $result['issues'][] = 'review_worker_utc_session_required';
+            }
             if (! app(FinancialConnectionIntegrity::class)->active()) {
                 $result['accepted'] = false;
                 $result['issues'][] = 'review_worker_constraints_disabled';
