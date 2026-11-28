@@ -119,8 +119,14 @@ final class FinancialOpeningContinuityDiagnostic
         }
         $previous = $this->journal->inspect('water', (int) $prior[0]->id)['state'];
         $snapshot = $this->snapshot($previous);
+        $hashes = [];
+        foreach ($snapshot['rows'] as $row) {
+            $hashes[$row['sector'].':'.$row['key']] = $row['source_hash'];
+        }
+        ksort($hashes, SORT_STRING);
         return $base + ['predecessor_journal_verified' => true, 'predecessor_hash' => $previous['closure']['hash'],
-            'rows' => $this->rows($snapshot), 'carries' => $this->carries($snapshot, $previous['next']), 'issues' => []];
+            'rows' => $this->rows($snapshot), 'row_source_hashes' => $hashes,
+            'carries' => $this->carries($snapshot, $previous['next']), 'issues' => []];
     }
 
     private function snapshot(array $state): array

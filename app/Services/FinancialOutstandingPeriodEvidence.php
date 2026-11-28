@@ -421,6 +421,20 @@ final class FinancialOutstandingPeriodEvidence
         }
         if ($issues === []) {
             $base['recorded_adjacent_rollforward_verified'] = true;
+            // A fully settled, zero-balance physical source can disappear
+            // from the active period inventory. Bind its exact previous
+            // cutoff source bytes before permitting structural retirement.
+            $retired = [];
+            foreach (['transit' => [$oldTransit, 'transfer_id'], 'custody' => [$oldCustody, 'session_id']] as $sector => [$section, $field]) {
+                foreach ($section['rows'] as $row) {
+                    $key = $sector.':'.$row[$field];
+                    if ($row['closing_minor'] === 0 && ! isset($after[$key])) {
+                        $retired[$key] = hash('sha256', json_encode($row, JSON_THROW_ON_ERROR));
+                    }
+                }
+            }
+            ksort($retired, SORT_STRING);
+            $base['retired_zero_source_hashes'] = $retired;
             $base['prior_source_hash'] = hash('sha256', json_encode([
                 'period_id' => (int) $p->id, 'transit' => $oldTransit, 'custody' => $oldCustody,
                 'held' => $oldHeld, 'variance_exposure' => $oldVariance], JSON_THROW_ON_ERROR));

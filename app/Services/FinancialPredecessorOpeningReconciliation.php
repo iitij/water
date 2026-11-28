@@ -96,6 +96,19 @@ final class FinancialPredecessorOpeningReconciliation
         ksort($openings, SORT_STRING);
         foreach ($saved as $key => $row) {
             if (! array_key_exists($key, $openings)) {
+                $retired = $outstanding['adjacent_carry'] ?? [];
+                $sourceHash = $retired['retired_zero_source_hashes'][$key] ?? null;
+                // Do not excuse a missing balance merely because it is zero.
+                // The independently replayed prior source must match the
+                // actual predecessor snapshot's source hash.
+                if (($retired['recorded_adjacent_rollforward_verified'] ?? false) === true
+                    && in_array(explode(':', $key, 2)[0], ['transit', 'custody'], true)
+                    && SignedMinor::parse($row['closing']) === 0
+                    && is_string($sourceHash) && preg_match('/\A[0-9a-f]{64}\z/', $sourceHash)
+                    && ($predecessor['row_source_hashes'][$key] ?? null) === $sourceHash) {
+                    $base['retired_zero_rows'][] = $key;
+                    continue;
+                }
                 $base['issues'][] = ['code' => 'opening_predecessor_row_missing', 'row' => $key];
                 continue;
             }

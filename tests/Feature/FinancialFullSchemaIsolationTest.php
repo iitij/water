@@ -611,6 +611,56 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
             $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 12, 'active_freeze_uuid' => null]);
             $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
+
+            // Provision the next period with the migration/administrative
+            // fixture, then receive the actual carried transfer as runtime.
+            $db->setDefaultConnection($admin);
+            $nextId = DB::table('financial_periods')->insertGetId(['scope_key' => 'water', 'month' => '2026-12',
+                'start_on' => '2026-12-01', 'next_on' => '2027-01-01', 'state' => 'OPEN', 'version' => 0]);
+            $use('runtime');
+            $december = new DateTimeImmutable('2026-12-03T08:30:00Z');
+            $this->travelTo(\Carbon\Carbon::instance($december));
+            $receiveCarried = fn () => $transfer->receive($receiver, $pendingId,
+                ['amount' => '5.00', 'reference' => 'QA-CARRIED-RECEIPT', 'received_on' => '2026-12-03',
+                    'evidence' => 'Independent synthetic next-period receipt'],
+                '10000011-1111-4111-8111-111111111111', $december);
+            $this->assertTrue($receiveCarried()['registry_created']);
+            $this->assertFalse($receiveCarried()['registry_created']);
+            $this->assertSame(7725, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertSame(12825, $register->inspect($actor, $toId)['provisional_recorded_balance_minor']);
+            $this->travelTo(\Carbon\Carbon::parse('2026-12-31T15:00:00Z'));
+            foreach ([$fromId => '77.25', $toId => '128.25'] as $accountId => $amount) {
+                $count = $counts->record($actor, $accountId, $amount, 'QA-DEC-FINAL-'.$accountId,
+                    'Synthetic next-period independent cash count');
+                $this->assertSame(0, (int) $count['count']['variance_minor']);
+                $counts->review($receiver, (int) $count['count']['id'], true,
+                    'Synthetic next-period independent count review');
+            }
+            $use('close');
+            $nextCutoff = new DateTimeImmutable('2027-01-01T00:00:00+03:00');
+            $this->travelTo(\Carbon\Carbon::instance($nextCutoff));
+            $closeActor = \App\Models\User::query()->findOrFail($actor->id);
+            $this->actingAs($closeActor, 'sanctum');
+            $nextReport = $diagnostic->inspect($closeActor, $nextId, $nextCutoff);
+            $this->assertTrue($nextReport['source']['scanned_sources_match'], json_encode($nextReport['source']));
+            $this->assertSame(1, $nextReport['source']['registry_events']);
+            $nextOutstanding = $nextReport['outstanding_period_evidence'];
+            $this->assertTrue($nextOutstanding['adjacent_carry']['recorded_adjacent_rollforward_verified'],
+                json_encode($nextOutstanding['adjacent_carry']));
+            $this->assertSame(1, $nextOutstanding['adjacent_carry']['matched_sources']);
+            $carried = collect($nextOutstanding['transit']['rows'])->firstWhere('transfer_id', $pendingId);
+            $this->assertSame(500, $carried['opening_minor']);
+            $this->assertSame(500, $carried['received_minor']);
+            $this->assertSame(0, $carried['closing_minor']);
+            $this->assertTrue($nextReport['predecessor_evidence']['predecessor_journal_verified']);
+            $opening = $nextReport['predecessor_opening_reconciliation'];
+            $this->assertTrue($opening['matched'], json_encode($opening));
+            $this->assertContains('transit:'.$sent['transfer']['id'], $opening['retired_zero_rows']);
+            $this->assertContains('custody:'.$session->id, $opening['retired_zero_rows']);
+            $this->assertFalse($nextReport['closure_authorized']);
+            $this->assertDatabaseCount('financial_posting_operations', 20);
+            $this->assertDatabaseCount('financial_posting_events', 23);
+            $this->assertDatabaseCount('financial_period_closures', 1);
         } finally {
             $db->setDefaultConnection($admin);
             foreach (['runtime', 'review', 'close'] as $role) $db->purge('full_'.$role);
