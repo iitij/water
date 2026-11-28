@@ -33,8 +33,24 @@ final class FinancialClosePrivilegeIntent
         array $envelopes, array $identities, array $keys, FinancialPrivilegeChallengeJournal $journal): array
     {
         return $this->locked($actor, $periodId, $action, $command, $now, $deployment, $revision,
-            static fn (array $context): array => $journal->consume($envelopes,
-                $context + ['challenge' => $challenge], $identities, $keys, time()));
+            function (array $context) use ($journal, $envelopes, $challenge, $identities, $keys): array {
+                ksort($identities, SORT_STRING);
+                if ($identities !== $this->configuredIdentities()) {
+                    return ['bundle_verified' => false, 'challenge_consumed' => false,
+                        'issues' => ['close_privilege_intent_identity_mismatch'],
+                        'exclusive_entrypoints_verified' => false, 'closure_authorized' => false];
+                }
+                return $journal->consume($envelopes, $context + ['challenge' => $challenge],
+                    $identities, $keys, time());
+            });
+    }
+
+    /** Bind the expected verifier identities to the actual worker configuration. */
+    private function configuredIdentities(): array
+    {
+        return ['close' => config('database.financial_close_worker_identity'),
+            'review' => config('database.financial_review_worker_identity'),
+            'runtime' => config('database.financial_runtime_identity')];
     }
 
     private function locked(User $actor, int $periodId, string $action, array $command,
@@ -83,12 +99,13 @@ final class FinancialClosePrivilegeIntent
                 'period_state' => $inventory['period_state'], 'period_version' => $inventory['period_version'],
                 'fence_epoch' => $inventory['fence_epoch'], 'active_freeze_uuid' => $inventory['active_freeze_uuid'],
                 'journal_hash' => $previousHash, 'manifest_hash' => $inventory['cutoff_manifest_hash'],
-                'readiness_hash' => $inventory['inventory_hash']];
+                'readiness_hash' => $inventory['inventory_hash'],
+                'writer_identities' => $this->configuredIdentities()];
             $pdo = $identity[1];
             $context = ['deployment' => $deployment, 'revision' => $revision,
                 'database' => (string) $pdo->query('SELECT DATABASE()')->fetchColumn(),
                 'server_uuid' => (string) $pdo->query('SELECT @@GLOBAL.server_uuid')->fetchColumn(),
-                'close_intent_hash' => hash('sha256', "water.financial.close-intent.v1\n".
+                'close_intent_hash' => hash('sha256', "water.financial.close-intent.v2\n".
                     json_encode($intent, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR))];
             $boundary->assertLocked($identity);
             $result = $callback($context);
