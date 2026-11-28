@@ -94,8 +94,17 @@ final class FinancialCloseCoordinator
             // The verifier is an additional, server-side prerequisite.
             // It never supplies facts or replaces the business proof.
             // Abort remains available for independent emergency recovery.
-            if ($action !== 'abort' && $this->privilegeVerification !== null) {
-                $this->privilegeVerification->requireLocked((int) $period->id, $action, $actorId, $command, $now, $identity);
+            if ($action !== 'abort') {
+                // Only disposable test fixtures may supply synthetic business
+                // proof without a signed privilege challenge. The actual
+                // readiness adapter never receives that exception.
+                $syntheticFixture = app()->environment('testing')
+                    && ! ($this->proof instanceof FinancialCloseReadinessProofSource);
+                $this->need($syntheticFixture || $this->privilegeVerification !== null,
+                    'close_privilege_verification_required');
+                if ($this->privilegeVerification !== null) {
+                    $this->privilegeVerification->requireLocked((int) $period->id, $action, $actorId, $command, $now, $identity);
+                }
             }
             $evidence = $this->proof->evidence($action, $state, $actorId);
             $this->need(is_array($evidence['facts'] ?? null), 'close_proof_missing');
