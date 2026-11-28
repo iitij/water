@@ -65,6 +65,7 @@ final class FinancialCloseJournalReader
                 'approve' => 'FROZEN>CLOSED', 'abort' => 'FROZEN>OPEN',
                 default => '',
             }, 'close_journal_transition');
+            $this->verifyTransition($state, $cmd, $next, $row->recorded_at_utc);
             $state = $next;
             $previousHash = $row->result_state_hash;
             $history[$row->command_uuid] = $state;
@@ -86,6 +87,87 @@ final class FinancialCloseJournalReader
             $this->need($stored === null, 'close_unexpected_snapshot');
         }
         return [$state, $previousHash, $history];
+    }
+
+    /**
+     * Replay the pure policy against the recorded command and result. The
+     * reconstructed facts here are structural placeholders, NOT independent
+     * proof of authorization, source completeness or writer drainage.
+     */
+    private function verifyTransition(array $before, array $cmd, array $after, string $recorded): void
+    {
+        try {
+            $policy = app(FinancialClosePolicy::class);
+            $action = $cmd['action'];
+            $command = $cmd['command'];
+            $actor = $cmd['actor'];
+            $time = \DateTimeImmutable::createFromFormat('!Y-m-d\TH:i:s.u\Z', $recorded, new \DateTimeZone('UTC'));
+            $this->need($time !== false && $time->format('Y-m-d\TH:i:s.u\Z') === $recorded
+                && is_int($actor) && $actor > 0, 'close_journal_transition_invalid');
+            $allowed = match ($action) {
+                'freeze' => ['reason', 'uuid', 'version'],
+                'prepare' => ['attempt_uuid', 'uuid', 'version'],
+                'approve' => ['attempt_uuid', 'snapshot_hash', 'uuid', 'version'],
+                'abort' => ['attempt_uuid', 'reason', 'uuid', 'version'],
+            };
+            $this->need(array_keys($command) === $allowed, 'close_journal_transition_invalid');
+            $attempt = $before['attempt'];
+            $epoch = $action === 'freeze' ? $this->counter($after['attempt']['epoch']) - 1 : $attempt['epoch'];
+            if ($action === 'freeze' && $before['aborted'] !== []) {
+                $last = $before['aborted'][array_key_last($before['aborted'])];
+                // Other periods can advance the shared fence in between.
+                $this->need($epoch >= $last['release_epoch']
+                    && $recorded >= $last['at'], 'close_journal_transition_invalid');
+            }
+            $facts = ['scope' => $before['scope'], 'authorized' => $action === 'freeze' ? 'request' : $action,
+                'actor' => $actor, 'actor_active' => true, 'gate_held' => true, 'state_verified' => true,
+                'scope_fenced' => $before['state'] === 'FROZEN', 'epoch' => $epoch,
+                'request_unused' => true, 'predecessor_verified' => true,
+                'predecessor_hash' => $action === 'freeze' ? $after['attempt']['predecessor_hash'] : $attempt['predecessor_hash'],
+                'writers_drained' => true, 'coverage_verified' => true, 'no_unexplained_variance' => true,
+                'carry_evidence_verified' => true, 'snapshot_verified' => true];
+            if ($action === 'prepare') {
+                $saved = $after['attempt']['prepared']['snapshot'];
+                $input = $this->snapshotInput($saved);
+                $facts['manifest_hash'] = $saved['manifest_hash'];
+                $expected = $policy->prepare($before, $command, $facts, $input, $time);
+            } elseif ($action === 'approve') {
+                $facts['manifest_hash'] = $attempt['prepared']['snapshot']['manifest_hash'];
+                $facts['snapshot_hash'] = $attempt['prepared']['hash'];
+                $expected = $policy->approve($before, $command, $facts, $time);
+            } elseif ($action === 'freeze') {
+                $expected = $policy->freeze($before, $command, $facts, $time);
+            } else {
+                $expected = $policy->abort($before, $command, $facts, $time);
+            }
+            $this->need($expected === $after, 'close_journal_transition_invalid');
+        } catch (\Throwable $error) {
+            throw new DomainException('close_journal_transition_invalid', 0, $error);
+        }
+    }
+
+    private function snapshotInput(array $saved): array
+    {
+        $rows = [];
+        foreach ($saved['rows'] as $row) {
+            foreach (['opening', 'movement', 'closing', 'allocated', 'surplus'] as $field) {
+                if (array_key_exists($field, $row)) {
+                    $this->need(is_string($row[$field]), 'close_journal_transition_invalid');
+                    $row[$field] = \App\Support\SignedMinor::parse($row[$field]);
+                }
+            }
+            $rows[] = $row;
+        }
+        $carries = [];
+        foreach ($saved['carries'] as $carry) {
+            [$sector, $key] = explode(':', $carry['row'], 2);
+            $this->need(is_string($carry['amount']), 'close_journal_transition_invalid');
+            $carries[] = ['id' => $carry['id'], 'sector' => $sector, 'row_key' => $key,
+                'amount' => \App\Support\SignedMinor::parse($carry['amount']), 'owner' => $carry['owner'],
+                'due_on' => $carry['due_on'], 'evidence_hash' => $carry['evidence_hash']];
+        }
+        return ['manifest_hash' => $saved['manifest_hash'], 'coverage' => $saved['coverage'],
+            'rows' => $rows, 'carries' => $carries];
     }
 
     private function counter(mixed $raw): int

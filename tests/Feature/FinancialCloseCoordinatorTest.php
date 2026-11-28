@@ -427,6 +427,46 @@ final class FinancialCloseCoordinatorTest extends TestCase
         $this->assertSame('FROZEN', DB::table('financial_periods')->where('month', '2026-11')->value('state'));
     }
 
+    public function test_rehashed_invalid_close_transition_is_rejected_without_further_writes(): void
+    {
+        $this->freeze();
+        $periodId = (int) DB::table('financial_periods')->where('month', '2026-11')->value('id');
+        $original = DB::table('financial_close_commands')->where('command_uuid', self::FREEZE)->sole();
+        $encode = static fn (array $value): string => json_encode($value,
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $read = fn () => DB::transaction(fn () => app(\App\Services\FinancialCloseJournalReader::class)->inspect('water', $periodId));
+        foreach (['requester', 'reason', 'frozen_at', 'prepared'] as $field) {
+            $changed = json_decode($original->result_state_bytes, true, flags: JSON_THROW_ON_ERROR);
+            $changed['attempt'][$field] = match ($field) {
+                'requester' => 2, 'reason' => 'Different recorded reason',
+                'frozen_at' => '2026-12-02T00:00:00.000000Z', 'prepared' => ['invalid' => true],
+            };
+            $bytes = $encode($changed);
+            DB::unprepared('DROP TRIGGER close_cmd_reject_update');
+            try {
+                DB::table('financial_close_commands')->where('command_uuid', self::FREEZE)
+                    ->update(['result_state_bytes' => $bytes, 'result_state_hash' => hash('sha256', $bytes)]);
+            } finally {
+                app(\App\Services\FinancialCloseJournalProtection::class)->install();
+            }
+            $this->rejects('close_journal_transition_invalid', $read);
+            $this->rejects('close_journal_transition_invalid', fn () => $this->prepare());
+            $this->assertDatabaseCount('financial_close_commands', 1);
+            $this->assertDatabaseCount('financial_period_closures', 0);
+        }
+        DB::unprepared('DROP TRIGGER close_cmd_reject_update');
+        try {
+            DB::table('financial_close_commands')->where('command_uuid', self::FREEZE)
+                ->update(['result_state_bytes' => $original->result_state_bytes, 'result_state_hash' => $original->result_state_hash]);
+        } finally {
+            app(\App\Services\FinancialCloseJournalProtection::class)->install();
+        }
+        $prepared = $this->prepare();
+        $this->assertSame('CLOSED', $this->command('approve', 3,
+            $this->approval($prepared['result']['attempt']['prepared']['hash']))['current_state']);
+        $this->assertSame('CLOSED', $read()['state']['state']);
+    }
+
     private function prepareFollowingPeriod(bool $shiftBalances = false, ?array $priorCarries = null, ?array $followingCarries = null): array
     {
         $this->proof->nextCarries = $priorCarries;
