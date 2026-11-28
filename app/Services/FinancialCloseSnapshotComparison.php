@@ -95,4 +95,78 @@ final class FinancialCloseSnapshotComparison
             static fn (array $issue): bool => $issue['code'] !== 'snapshot_comparison_manifest_mismatch');
         return $base;
     }
+
+
+    /**
+     * Compare the conserved carry amounts with independently replayed sources.
+     * The journal reader checks canonical structure. Its due date and owner
+     * fields, however, do not prove that a real obligation has those terms.
+     */
+    public function inspectCarries(array $state, array $inventory): array
+    {
+        $snapshot = $state['state'] === 'CLOSED' ? ($state['closure']['snapshot'] ?? null)
+            : ($state['attempt']['prepared']['snapshot'] ?? null);
+        $base = ['snapshot_present' => is_array($snapshot), 'recorded_amounts_matched' => false,
+            'matched_rows' => [], 'amount_issues' => [], 'term_issues' => [],
+            'due_dates_verified' => false, 'owner_authority_verified' => false,
+            'carry_evidence_verified' => false, 'closure_authorized' => false,
+            'uncovered_sectors' => ['recoverable']];
+        if (! is_array($snapshot) || ! is_array($snapshot['carries'] ?? null)
+            || ! array_is_list($snapshot['carries'])) {
+            $base['amount_issues'][] = ['code' => 'stored_carry_snapshot_missing'];
+            return $base;
+        }
+        if (($inventory['recorded_sources_matched'] ?? false) !== true) {
+            $base['amount_issues'][] = ['code' => 'stored_carry_sources_unverified'];
+            return $base;
+        }
+        $expected = [];
+        foreach ($inventory['rows'] as $row) {
+            $key = $row['row'];
+            if (isset($expected[$key]) || ! is_int($row['amount_minor']) || $row['amount_minor'] <= 0) {
+                $base['amount_issues'][] = ['code' => 'stored_carry_source_identity_or_amount', 'row' => $key];
+                continue;
+            }
+            $expected[$key] = $row['amount_minor'];
+        }
+        $actual = $ids = [];
+        foreach ($snapshot['carries'] as $carry) {
+            $key = $carry['row'];
+            $id = $carry['id'];
+            if (isset($ids[$id]) || ! is_string($carry['amount'] ?? null)) {
+                $base['amount_issues'][] = ['code' => 'stored_carry_identity_or_amount', 'row' => $key];
+                continue;
+            }
+            $ids[$id] = true;
+            try {
+                $amount = SignedMinor::parseUnsigned($carry['amount']);
+                if ($amount <= 0) throw new DomainException('stored_carry_amount');
+                $actual[$key] = SignedMinor::add($actual[$key] ?? 0, $amount);
+            } catch (DomainException|\InvalidArgumentException|\OverflowException $error) {
+                $base['amount_issues'][] = ['code' => 'stored_carry_identity_or_amount', 'row' => $key];
+                continue;
+            }
+            // No production due-date or responsible-owner document exists in
+            // this source inventory. A self-consistent saved date or digest
+            // (including the source-row hash itself) is not such a document.
+            $base['term_issues'][] = ['code' => 'stored_carry_due_date_unverified', 'id' => $id, 'row' => $key];
+            $base['term_issues'][] = ['code' => 'stored_carry_owner_authority_unverified', 'id' => $id, 'row' => $key];
+        }
+        $keys = array_unique(array_merge(array_keys($expected), array_keys($actual)));
+        sort($keys, SORT_STRING);
+        foreach ($keys as $key) {
+            if (! isset($expected[$key])) {
+                $base['amount_issues'][] = ['code' => 'stored_carry_unmatched_source', 'row' => $key];
+            } elseif (! isset($actual[$key])) {
+                $base['amount_issues'][] = ['code' => 'stored_carry_missing', 'row' => $key];
+            } elseif ($expected[$key] !== $actual[$key]) {
+                $base['amount_issues'][] = ['code' => 'stored_carry_amount_mismatch', 'row' => $key,
+                    'expected_minor' => $expected[$key], 'actual_minor' => $actual[$key]];
+            } else {
+                $base['matched_rows'][] = $key;
+            }
+        }
+        $base['recorded_amounts_matched'] = $base['amount_issues'] === [];
+        return $base;
+    }
 }
