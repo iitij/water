@@ -737,6 +737,38 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $now, 'full_schema_qa', $revision);
                 $this->assertSame('water_test', $context['database']);
                 $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $context['close_intent_hash']);
+                // Independently reconstruct the signed intent, including the
+                // full snapshot hash, from the locked source diagnostic.
+                $this->assertSame($context, $intentService->context($closeActor, $periodId, 'freeze', $freeze,
+                    $now, 'full_schema_qa', $revision));
+                $snapshotReport = app(\App\Services\FinancialCloseEvidenceDiagnostic::class)->inspect($closeActor, $periodId, $now);
+                $snapshotCandidate = app(\App\Services\FinancialCloseSnapshotCandidate::class)->inspect($snapshotReport);
+                $this->assertTrue($snapshotCandidate['recorded_snapshot_matched'], json_encode($snapshotCandidate));
+                $snapshotInventory = $snapshotReport['readiness_inventory'];
+                $intentCommand = $freeze;
+                ksort($intentCommand, SORT_STRING);
+                $journalHash = DB::transaction(function () use ($periodId): ?string {
+                    DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
+                    $period = DB::table('financial_periods')->where('id', $periodId)->lockForUpdate()->sole();
+                    $base = app(FinancialClosePolicy::class)->open('water', $period->month, 'Asia/Aden');
+                    [, $hash] = app(\App\Services\FinancialCloseJournalReader::class)->load($period, $base);
+                    return $hash;
+                });
+                $intent = ['scope' => 'water', 'period_id' => $periodId, 'month' => $snapshotReport['month'],
+                    'action' => 'freeze', 'actor' => (int) $closeActor->id, 'command' => $intentCommand,
+                    'period_state' => $snapshotInventory['period_state'], 'period_version' => $snapshotInventory['period_version'],
+                    'fence_epoch' => $snapshotInventory['fence_epoch'], 'active_freeze_uuid' => $snapshotInventory['active_freeze_uuid'],
+                    'journal_hash' => $journalHash, 'manifest_hash' => $snapshotInventory['cutoff_manifest_hash'],
+                    'readiness_hash' => $snapshotInventory['inventory_hash'],
+                    'candidate_snapshot_hash' => $snapshotCandidate['candidate_hash'],
+                    'writer_identities' => ['close' => config('database.financial_close_worker_identity'),
+                        'review' => config('database.financial_review_worker_identity'),
+                        'runtime' => config('database.financial_runtime_identity')]];
+                $hashIntent = static fn (array $data): string => hash('sha256', "water.financial.close-intent.v3\n".
+                    json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+                $this->assertSame($context['close_intent_hash'], $hashIntent($intent));
+                $this->assertNotSame($context['close_intent_hash'],
+                    $hashIntent(array_replace($intent, ['candidate_snapshot_hash' => str_repeat('0', 64)])));
                 $context['challenge'] = $journal->issue($context, time());
                 $capture = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
                 $keys = $identities = $envelopes = [];
