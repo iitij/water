@@ -20,7 +20,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
     public function __construct(private FinancialPostingRegistry $registry,
         private TreasuryHeldCashLiabilityService $held) {}
 
-    public function inspect(int $periodId): array
+    public function inspect(int $periodId, ?DateTimeImmutable $asOf = null): array
     {
         if (DB::transactionLevel() <= 0 || $periodId <= 0) {
             throw new DomainException('held_period_requires_gate');
@@ -31,6 +31,15 @@ final class FinancialHeldLiabilityPeriodDiagnostic
         $this->held->verifyCoverage();
         $start = $period->start_on;
         $next = $period->next_on;
+        if ($asOf !== null) {
+            $context = FinancialWriteGate::currentContext();
+            $local = $asOf->setTimezone(new DateTimeZone('Asia/Aden'));
+            if ($context['scope'] !== 'water' || $context['period_id'] !== $periodId
+                || $context['effective_on'] !== $local->format('Y-m-d')) {
+                throw new DomainException('held_period_requires_current_gate');
+            }
+            $next = $local->modify('+1 day')->format('Y-m-d');
+        }
         $rows = [];
         $totals = array_fill_keys(['recorded_opening_unidentified_minor', 'recorded_opening_identified_minor',
             'recognized_minor', 'assigned_minor', 'paid_minor', 'credited_minor',
@@ -40,7 +49,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
         foreach (DB::table('treasury_held_cash_liabilities')->orderBy('id')->lockForUpdate()->get() as $lot) {
             $posting = DB::table('treasury_postings')->where('id', $lot->treasury_posting_id)->lockForUpdate()->sole();
             if ($posting->effective_on >= $next) continue;
-            $this->registeredBeforeCutoff($lot->operation_uuid, $posting->effective_on);
+            $this->registeredBeforeCutoff($lot->operation_uuid, $posting->effective_on, $asOf);
             $amount = SignedMinor::parseUnsigned($lot->amount_minor);
             $before = ['recognized' => 0, 'assigned' => 0, 'paid' => 0, 'credited' => 0,
                 'authorized' => 0, 'cancelled' => 0];
@@ -57,7 +66,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
             foreach (DB::table('treasury_held_cash_assignments')->where('liability_id', $lot->id)
                 ->orderBy('operation_uuid')->lockForUpdate()->get() as $assignment) {
                 if ($assignment->effective_on >= $next) continue;
-                $this->registeredBeforeCutoff($assignment->operation_uuid, $assignment->effective_on);
+                $this->registeredBeforeCutoff($assignment->operation_uuid, $assignment->effective_on, $asOf);
                 $assigned = SignedMinor::parseUnsigned($assignment->amount_minor);
                 $record('assigned', $assignment->effective_on, $assigned);
                 $opening = $assignment->effective_on < $start ? $assigned : 0;
@@ -66,7 +75,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
                 $paidInPeriod = $creditedInPeriod = 0;
                 foreach (DB::table('treasury_held_cash_payouts')->where('assignment_uuid', $assignment->operation_uuid)
                     ->orderBy('operation_uuid')->lockForUpdate()->get() as $payout) {
-                    if ($payout->effective_on < $next) $this->registeredBeforeCutoff($payout->operation_uuid, $payout->effective_on);
+                    if ($payout->effective_on < $next) $this->registeredBeforeCutoff($payout->operation_uuid, $payout->effective_on, $asOf);
                     $minor = SignedMinor::parseUnsigned($payout->amount_minor);
                     $record('paid', $payout->effective_on, $minor);
                     if ($payout->effective_on < $start) $opening = SignedMinor::subtract($opening, $minor);
@@ -75,7 +84,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
                 }
                 foreach (TreasuryHeldCashCredit::query()->where('assignment_uuid', $assignment->operation_uuid)
                     ->orderBy('id')->lockForUpdate()->get() as $credit) {
-                    if ($credit->effective_on < $next) $this->registeredBeforeCutoff($credit->operation_uuid, $credit->effective_on);
+                    if ($credit->effective_on < $next) $this->registeredBeforeCutoff($credit->operation_uuid, $credit->effective_on, $asOf);
                     $minor = AccountMoney::stored($credit);
                     $record('credited', $credit->effective_on, $minor);
                     if ($credit->effective_on < $start) $opening = SignedMinor::subtract($opening, $minor);
@@ -89,7 +98,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
                 foreach (DB::table('treasury_held_cash_payout_authorizations')->where('assignment_uuid', $assignment->operation_uuid)
                     ->orderBy('operation_uuid')->lockForUpdate()->get() as $auth) {
                     if ($auth->effective_on >= $next) continue;
-                    $this->auditBeforeCutoff('treasury.held_cash_payout_authorized', $auth->operation_uuid, $auth->effective_on);
+                    $this->auditBeforeCutoff('treasury.held_cash_payout_authorized', $auth->operation_uuid, $auth->effective_on, $asOf);
                     $minor = SignedMinor::parseUnsigned($auth->amount_minor);
                     $record('authorized', $auth->effective_on, $minor);
                     $cancel = DB::table('treasury_held_cash_payout_cancellations')
@@ -97,7 +106,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
                     $paid = DB::table('treasury_held_cash_payouts')
                         ->where('operation_uuid', $auth->operation_uuid)->lockForUpdate()->first();
                     if ($cancel) {
-                        if ($cancel->effective_on < $next) $this->auditBeforeCutoff('treasury.held_cash_payout_cancelled', $cancel->operation_uuid, $cancel->effective_on);
+                        if ($cancel->effective_on < $next) $this->auditBeforeCutoff('treasury.held_cash_payout_cancelled', $cancel->operation_uuid, $cancel->effective_on, $asOf);
                         $record('cancelled', $cancel->effective_on, $minor);
                     }
                     $terminal = $cancel?->effective_on ?? $paid?->effective_on;
@@ -154,17 +163,17 @@ final class FinancialHeldLiabilityPeriodDiagnostic
     /** verifyCoverage() already reconstructs the operation payload and all
      * source legs. A valid payload alone does not establish the recording time.
      * Evaluate each relevant source against its OWN period, not the report month. */
-    private function registeredBeforeCutoff(string $uuid, string $date): void
+    private function registeredBeforeCutoff(string $uuid, string $date, ?DateTimeImmutable $asOf = null): void
     {
         $op = DB::table('financial_posting_operations')->where('operation_uuid', $uuid)
             ->where('scope_key', 'water')->lockForUpdate()->first();
         if (! $op || $op->effective_on !== $date) {
             throw new DomainException('held_period_registry_source_missing');
         }
-        $this->beforeCutoff($date, $op->recorded_at_utc, (int) $op->period_id);
+        $this->beforeCutoff($date, $op->recorded_at_utc, (int) $op->period_id, $asOf);
     }
 
-    private function auditBeforeCutoff(string $event, string $uuid, string $date): void
+    private function auditBeforeCutoff(string $event, string $uuid, string $date, ?DateTimeImmutable $asOf = null): void
     {
         $audit = AuditEvent::query()->where('event', $event)
             ->where('entity_type', 'held_cash_payout_authorization')->where('entity_id', $uuid)
@@ -173,10 +182,10 @@ final class FinancialHeldLiabilityPeriodDiagnostic
         if (! is_string($recorded) || $recorded === '') {
             throw new DomainException('held_period_recording_time_invalid');
         }
-        $this->beforeCutoff($date, $recorded);
+        $this->beforeCutoff($date, $recorded, null, $asOf);
     }
 
-    private function beforeCutoff(string $date, string $recorded, ?int $periodId = null): void
+    private function beforeCutoff(string $date, string $recorded, ?int $periodId = null, ?DateTimeImmutable $asOf = null): void
     {
         $periods = DB::table('financial_periods')->where('scope_key', 'water')
             ->where('start_on', '<=', $date)->where('next_on', '>', $date)->lockForUpdate()->get();
@@ -188,6 +197,7 @@ final class FinancialHeldLiabilityPeriodDiagnostic
         $at = new DateTimeImmutable($recorded, $utc);
         $end = new DateTimeImmutable($periods[0]->next_on, $zone);
         if ($at >= $end) throw new DomainException('held_period_source_recorded_after_cutoff');
+        if ($asOf !== null && $at > $asOf) throw new DomainException('held_period_source_not_yet_recorded');
         if ($at->setTimezone($zone)->format('Y-m-d') < $date) {
             throw new DomainException('held_period_recording_time_invalid');
         }
