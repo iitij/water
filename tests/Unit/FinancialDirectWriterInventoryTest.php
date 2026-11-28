@@ -18,6 +18,10 @@ final class FinancialDirectWriterInventoryTest extends TestCase
             'held_cash_payout_cancellation', 'held_cash_payout', 'held_cash_credit',
             'custody_shortage_recovery_proposal', 'custody_shortage_recovery_approval',
             'custody_shortage_loss_proposal_and_approval',
+            'transit_carry_terms_proposal_and_approval',
+            'custody_carry_terms_proposal_and_approval',
+            'held_carry_terms_proposal_and_approval',
+            'custody_recoverable_proposal_and_approval',
         ], array_column($rows, 'family'));
         foreach ($rows as $row) {
             self::assertFalse($row['listed_guards_active']);
