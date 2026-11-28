@@ -15761,5 +15761,63 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame(50, $dec['rows'][0]['written_off_receivable_minor']);
         $this->assertSame($nov, $read($novId));
         $this->assertFalse($dec['closure_authorized']);
+
+        // Exercise the same candidate and comparison code used by the close
+        // diagnostic, with the actual persisted shortage sources. Other
+        // sector inputs are deliberately empty for this focused test.
+        $accounts = ['matched' => true, 'rows' => []];
+        $physical = ['matched' => true];
+        $held = ['matched' => true];
+        $subscriberProof = ['all_cutoff_accounts_match' => true,
+            'allocation_policy_verified' => true, 'rows' => []];
+        $source = fn (int $id) => DB::transaction(function () use ($id) {
+            DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
+            return app(\App\Services\FinancialOutstandingPeriodEvidence::class)->inspect($id);
+        });
+        $novSource = $source($novId);
+        $decSource = $source($decId);
+        $candidateWriter = app(\App\Services\FinancialCloseCandidateRows::class);
+        $novRows = $candidateWriter->inspect($accounts, $novSource, $physical, $held, $subscriberProof);
+        $decRows = $candidateWriter->inspect($accounts, $decSource, $physical, $held, $subscriberProof);
+        $this->assertTrue($novRows['matched'], json_encode($novRows));
+        $this->assertTrue($decRows['matched'], json_encode($decRows));
+        $this->assertTrue($novRows['recoverable_candidate_rows_matched']);
+        $this->assertTrue($decRows['recoverable_candidate_rows_matched']);
+        $key = 'recoverable:'.$sessionId;
+        $indexed = static fn (array $candidate): array => collect($candidate['rows'])
+            ->keyBy(fn ($row) => $row['sector'].':'.$row['key'])->all();
+        $novDebt = $indexed($novRows)[$key];
+        $decDebt = $indexed($decRows)[$key];
+        $this->assertSame([0, 80, 80], [$novDebt['opening'], $novDebt['movement'], $novDebt['closing']]);
+        $this->assertSame([80, -80, 0], [$decDebt['opening'], $decDebt['movement'], $decDebt['closing']]);
+        $this->assertSame(['recoverable'], $novRows['uncovered_sectors']);
+        $this->assertFalse($novRows['closure_authorized']);
+        $snapshot = array_map(static function (array $row): array {
+            foreach (['opening', 'movement', 'closing'] as $field) $row[$field] = (string) $row[$field];
+            return $row;
+        }, $novRows['rows']);
+        $manifest = str_repeat('e', 64);
+        $state = ['state' => 'CLOSED', 'closure' => ['snapshot' => ['manifest_hash' => $manifest, 'rows' => $snapshot]]];
+        $comparison = app(\App\Services\FinancialCloseSnapshotComparison::class);
+        $matched = $comparison->inspect($state, $novRows, $manifest);
+        $this->assertTrue($matched['snapshot_rows_matched'], json_encode($matched));
+        $this->assertContains($key, $matched['matched_rows']);
+        $this->assertFalse($matched['closure_authorized']);
+        $wrong = $state;
+        foreach ($wrong['closure']['snapshot']['rows'] as &$row) {
+            if ($row['sector'] === 'recoverable') $row['closing'] = '81';
+        }
+        unset($row);
+        $this->assertFalse($comparison->inspect($wrong, $novRows, $manifest)['snapshot_rows_matched']);
+        $predecessor = ['predecessor_hash' => $manifest, 'predecessor_journal_verified' => true,
+            'rows' => collect($snapshot)->keyBy(fn ($row) => $row['sector'].':'.$row['key'])->all()];
+        $openingCheck = app(\App\Services\FinancialPredecessorOpeningReconciliation::class);
+        $opening = $openingCheck->inspect($predecessor, $accounts, $decSource, $physical, $held, $subscriberProof);
+        $this->assertTrue($opening['matched'], json_encode($opening));
+        $this->assertTrue($opening['recoverable_candidate_openings_matched']);
+        $this->assertContains(['row' => $key, 'opening_minor' => 80], $opening['matched_rows']);
+        $this->assertFalse($opening['independent_opening_verified']);
+        $predecessor['rows'][$key]['closing'] = '81';
+        $this->assertFalse($openingCheck->inspect($predecessor, $accounts, $decSource, $physical, $held, $subscriberProof)['matched']);
     }
 }
