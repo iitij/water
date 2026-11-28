@@ -45,6 +45,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $collector->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
         $receiver = \App\Models\User::factory()->create(['role' => 'admin']);
         $receiver->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
+        $shortCollector = \App\Models\User::factory()->create(['role' => 'admin']);
+        $shortCollector->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
+        $surplusCollector = \App\Models\User::factory()->create(['role' => 'admin']);
+        $surplusCollector->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
         $subscriber = \App\Models\Subscriber::create(['name' => 'Synthetic full schema subscriber',
             'square_id' => \App\Models\Square::create(['name' => 'Synthetic full schema square'])->id, 'status' => 'active']);
         \App\Models\Tariff::create(['name' => 'Synthetic tariff', 'unit_price' => '0.10', 'is_active' => true]);
@@ -223,13 +227,65 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('cash_handovers', 1);
             $this->assertDatabaseCount('treasury_postings', 4);
             $this->assertSame(8025, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            // Two independent till discrepancies. Recovery is real new cash;
+            // unexplained surplus is reserved, not released as free liquidity.
+            $shortFund = $treasury->fund($shortCollector, $actor, $fromId, '10.00',
+                'QA-SHORT-FUND', 'Synthetic shortage funding evidence',
+                '10000001-1111-4111-8111-111111111111', $postingNow);
+            $shortSession = $sessions->close($shortFund['session'], '8.00', 'Synthetic shortage count', $shortCollector);
+            $this->assertSame('-2.00', $shortSession->variance_amount);
+            $shortSession = $sessions->decide($shortSession, true, $receiver);
+            $this->assertTrue($handover->receive($actor, (int) $shortSession->id, $fromId, '8.00',
+                'QA-SHORT-HANDOVER', '2026-11-25', 'Synthetic physical shortage handover',
+                '10000002-1111-4111-8111-111111111111', $postingNow)['registry_created']);
+            $this->assertSame(7825, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $runtimeActor = \App\Models\User::query()->findOrFail($actor->id);
+            $runtimeReceiver = \App\Models\User::query()->findOrFail($receiver->id);
+            $this->actingAs($runtimeActor, 'sanctum');
+            $recoveryUuid = '10000003-1111-4111-8111-111111111111';
+            $recoveryProposal = app(\App\Services\CustodyShortageRecoveryProposal::class);
+            $recovery = app(\App\Services\CustodyShortageRecoveryWriter::class);
+            $requestRecovery = fn () => $recoveryProposal->propose($runtimeActor, (int) $shortSession->id,
+                $fromId, 'QA-SHORT-RECOVERY', 'Synthetic physical recovery evidence', $recoveryUuid, $postingNow, 200);
+            $this->assertTrue($requestRecovery()['created']);
+            $this->assertFalse($requestRecovery()['created']);
+            $this->assertDatabaseCount('custody_shortage_recoveries', 0);
+            try {
+                $recovery->approve($runtimeActor, (int) $shortSession->id, $postingNow, $recoveryUuid);
+                $this->fail('Proposer approved own recovery.');
+            } catch (DomainException $e) {
+                $this->assertSame('shortage_recovery_independence', $e->getMessage());
+            }
+            $this->actingAs($runtimeReceiver, 'sanctum');
+            $recover = fn () => $recovery->approve($runtimeReceiver, (int) $shortSession->id, $postingNow, $recoveryUuid);
+            $recovered = $recover();
+            $this->assertTrue($recovered['registry_created']);
+            $this->assertSame(200, $recovered['recovered_minor']);
+            $this->assertFalse($recover()['registry_created']);
+            $this->assertDatabaseCount('custody_shortage_recoveries', 1);
+            $this->assertSame(8025, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $surplusFund = $treasury->fund($surplusCollector, $actor, $fromId, '10.00',
+                'QA-SURPLUS-FUND', 'Synthetic surplus funding evidence',
+                '10000004-1111-4111-8111-111111111111', $postingNow);
+            $surplusSession = $sessions->close($surplusFund['session'], '12.00', 'Synthetic surplus count', $surplusCollector);
+            $this->assertSame('2.00', $surplusSession->variance_amount);
+            $surplusSession = $sessions->decide($surplusSession, true, $receiver);
+            $surplusHandover = fn () => $handover->receive($actor, (int) $surplusSession->id, $fromId, '12.00',
+                'QA-SURPLUS-HANDOVER', '2026-11-25', 'Synthetic surplus physical handover',
+                '10000005-1111-4111-8111-111111111111', $postingNow);
+            $this->assertTrue($surplusHandover()['registry_created']);
+            $this->assertFalse($surplusHandover()['registry_created']);
+            $this->assertSame(200, DB::transaction(fn () => app(\App\Services\HandoverSurplusReservation::class)->forAccount($fromId)));
+            $this->assertSame(8225, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertDatabaseCount('payments', 1);
+            $this->assertDatabaseCount('transactions', 2);
             $pending = $transfer->dispatch($actor, array_replace($out, ['amount' => '5.00',
                 'reference' => 'QA-FULL-PENDING']), 'ffffffff-ffff-4fff-8fff-ffffffffffff', $postingNow);
             $this->assertTrue($pending['registry_created']);
             $pendingId = (int) $pending['transfer']['id'];
-            $this->assertSame(7525, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
-            $this->assertDatabaseCount('financial_posting_operations', 9);
-            $this->assertDatabaseCount('financial_posting_events', 9);
+            $this->assertSame(7725, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertDatabaseCount('financial_posting_operations', 14);
+            $this->assertDatabaseCount('financial_posting_events', 14);
             $periodId = (int) DB::table('financial_periods')->sole()->id;
             $terms = app(\App\Services\FinancialTransitCarryTermsWriter::class);
             $this->actingAs($actor, 'sanctum');
@@ -270,8 +326,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
             $this->assertDatabaseCount('financial_carry_reviews', 1);
-            $this->assertDatabaseCount('financial_posting_operations', 9);
-            $this->assertDatabaseCount('financial_posting_events', 9);
+            $this->assertDatabaseCount('financial_posting_operations', 14);
+            $this->assertDatabaseCount('financial_posting_events', 14);
             $use('close');
             $this->assertDatabaseHas('financial_carry_terms', ['id' => $proposal['proposal_id'],
                 'source_key' => 'transit:'.$pendingId, 'amount_minor' => 500, 'responsible_user_id' => $actor->id,
@@ -294,6 +350,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(1025, $custodyRow['recognized_counted_minor']);
             $this->assertSame(1025, $custodyRow['received_minor']);
             $this->assertSame(0, $custodyRow['closing_minor']);
+            $variance = $outstanding['variance_exposure'];
+            $this->assertSame(200, $variance['new_shortage_minor']);
+            $this->assertSame(200, $variance['recovered_minor']);
+            $this->assertSame(0, $variance['unresolved_shortage_minor']);
+            $this->assertSame(200, $variance['unallocated_surplus_minor']);
+            $this->assertSame(200, $variance['surplus_liquidity_reserve_minor']);
             $this->assertTrue($outstanding['carry_source_inventory']['recorded_sources_matched'], json_encode($outstanding['carry_source_inventory']));
             $termsEvidence = DB::transaction(fn () => app(\App\Services\FinancialCarryTermsEvidence::class)
                 ->inspect($periodId, $outstanding['carry_source_inventory']));
@@ -304,8 +366,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($outstanding['closure_authorized']);
             $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
-            $this->assertSame(9, $coverage['matched_legs']);
-            $this->assertSame(9, $coverage['registry_events']);
+            $this->assertSame(14, $coverage['matched_legs']);
+            $this->assertSame(14, $coverage['registry_events']);
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -322,8 +384,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
-            $this->assertDatabaseCount('financial_posting_operations', 9);
-            $this->assertDatabaseCount('financial_posting_events', 9);
+            $this->assertDatabaseCount('financial_posting_operations', 14);
+            $this->assertDatabaseCount('financial_posting_events', 14);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
