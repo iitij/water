@@ -96,6 +96,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     foreach (['financial_carry_terms', 'financial_carry_reviews',
                         'custody_recoverable_proposals', 'custody_recoverable_approvals'] as $table) {
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
+                        $deny("INSERT INTO {$table} (id) SELECT id FROM {$table} WHERE 1 = 0");
                     }
                 }
                 if ($role !== 'runtime') {
@@ -200,12 +201,66 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(12025, $register->inspect($receiver, $toId)['provisional_recorded_balance_minor']);
             $this->assertDatabaseCount('financial_posting_operations', 7);
             $this->assertDatabaseCount('financial_posting_events', 7);
+            $pending = $transfer->dispatch($actor, array_replace($out, ['amount' => '5.00',
+                'reference' => 'QA-FULL-PENDING']), 'ffffffff-ffff-4fff-8fff-ffffffffffff', $postingNow);
+            $this->assertTrue($pending['registry_created']);
+            $pendingId = (int) $pending['transfer']['id'];
+            $this->assertSame(6500, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertDatabaseCount('financial_posting_operations', 8);
+            $this->assertDatabaseCount('financial_posting_events', 8);
             $periodId = (int) DB::table('financial_periods')->sole()->id;
+            $terms = app(\App\Services\FinancialTransitCarryTermsWriter::class);
+            $this->actingAs($actor, 'sanctum');
+            $propose = fn () => $terms->propose($actor, $pendingId, '2026-12-10',
+                'QA-PENDING-TRANSFER-DOC', str_repeat('a', 64));
+            // A runtime connection cannot impersonate the restricted reviewer.
+            config(['database.financial_review_worker' => true]);
+            try {
+                $propose();
+                $this->fail('Runtime passed the review execution boundary.');
+            } catch (DomainException $e) {
+                $this->assertSame('review_worker_privileges_unverified', $e->getMessage());
+            }
+            $use('review');
+            $proposal = $propose();
+            $this->assertTrue($proposal['created']);
+            $this->assertFalse($propose()['created']);
+            $this->assertFalse($proposal['closure_authorized']);
+            try {
+                $terms->approve($actor, $proposal['proposal_id'], $proposal['proposal_hash']);
+                $this->fail('Responsible sender approved own proposal.');
+            } catch (DomainException $e) {
+                $this->assertSame('carry_terms_review_independence', $e->getMessage());
+            }
+            $this->assertDatabaseCount('financial_carry_reviews', 0);
+            $this->actingAs($receiver, 'sanctum');
+            $approveTerms = fn () => $terms->approve($receiver, $proposal['proposal_id'], $proposal['proposal_hash']);
+            $this->assertTrue($approveTerms()['created']);
+            $this->assertFalse($approveTerms()['created']);
+            $this->assertDatabaseCount('financial_carry_terms', 1);
+            $this->assertDatabaseCount('financial_carry_reviews', 1);
+            $this->assertDatabaseCount('financial_posting_operations', 8);
+            $this->assertDatabaseCount('financial_posting_events', 8);
             $use('close');
+            $this->assertDatabaseHas('financial_carry_terms', ['id' => $proposal['proposal_id'],
+                'source_key' => 'transit:'.$pendingId, 'amount_minor' => 500, 'responsible_user_id' => $actor->id,
+                'proposal_hash' => $proposal['proposal_hash']]);
+            $this->assertDatabaseHas('financial_carry_reviews', ['proposal_id' => $proposal['proposal_id'],
+                'approved_by' => $receiver->id, 'proposal_hash' => $proposal['proposal_hash']]);
+            $this->travelTo(\Carbon\Carbon::instance($now));
+            $outstanding = DB::transaction(fn () => app(\App\Services\FinancialOutstandingPeriodEvidence::class)->inspect($periodId));
+            $this->assertTrue($outstanding['transit']['recorded_rollforward_verified'], json_encode($outstanding['transit']));
+            $this->assertSame(500, $outstanding['transit']['closing_minor']);
+            $row = collect($outstanding['transit']['rows'])->firstWhere('transfer_id', $pendingId);
+            $this->assertNotNull($row);
+            $doc = DB::table('financial_carry_terms')->where('id', $proposal['proposal_id'])->sole();
+            $payload = json_decode($doc->proposal_json, true, 512, JSON_THROW_ON_ERROR);
+            $this->assertSame(hash('sha256', json_encode($row, JSON_THROW_ON_ERROR)), $payload['source_hash']);
+            $this->assertFalse($outstanding['closure_authorized']);
             $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
-            $this->assertSame(7, $coverage['matched_legs']);
-            $this->assertSame(7, $coverage['registry_events']);
+            $this->assertSame(8, $coverage['matched_legs']);
+            $this->assertSame(8, $coverage['registry_events']);
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -222,8 +277,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
-            $this->assertDatabaseCount('financial_posting_operations', 7);
-            $this->assertDatabaseCount('financial_posting_events', 7);
+            $this->assertDatabaseCount('financial_posting_operations', 8);
+            $this->assertDatabaseCount('financial_posting_events', 8);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
