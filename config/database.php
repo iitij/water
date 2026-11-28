@@ -32,6 +32,7 @@ return [
     // Dedicated staging HTTP process, disabled unless explicitly provisioned.
     'financial_front_read_worker' => env('FINANCIAL_FRONT_READ_WORKER', false),
     'financial_front_read_identity' => env('FINANCIAL_FRONT_READ_IDENTITY'),
+    'financial_http_write_worker' => env('FINANCIAL_HTTP_WRITE_WORKER', false),
 
     // Separate staging close process. Do not expose its credentials to the web app.
     'financial_close_worker' => env('FINANCIAL_CLOSE_WORKER', false),
