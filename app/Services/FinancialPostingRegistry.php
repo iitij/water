@@ -49,6 +49,7 @@ final class FinancialPostingRegistry
 
         $this->need(app(FinancialPostingRegistryProtection::class)->active(), 'posting_registry_protection_missing');
         $this->need(app(RegistryPayloadMembershipProtection::class)->active(), 'posting_registry_payload_protection_missing');
+        $this->need(app(RegistryOperationEnvelopeProtection::class)->active(), 'posting_registry_envelope_protection_missing');
         $canonicalLegs = $this->legs($legs);
         // Generic legs are useful in disposable registry-format tests only.
         // A real worker must use a source family and leg with a concrete
@@ -148,6 +149,7 @@ final class FinancialPostingRegistry
 
         $this->need(app(FinancialPostingRegistryProtection::class)->active(), 'posting_registry_protection_missing');
         $this->need(app(RegistryPayloadMembershipProtection::class)->active(), 'posting_registry_payload_protection_missing');
+        $this->need(app(RegistryOperationEnvelopeProtection::class)->active(), 'posting_registry_envelope_protection_missing');
         $epoch = $this->exactCounter($gate->fence_epoch);
         $version = $this->exactCounter($period->version);
         $expected = app(\App\Support\FinancialClosePolicy::class)->open($scope, $period->month, $gate->timezone);
