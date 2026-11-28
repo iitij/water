@@ -22,6 +22,12 @@ return [
     // Enable only for the restricted runtime account after deployment verification.
     'financial_trigger_metadata_routine' => env('FINANCIAL_TRIGGER_METADATA_ROUTINE', false),
 
+    // Dedicated staging review process only; never share its DB credentials
+    // with the ordinary application. The worker uses its own default PDO.
+    'financial_review_worker' => env('FINANCIAL_REVIEW_WORKER', false),
+    'financial_review_worker_identity' => env('FINANCIAL_REVIEW_WORKER_IDENTITY'),
+    'financial_runtime_identity' => env('FINANCIAL_RUNTIME_IDENTITY'),
+
     /*
     |--------------------------------------------------------------------------
     | Database Connections
