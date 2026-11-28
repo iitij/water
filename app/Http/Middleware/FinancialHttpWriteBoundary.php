@@ -1,0 +1,49 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Http\Middleware;
+
+use App\Services\FinancialWriterCoverageDiagnostic;
+use Closure;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\Response;
+
+/** Dedicated prospective HTTP receipt process. Never falls back to an
+ * uninitialized financial scope or switches connections on behalf of a caller.
+ * This inventory is deliberately limited to reviewed cash receipt routes. */
+final class FinancialHttpWriteBoundary
+{
+    public function handle(Request $request, Closure $next): Response
+    {
+        if (config('database.financial_http_write_worker') !== true) {
+            return $next($request);
+        }
+
+        abort_unless(app()->environment(['testing', 'staging']), 503);
+        abort_unless(! config('database.financial_close_worker')
+            && ! config('database.financial_review_worker')
+            && ! config('database.financial_front_read_worker'), 503);
+
+        $path = $request->path();
+        $allowed = $path === 'api/payments'
+            || preg_match('/\Aapi\/subscribers\/[1-9][0-9]*\/collect-payment\z/', $path) === 1;
+        abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST' && $allowed, 403);
+
+        try {
+            $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+            $runtime = $report['runtime'];
+            $verified = DB::transactionLevel() === 0 && $report['observed_role'] === 'runtime'
+                && ($runtime['accepted'] ?? false) === true
+                && ($runtime['close_control_write_isolated'] ?? false) === true
+                && ($runtime['review_document_write_isolated'] ?? false) === true
+                && ($runtime['append_only_write_isolated'] ?? false) === true
+                && DB::table('financial_scopes')->where('scope_key', 'water')->where('mode', 'ACTIVE')->exists();
+        } catch (\Throwable) {
+            abort(503);
+        }
+        abort_unless($verified, 503);
+        return $next($request);
+    }
+}
