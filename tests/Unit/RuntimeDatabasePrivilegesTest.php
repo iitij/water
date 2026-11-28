@@ -119,6 +119,25 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         }
     }
 
+    public function test_runtime_activity_grants_are_narrow_and_not_allowed_for_privileged_workers(): void
+    {
+        $service = new RuntimeDatabasePrivileges();
+        $safe = [self::USAGE,
+            "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
+            "GRANT INSERT ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'"];
+        $activity = "GRANT UPDATE (\x60last_seen_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60devices\x60 TO 'runtime'@'localhost'";
+        $token = str_replace(['last_seen_at', 'devices'], ['last_used_at', 'personal_access_tokens'], $activity);
+        self::assertTrue($service->evaluate('water_test', [...$safe, $activity, $token], true)['accepted']);
+        self::assertTrue($service->evaluateAppendOnlyIsolation('water_test', [...$safe, $activity, $token], true)['accepted']);
+        self::assertFalse($service->evaluate('water_test', [...$safe, $activity, $token])['accepted']);
+        foreach ([str_replace('last_seen_at', 'revoked_at', $activity),
+            str_replace('last_used_at', 'abilities', $token),
+            str_replace('devices', 'invoices', $activity),
+            str_replace('water_test', 'other', $activity), $activity.' WITH GRANT OPTION'] as $bad) {
+            self::assertFalse($service->evaluate('water_test', [...$safe, $bad], true)['accepted']);
+        }
+    }
+
     public function test_rejects_elevated_unknown_global_and_wildcard_grants(): void
     {
         $service = new RuntimeDatabasePrivileges();
