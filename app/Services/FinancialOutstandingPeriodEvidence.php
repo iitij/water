@@ -170,6 +170,32 @@ final class FinancialOutstandingPeriodEvidence
             'source_hash' => hash('sha256', json_encode($row, JSON_THROW_ON_ERROR))];
     }
 
+    /** Resolve a positive held-liability row from the registered subledger.
+     * The creditor identity is not a staff user ID. Staff responsibility is
+     * explicitly designated in the separate independently reviewed terms.
+     */
+    public function prospectiveLiabilityCarry(string $key, DateTimeImmutable $now): array
+    {
+        $context = FinancialWriteGate::currentContext();
+        $today = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        if ($context['scope'] !== 'water' || $context['effective_on'] !== $today
+            || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+            throw new DomainException('carry_liability_requires_current_gate');
+        }
+        if (! preg_match('/\Aliability:(?:lot-[1-9][0-9]*|assignment-[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\z/', $key)) {
+            throw new DomainException('carry_liability_source_invalid');
+        }
+        $held = $this->held->inspect($context['period_id'], $now);
+        $empty = ['rows' => [], 'recorded_rollforward_verified' => true];
+        $inventory = $this->carrySourceInventory($empty, $empty, [
+            'rows' => $held['rows'], 'recorded_rollforward_verified' => $held['registered_held_subledger_rollforward_verified'],
+        ]);
+        foreach ($inventory['rows'] as $row) {
+            if ($row['row'] === $key) return $row;
+        }
+        throw new DomainException('carry_liability_not_outstanding');
+    }
+
     /**
      * Enumerate positive outstanding balances from registered cutoff sources.
      * Source identities are typed: a subscriber or treasury account is not
