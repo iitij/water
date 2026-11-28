@@ -15587,4 +15587,78 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertDatabaseCount('financial_close_commands', 0);
         $this->assertDatabaseCount('financial_period_closures', 0);
     }
+
+
+    public function test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss_recoverable_storage(): void
+    {
+        [, $reviewer, , , , $subscriber] = $this->held();
+        $collector = $this->actor();
+        $proposer = $this->actor();
+        $period = (int) DB::table('financial_periods')->where('month', '2026-11')->value('id');
+        $sessions = app(CashSessionService::class);
+        $session = $sessions->open($collector);
+        app(GatedCashReceiptWriter::class)->collect($collector, (int) $subscriber->id, '2.00',
+            'b7ca5801-8840-48df-9cd5-9fc67d47f016', $this->nowAt(), (int) $session->id);
+        $session = $sessions->decide($sessions->close($session, '0.00', null, $session->user), true, $reviewer);
+        $count = DB::table('audit_events')->where('event', 'cash_session.approved')
+            ->where('entity_id', (string) $session->id)->sole();
+        $this->assertTrue(app(\App\Services\CustodyRecoverableProtection::class)->active());
+        // Disposable direct DML verifies guard behavior only, not legal entitlement.
+        $payload = ['session_id' => (int) $session->id, 'amount_minor' => 200,
+            'document_hash' => hash('sha256', 'disposable recoverable document')];
+        $json = json_encode($payload, JSON_THROW_ON_ERROR);
+        $proposal = ['period_id' => $period, 'cash_session_id' => (int) $session->id,
+            'count_approval_id' => (int) $count->id, 'collector_id' => (int) $collector->id,
+            'proposed_by' => (int) $proposer->id, 'amount_minor' => 200,
+            'proposal_hash' => hash('sha256', $json), 'proposal_json' => $json,
+            'proposed_on' => '2026-11-25', 'recorded_at_utc' => '2026-11-25 08:30:00'];
+        $reject = function (callable $action): void {
+            try {
+                $action();
+                $this->fail('Expected recoverable guard rejection.');
+            } catch (\Illuminate\Database\QueryException $error) {
+                $this->assertStringContainsString('Custody recoverable document is immutable or fenced', $error->getMessage());
+            }
+        };
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'FROZEN']);
+        $reject(fn () => DB::table('custody_recoverable_proposals')->insert($proposal));
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'OPEN']);
+        foreach ([['amount_minor' => 0], ['collector_id' => $reviewer->id],
+            ['proposed_by' => $collector->id], ['count_approval_id' => 999999999],
+            ['proposed_on' => '2026-11-24']] as $change) {
+            $reject(fn () => DB::table('custody_recoverable_proposals')->insert(array_replace($proposal, $change)));
+        }
+        $this->assertDatabaseCount('custody_recoverable_proposals', 0);
+        $id = DB::table('custody_recoverable_proposals')->insertGetId($proposal);
+        $approval = ['period_id' => $period, 'proposal_id' => $id, 'approved_by' => $reviewer->id,
+            'proposal_hash' => $proposal['proposal_hash'], 'approved_on' => '2026-11-25',
+            'recorded_at_utc' => '2026-11-25 09:30:00'];
+        foreach ([['approved_by' => $collector->id], ['approved_by' => $proposer->id],
+            ['proposal_hash' => str_repeat('f', 64)], ['recorded_at_utc' => '2026-11-25 07:30:00']] as $change) {
+            $reject(fn () => DB::table('custody_recoverable_approvals')->insert(array_replace($approval, $change)));
+        }
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'FROZEN']);
+        $reject(fn () => DB::table('custody_recoverable_approvals')->insert($approval));
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'OPEN']);
+        $this->assertDatabaseCount('custody_recoverable_approvals', 0);
+        $reviewId = DB::table('custody_recoverable_approvals')->insertGetId($approval);
+        $before = DB::table('custody_recoverable_proposals')->where('id', $id)->sole();
+        $beforeReview = DB::table('custody_recoverable_approvals')->where('id', $reviewId)->sole();
+        $reject(fn () => DB::table('custody_recoverable_proposals')->where('id', $id)->update(['amount_minor' => 201]));
+        $reject(fn () => DB::table('custody_recoverable_proposals')->where('id', $id)->delete());
+        $reject(fn () => DB::table('custody_recoverable_approvals')->where('id', $reviewId)->update(['approved_by' => $proposer->id]));
+        $reject(fn () => DB::table('custody_recoverable_approvals')->where('id', $reviewId)->delete());
+        if (DB::getDriverName() === 'sqlite') {
+            foreach (['custody_recoverable_proposals' => $proposal, 'custody_recoverable_approvals' => $approval] as $table => $data) {
+                $columns = implode(', ', array_keys($data));
+                $bindings = implode(', ', array_fill(0, count($data), '?'));
+                $reject(fn () => DB::statement("INSERT OR REPLACE INTO {$table} ({$columns}) VALUES ({$bindings})", array_values($data)));
+            }
+        }
+        $this->assertEquals($before, DB::table('custody_recoverable_proposals')->where('id', $id)->sole());
+        $this->assertEquals($beforeReview, DB::table('custody_recoverable_approvals')->where('id', $reviewId)->sole());
+        $this->assertDatabaseCount('custody_recoverable_proposals', 1);
+        $this->assertDatabaseCount('custody_recoverable_approvals', 1);
+        $this->assertDatabaseCount('financial_period_closures', 0);
+    }
 }
