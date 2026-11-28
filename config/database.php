@@ -28,6 +28,10 @@ return [
     'financial_review_worker_identity' => env('FINANCIAL_REVIEW_WORKER_IDENTITY'),
     'financial_runtime_identity' => env('FINANCIAL_RUNTIME_IDENTITY'),
 
+    // Separate staging close process. Do not expose its credentials to the web app.
+    'financial_close_worker' => env('FINANCIAL_CLOSE_WORKER', false),
+    'financial_close_worker_identity' => env('FINANCIAL_CLOSE_WORKER_IDENTITY'),
+
     /*
     |--------------------------------------------------------------------------
     | Database Connections

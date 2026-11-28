@@ -6,6 +6,9 @@ on:
     paths:
       - 'app/Services/FinancialReviewWriterPrivileges.php'
       - 'app/Services/FinancialCloseWriterPrivileges.php'
+      - 'app/Services/FinancialCloseExecutionBoundary.php'
+      - 'app/Services/FinancialCloseCoordinator.php'
+      - 'config/database.php'
       - 'tests/Unit/FinancialCloseWriterPrivilegesTest.php'
       - 'tests/Feature/FinancialCloseWriterLiveIsolationTest.php'
       - 'app/Services/FinancialReviewExecutionBoundary.php'

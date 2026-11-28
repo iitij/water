@@ -68,4 +68,83 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
         $this->assertSame(0, (int) $runtime->query('SELECT COUNT(*) FROM financial_close_commands')->fetchColumn());
         $this->assertSame(0, (int) $runtime->query('SELECT COUNT(*) FROM financial_period_closures')->fetchColumn());
     }
+
+    public function test_close_execution_boundary_rejects_other_accounts_and_binds_transaction(): void
+    {
+        if (getenv('FINANCIAL_REVIEW_ISOLATION_QA') !== '1') {
+            $this->markTestSkipped('Requires disposable MySQL close isolation fixture.');
+        }
+        $db = app('db');
+        $default = $db->getDefaultConnection();
+        $base = array_replace(config('database.connections.mysql'), [
+            'url' => null, 'host' => '127.0.0.1', 'port' => 3306, 'unix_socket' => '',
+            'database' => 'reviewqa', 'timezone' => '+00:00',
+        ]);
+        $settings = [
+            'database.financial_close_worker' => true,
+            'database.financial_close_worker_identity' => 'water_close@%',
+            'database.financial_runtime_identity' => 'water_runtime@%',
+            'database.financial_review_worker_identity' => 'water_review@%',
+            'database.financial_review_worker' => false,
+            'database.financial_trigger_metadata_routine' => true,
+        ];
+        $previous = [];
+        foreach ($settings as $key => $value) $previous[$key] = config($key);
+        config($settings);
+        foreach (['close', 'runtime', 'review'] as $name) {
+            config(['database.connections.close_boundary_'.$name => array_replace($base, [
+                'username' => 'water_'.$name, 'password' => 'disposable_'.$name.'_qa',
+            ])]);
+        }
+        $boundary = app(\App\Services\FinancialCloseExecutionBoundary::class);
+        $coordinator = new \App\Services\FinancialCloseCoordinator(new \App\Support\FinancialClosePolicy(),
+            new class implements \App\Services\FinancialCloseProofSource {
+                public function authorize(string $scope, string $capability, int $actorId): bool
+                { throw new \LogicException('Wrong account reached business authorization.'); }
+                public function evidence(string $action, array $period, int $actorId): array
+                { throw new \LogicException('Wrong account reached evidence.'); }
+            });
+        try {
+            foreach (['runtime', 'review'] as $name) {
+                $db->setDefaultConnection('close_boundary_'.$name);
+                try {
+                    $coordinator->execute('water', '2026-11', 'freeze', 1, [
+                        'uuid' => '11111111-1111-4111-8111-111111111111', 'version' => 0,
+                        'reason' => 'QA only',
+                    ], new \DateTimeImmutable('2026-12-01T00:00:00+03:00'));
+                    $this->fail('Wrong account passed coordinator preflight.');
+                } catch (\DomainException $e) {
+                    $this->assertSame('close_worker_privileges_unverified', $e->getMessage());
+                }
+                $this->assertSame(0, $db->transactionLevel());
+            }
+            $db->setDefaultConnection('close_boundary_close');
+            $identity = $boundary->enter();
+            $this->assertSame($db->connection()->getPdo(), $identity[1]);
+            try {
+                $identity[0]->transaction(function () use ($db, $boundary, $identity): void {
+                    $boundary->assertLocked($identity);
+                    $identity[0]->table('financial_scopes')->where('id', 1)->lockForUpdate()->sole();
+                    $identity[0]->table('financial_scopes')->where('id', 1)->update(['fence_epoch' => 1]);
+                    $db->setDefaultConnection('close_boundary_runtime');
+                    $boundary->assertLocked($identity);
+                    $this->fail('Changed connection passed close boundary.');
+                });
+                $this->fail('Expected connection change rejection.');
+            } catch (\DomainException $e) {
+                $this->assertSame('close_worker_connection_changed', $e->getMessage());
+            }
+            $db->setDefaultConnection('close_boundary_close');
+            $this->assertSame(0, $identity[0]->transactionLevel());
+            $this->assertSame(0, (int) $identity[0]->table('financial_scopes')->value('fence_epoch'));
+            $this->assertSame('OPEN', $identity[0]->table('financial_periods')->value('state'));
+            $this->assertSame(0, $identity[0]->table('financial_close_commands')->count());
+            $this->assertSame(0, $identity[0]->table('financial_period_closures')->count());
+            $this->assertSame($identity[1], $boundary->enter()[1]);
+        } finally {
+            $db->setDefaultConnection($default);
+            foreach (['close', 'runtime', 'review'] as $name) $db->purge('close_boundary_'.$name);
+            config($previous);
+        }
+    }
 }

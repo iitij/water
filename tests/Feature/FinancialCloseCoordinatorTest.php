@@ -553,4 +553,24 @@ final class FinancialCloseCoordinatorTest extends TestCase
         $this->assertFalse($result['carry_continuity_verified']);
         $this->assertFalse($result['closure_authorized']);
     }
+
+    public function test_enabled_close_worker_requires_configured_identity_before_any_journal_write(): void
+    {
+        $keys = ['database.financial_close_worker' => true,
+            'database.financial_close_worker_identity' => null,
+            'database.financial_review_worker' => false];
+        $previous = [];
+        foreach ($keys as $key => $value) $previous[$key] = config($key);
+        config($keys);
+        try {
+            $this->rejects('close_worker_identity_missing', fn () => $this->freeze());
+            $this->assertDatabaseCount('financial_close_commands', 0);
+            $this->assertDatabaseCount('financial_period_closures', 0);
+            $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'OPEN', 'version' => 0]);
+            $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 10]);
+            $this->assertSame(0, DB::transactionLevel());
+        } finally {
+            config($previous);
+        }
+    }
 }

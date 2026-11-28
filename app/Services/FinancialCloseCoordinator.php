@@ -24,7 +24,8 @@ final class FinancialCloseCoordinator
     /** Execute only from a trusted server-side caller, never request facts. */
     public function execute(string $scope, string $month, string $action, int $actorId, array $command, DateTimeImmutable $now): array
     {
-        $this->need(DB::connection()->transactionLevel() === 0, 'close_requires_outer_gate');
+        $boundary = app(FinancialCloseExecutionBoundary::class);
+        $identity = $boundary->enter();
         $this->need(preg_match('/\A[a-z0-9_-]{1,64}\z/', $scope) === 1 && $actorId > 0, 'close_identity');
         $allowed = match ($action) {
             'freeze' => ['reason', 'uuid', 'version'],
@@ -42,7 +43,8 @@ final class FinancialCloseCoordinator
         $hash = hash('sha256', $bytes);
 
         app(FinancialConnectionIntegrity::class)->requireActive();
-        return DB::transaction(function () use ($scope, $month, $action, $actorId, $command, $now, $bytes, $hash): array {
+        return $identity[0]->transaction(function () use ($scope, $month, $action, $actorId, $command, $now, $bytes, $hash, $boundary, $identity): array {
+            $boundary->assertLocked($identity);
             $gate = DB::table('financial_scopes')->where('scope_key', $scope)->lockForUpdate()->first();
             $this->need($gate && $gate->scope_key === $scope && $gate->mode === 'ACTIVE'
                 && $gate->currency === 'YER' && $gate->timezone === 'Asia/Aden'
@@ -84,6 +86,7 @@ final class FinancialCloseCoordinator
                         && $state['state'] === 'CLOSED', 'close_replay_effects_unverified');
                 }
                 app(FinancialConnectionIntegrity::class)->requireActive();
+                $boundary->assertLocked($identity);
                 return ['replayed' => true, 'result' => $history[$command['uuid']], 'current_state' => $state['state']];
             }
 
@@ -102,6 +105,7 @@ final class FinancialCloseCoordinator
                 'abort' => $this->policy->abort($state, $command, $facts, $now),
             };
             $this->need($next['version'] === $state['version'] + 1, 'close_version_did_not_advance');
+            $boundary->assertLocked($identity);
             $resultBytes = $this->encode($next);
             DB::table('financial_close_commands')->insert([
                 'command_uuid' => $command['uuid'], 'period_id' => $period->id,
@@ -136,6 +140,7 @@ final class FinancialCloseCoordinator
                     ]) === 1, 'close_scope_update');
             }
             app(FinancialConnectionIntegrity::class)->requireActive();
+            $boundary->assertLocked($identity);
             return ['replayed' => false, 'result' => $next, 'current_state' => $next['state']];
         }, 1);
     }
