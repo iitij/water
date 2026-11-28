@@ -390,8 +390,36 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $invoice = $invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow);
             $this->assertTrue($invoice['registry_created']);
             $this->assertSame('0.10', $invoice['invoice']->total_amount);
-            $receipt = $receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow);
-            $this->assertTrue($receipt['registry_created']);
+            // Create one receipt through the actual dedicated HTTP writer
+            // and replay through a different supported entrypoint.
+            config(['database.financial_http_write_worker' => true]);
+            app('auth')->forgetGuards();
+            try {
+                $headers = ['Authorization' => 'Bearer '.$issued->plainTextToken,
+                    'X-Device-Id' => $device->device_uuid];
+                $payload = ['subscriber_id' => $subscriber->id, 'amount' => '0.04',
+                    'payment_method' => 'cash', 'payment_date' => '2026-11-25', 'sync_uuid' => $receiptUuid];
+                $this->getJson('/api/me', $headers)->assertForbidden();
+                $this->postJson('/api/refresh', [], $headers)->assertForbidden();
+                $this->postJson('/api/payments', array_replace($payload, ['sync_uuid' => null]), $headers)->assertUnprocessable();
+                $this->assertDatabaseCount('payments', 0);
+                $use('front');
+                $this->postJson('/api/payments', $payload, $headers)->assertStatus(503);
+                $use('runtime');
+                $receiptId = $this->postJson('/api/payments', $payload, $headers)
+                    ->assertCreated()->json('payment.id');
+                $this->postJson('/api/subscribers/'.$subscriber->id.'/collect-payment', $payload, $headers)
+                    ->assertCreated()->assertJsonPath('payment.id', $receiptId);
+                $this->assertDatabaseCount('payments', 1);
+                $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $receiptUuid]);
+                $this->assertDatabaseCount('financial_posting_operations', 2);
+                $this->assertDatabaseCount('financial_posting_events', 2);
+                $this->assertSame(0, DB::transactionLevel());
+            } finally {
+                config(['database.financial_http_write_worker' => false]);
+                $use('runtime');
+                app('auth')->forgetGuards();
+            }
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
