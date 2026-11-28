@@ -1,0 +1,101 @@
+name: Financial full-schema worker isolation
+on:
+  pull_request:
+    branches: ['main']
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'app/Services/Financial*'
+      - 'app/Services/RuntimeDatabasePrivileges.php'
+      - 'database/migrations/**'
+      - 'tests/Feature/FinancialFullSchemaIsolationTest.php'
+      - '.github/workflows/financial-full-schema-isolation.yml'
+permissions:
+  contents: read
+jobs:
+  full-schema-mysql:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: water_test
+      DB_USERNAME: water_qa
+      DB_PASSWORD: disposable_qa_password
+      DB_URL: ''
+      WATER_QA_FULL_SCHEMA_ISOLATION: '1'
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sodium, mbstring, pdo_mysql, pdo_sqlite, dom, curl, fileinfo, gd, intl, zip, bcmath
+          coverage: none
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          test ! -e .env.testing
+          mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
+          composer install --no-interaction --no-progress --prefer-dist
+          git diff --exit-code -- composer.lock
+      - name: Migrate disposable real schema and install protection
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          php artisan migrate:fresh --force
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install();'
+      - name: Provision three disposable restricted identities
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$QA_CONTAINER" mysql -uroot -pdisposable_root_password <<'SQL'
+          CREATE USER 'water_full_runtime'@'%' IDENTIFIED BY 'disposable_full_runtime';
+          CREATE USER 'water_full_review'@'%' IDENTIFIED BY 'disposable_full_review';
+          CREATE USER 'water_full_close'@'%' IDENTIFIED BY 'disposable_full_close';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_runtime'@'%';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_review'@'%';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_close'@'%';
+          GRANT INSERT, UPDATE ON water_test.subscribers TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.financial_carry_terms TO 'water_full_review'@'%';
+          GRANT INSERT ON water_test.financial_carry_reviews TO 'water_full_review'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_proposals TO 'water_full_review'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_approvals TO 'water_full_review'@'%';
+          GRANT UPDATE ON water_test.financial_scopes TO 'water_full_close'@'%';
+          GRANT UPDATE ON water_test.financial_periods TO 'water_full_close'@'%';
+          GRANT INSERT ON water_test.financial_close_commands TO 'water_full_close'@'%';
+          GRANT INSERT ON water_test.financial_period_closures TO 'water_full_close'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_review'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_close'@'%';
+          SQL
+      - name: Verify migrated schema and real close worker with synthetic proof
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialFullSchemaIsolationTest.php

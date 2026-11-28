@@ -1,0 +1,153 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Feature;
+
+use App\Services\FinancialCloseCoordinator;
+use App\Services\FinancialCloseProofSource;
+use App\Services\FinancialGuardInventory;
+use App\Services\FinancialTriggerMetadata;
+use App\Services\FinancialWriteGate;
+use App\Services\FinancialWriterCoverageDiagnostic;
+use App\Support\FinancialClosePolicy;
+use DateTimeImmutable;
+use DomainException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Database\QueryException;
+use Tests\TestCase;
+
+/** Full migrated schema, real restricted accounts, synthetic proof only. */
+final class FinancialFullSchemaIsolationTest extends TestCase
+{
+    public function test_restricted_workers_share_real_guards_and_close_coordinator_journal(): void
+    {
+        if (! app()->environment('testing') || getenv('WATER_QA_FULL_SCHEMA_ISOLATION') !== '1'
+            || DB::getDriverName() !== 'mysql' || DB::getDatabaseName() !== 'water_test') {
+            $this->markTestSkipped('Requires disposable full-schema isolation fixture.');
+        }
+        $db = app('db');
+        $admin = $db->getDefaultConnection();
+        $this->assertTrue(app(FinancialTriggerMetadata::class)->deploymentVerified());
+        $expected = app(FinancialGuardInventory::class)->inspect();
+        $this->assertNotEmpty($expected);
+        $this->assertNotContains(false, $expected, json_encode($expected));
+        $this->assertDatabaseCount('financial_scopes', 0);
+        DB::table('financial_scopes')->insert(['scope_key' => 'water', 'currency' => 'YER',
+            'timezone' => 'Asia/Aden', 'mode' => 'ACTIVE', 'calendar_version' => 1, 'fence_epoch' => 10]);
+        DB::table('financial_periods')->insert(['scope_key' => 'water', 'month' => '2026-11',
+            'start_on' => '2026-11-01', 'next_on' => '2026-12-01', 'state' => 'OPEN', 'version' => 0]);
+        $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
+            'database.financial_review_worker_identity' => 'water_full_review@%',
+            'database.financial_close_worker_identity' => 'water_full_close@%',
+            'database.financial_trigger_metadata_routine' => true,
+            'database.financial_close_worker' => false, 'database.financial_review_worker' => false];
+        $previous = [];
+        foreach ($settings as $key => $value) $previous[$key] = config($key);
+        config($settings);
+        foreach (['runtime', 'review', 'close'] as $role) {
+            config(['database.connections.full_'.$role => array_replace(config('database.connections.'.$admin), [
+                'url' => null, 'username' => 'water_full_'.$role, 'password' => 'disposable_full_'.$role,
+                'timezone' => '+00:00',
+            ])]);
+        }
+        $use = static function (string $role) use ($db): void {
+            $db->setDefaultConnection('full_'.$role);
+            config(['database.financial_close_worker' => $role === 'close',
+                'database.financial_review_worker' => $role === 'review']);
+        };
+        $deny = function (string $sql): void {
+            try {
+                DB::unprepared($sql);
+                $this->fail('Prohibited DML accepted: '.$sql);
+            } catch (QueryException $error) {
+                $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142, 1143]);
+            }
+        };
+        $now = new DateTimeImmutable('2026-12-01T00:00:00+03:00');
+        try {
+            foreach (['runtime', 'review', 'close'] as $role) {
+                $use($role);
+                $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+                $this->assertSame($role, $report['observed_role']);
+                $this->assertTrue($report[$role]['accepted'], json_encode($report));
+                $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
+                if ($role !== 'close') {
+                    $deny('UPDATE financial_scopes SET fence_epoch = fence_epoch WHERE 1 = 0');
+                    $deny('UPDATE financial_periods SET version = version WHERE 1 = 0');
+                    $deny('INSERT INTO financial_close_commands (command_uuid) SELECT command_uuid FROM financial_close_commands WHERE 1 = 0');
+                    $deny('INSERT INTO financial_period_closures (period_id) SELECT period_id FROM financial_period_closures WHERE 1 = 0');
+                }
+                if ($role !== 'review') {
+                    foreach (['financial_carry_terms', 'financial_carry_reviews',
+                        'custody_recoverable_proposals', 'custody_recoverable_approvals'] as $table) {
+                        $deny("DELETE FROM {$table} WHERE 1 = 0");
+                    }
+                }
+                if ($role !== 'runtime') {
+                    $deny('UPDATE subscribers SET id = id WHERE 1 = 0');
+                    $deny('DELETE FROM treasury_postings WHERE 1 = 0');
+                }
+            }
+
+            $proof = new class implements FinancialCloseProofSource {
+                public function authorize(string $scope, string $capability, int $actorId): bool
+                { return $scope === 'water' && in_array($actorId, [1, 2, 3], true); }
+                public function evidence(string $action, array $period, int $actorId): array
+                {
+                    $h = str_repeat('a', 64);
+                    $m = str_repeat('b', 64);
+                    return ['facts' => ['predecessor_verified' => true, 'predecessor_hash' => $h,
+                        'writers_drained' => true, 'coverage_verified' => true,
+                        'no_unexplained_variance' => true, 'carry_evidence_verified' => true,
+                        'manifest_hash' => $m, 'snapshot_verified' => true,
+                        'snapshot_hash' => $period['attempt']['prepared']['hash'] ?? null,
+                        'persisted_effects_verified' => true],
+                        'snapshot' => ['manifest_hash' => $m,
+                            'coverage' => array_fill_keys(['allocation', 'bank', 'cash', 'custody',
+                                'liability', 'recoverable', 'subscriber', 'transit'], true),
+                            'rows' => [
+                                ['sector' => 'subscriber', 'key' => 'S1', 'opening' => -10025,
+                                    'movement' => 0, 'closing' => -10025, 'source_hash' => $h],
+                                ['sector' => 'subscriber', 'key' => 'S2', 'opening' => 10025,
+                                    'movement' => 0, 'closing' => 10025, 'source_hash' => $h],
+                            ], 'carries' => []]];
+                }
+            };
+            $coordinator = new FinancialCloseCoordinator(new FinancialClosePolicy(), $proof);
+            $uuid = '11111111-1111-4111-8111-111111111111';
+            $freeze = ['uuid' => $uuid, 'version' => 0, 'reason' => 'Synthetic full schema QA'];
+            $use('runtime');
+            app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25',
+                new DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context): void {
+                    $this->assertSame(10, $context['epoch']);
+                });
+            $use('close');
+            $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
+            $use('runtime');
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25',
+                    new DateTimeImmutable('2026-11-25T08:30:00Z'), fn () => $this->fail('Frozen scope admitted runtime writer.'));
+                $this->fail('Frozen scope not rejected.');
+            } catch (DomainException $e) {
+                $this->assertSame('financial_scope_not_active', $e->getMessage());
+            }
+            $use('close');
+            $prepared = $coordinator->execute('water', '2026-11', 'prepare', 2, [
+                'uuid' => '22222222-2222-4222-8222-222222222222', 'version' => 1, 'attempt_uuid' => $uuid], $now);
+            $approve = ['uuid' => '33333333-3333-4333-8333-333333333333', 'version' => 2,
+                'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
+            $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
+            $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
+            $this->assertDatabaseCount('financial_close_commands', 3);
+            $this->assertDatabaseCount('financial_period_closures', 1);
+            $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
+            $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 12, 'active_freeze_uuid' => null]);
+            $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
+        } finally {
+            $db->setDefaultConnection($admin);
+            foreach (['runtime', 'review', 'close'] as $role) $db->purge('full_'.$role);
+            config($previous);
+        }
+    }
+}
