@@ -20,7 +20,7 @@ final class FinancialOpeningContinuityDiagnostic
     {
     }
 
-    public function inspect(int $periodId): array
+    public function inspect(int $periodId, bool $verifyRecordedTransitions = false): array
     {
         if (DB::transactionLevel() === 0) throw new DomainException('opening_continuity_requires_gate');
         $current = $this->journal->inspect('water', $periodId)['state'];
@@ -28,6 +28,7 @@ final class FinancialOpeningContinuityDiagnostic
         $issues = [];
         $carryIssues = [];
         $unchangedCarries = 0;
+        $recorded = null;
         $currentCarries = $this->carries($snapshot, $current['next']);
         $prior = DB::table('financial_periods')->where('scope_key', 'water')
             ->where('next_on', $current['start'])->orderBy('id')->lockForUpdate()->get();
@@ -48,8 +49,13 @@ final class FinancialOpeningContinuityDiagnostic
                     $issues[] = ['code' => 'predecessor_hash_mismatch'];
                 }
                 $priorCarries = $this->carries($previousSnapshot, $previous['next']);
+                if ($verifyRecordedTransitions) {
+                    $recorded = app(FinancialTransitCarrySettlementEvidence::class)->inspect($periodId, $current, $previous);
+                }
                 foreach ($priorCarries as $id => $carry) {
                     if (! isset($currentCarries[$id])) {
+                        if (($recorded['recorded_settlements_matched'] ?? false)
+                            && in_array($id, $recorded['settled_carry_ids'], true)) continue;
                         $carryIssues[] = ['code' => 'carry_settlement_or_removal_requires_proof', 'id' => $id];
                         continue;
                     }
@@ -74,6 +80,8 @@ final class FinancialOpeningContinuityDiagnostic
                     // No disappearing keys, even when their balance is zero:
                     // retirement requires a separate, explicit source policy.
                     if (! isset($after[$key])) {
+                        if (($recorded['recorded_settlements_matched'] ?? false)
+                            && in_array($key, $recorded['retired_zero_rows'], true)) continue;
                         $issues[] = ['code' => 'predecessor_row_missing', 'row' => $key];
                         continue;
                     }
@@ -97,8 +105,12 @@ final class FinancialOpeningContinuityDiagnostic
             'adjacent_snapshots_match' => $issues === [], 'root_opening_verified' => false,
             'opening_source_verified' => false,
             'carry_snapshot_issues' => $carryIssues, 'unchanged_carries' => $unchangedCarries,
-            'carry_snapshots_unchanged' => $issues === [] && $carryIssues === [],
-            'carry_continuity_verified' => false, 'closure_authorized' => false];
+            'carry_snapshots_unchanged' => $issues === [] && $carryIssues === []
+                && ($recorded['settled_carry_ids'] ?? []) === [],
+            'carry_continuity_verified' => false, 'closure_authorized' => false]
+            + ($verifyRecordedTransitions ? ['recorded_transition_evidence' => $recorded,
+                'recorded_carry_transitions_matched' => $issues === [] && $carryIssues === []
+                    && ($recorded['recorded_settlements_matched'] ?? false)] : []);
     }
 
     /** Read predecessor rows before preparation, without inventing a root opening.

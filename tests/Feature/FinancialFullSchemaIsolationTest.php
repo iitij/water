@@ -111,11 +111,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
 
             $proof = new class implements FinancialCloseProofSource {
                 public ?array $recordedSnapshot = null;
+                public ?string $predecessorHash = null;
                 public function authorize(string $scope, string $capability, int $actorId): bool
                 { return $scope === 'water' && in_array($actorId, [1, 2, 3], true); }
                 public function evidence(string $action, array $period, int $actorId): array
                 {
-                    $h = str_repeat('a', 64);
+                    $h = $this->predecessorHash ?? str_repeat('a', 64);
                     $m = $this->recordedSnapshot['manifest_hash'] ?? str_repeat('b', 64);
                     return ['facts' => ['predecessor_verified' => true, 'predecessor_hash' => $h,
                         'writers_drained' => true, 'coverage_verified' => true,
@@ -661,6 +662,34 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_operations', 20);
             $this->assertDatabaseCount('financial_posting_events', 23);
             $this->assertDatabaseCount('financial_period_closures', 1);
+            $nextCandidate = $builder->inspect($nextReport);
+            $this->assertTrue($nextCandidate['recorded_snapshot_matched'], json_encode($nextCandidate));
+            $this->assertSame([], $nextCandidate['snapshot']['carries']);
+            $proof->recordedSnapshot = $nextCandidate['snapshot'];
+            $proof->predecessorHash = $closed['result']['closure']['hash'];
+            $nextUuid = '41111111-1111-4111-8111-111111111111';
+            $coordinator->execute('water', '2026-12', 'freeze', 1,
+                ['uuid' => $nextUuid, 'version' => 0, 'reason' => 'Synthetic second-period QA'], $nextCutoff);
+            $nextPrepared = $coordinator->execute('water', '2026-12', 'prepare', 2,
+                ['uuid' => '42222222-2222-4222-8222-222222222222', 'version' => 1,
+                    'attempt_uuid' => $nextUuid], $nextCutoff);
+            $nextApprove = ['uuid' => '43333333-3333-4333-8333-333333333333', 'version' => 2,
+                'attempt_uuid' => $nextUuid, 'snapshot_hash' => $nextPrepared['result']['attempt']['prepared']['hash']];
+            $nextClosed = $coordinator->execute('water', '2026-12', 'approve', 3, $nextApprove, $nextCutoff);
+            $this->assertSame('CLOSED', $nextClosed['current_state']);
+            $checked = $diagnostic->inspect($closeActor, $nextId, $nextCutoff);
+            $this->assertTrue($checked['snapshot_continuity']['adjacent_snapshots_match'], json_encode($checked['snapshot_continuity']));
+            $this->assertTrue($checked['snapshot_continuity']['recorded_carry_transitions_matched'], json_encode($checked['snapshot_continuity']));
+            $this->assertFalse($checked['snapshot_continuity']['carry_snapshots_unchanged']);
+            $this->assertSame([$candidate['snapshot']['carries'][0]['id']],
+                $checked['snapshot_continuity']['recorded_transition_evidence']['settled_carry_ids']);
+            $this->assertNotContains('snapshot_continuity_unmatched', $checked['blockers']);
+            $this->assertTrue($checked['stored_snapshot_comparison']['snapshot_rows_matched']);
+            $this->assertTrue($checked['stored_snapshot_comparison']['manifest_matched']);
+            $this->assertFalse($checked['closure_authorized']);
+            $this->assertDatabaseCount('financial_close_commands', 6);
+            $this->assertDatabaseCount('financial_period_closures', 2);
+            $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 14, 'active_freeze_uuid' => null]);
         } finally {
             $db->setDefaultConnection($admin);
             foreach (['runtime', 'review', 'close'] as $role) $db->purge('full_'.$role);

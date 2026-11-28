@@ -91,7 +91,7 @@ final class FinancialCloseEvidenceDiagnostic
         if ($period->state === 'CLOSED' || $period->state === 'FROZEN') {
             $state = app(FinancialCloseJournalReader::class)->inspect('water', $periodId)['state'];
             if ($state['state'] === 'CLOSED' || is_array($state['attempt']['prepared'] ?? null)) {
-                $continuity = $this->continuity->inspect($periodId);
+                $continuity = $this->continuity->inspect($periodId, true);
                 $journalState = $state;
             }
         }
@@ -124,7 +124,7 @@ final class FinancialCloseEvidenceDiagnostic
         if ($incident['count'] !== 0 || $incident['orphan_accounts'] !== []) $blockers[] = 'unresolved_refund_incidents';
         if ($incident['unposted_cash_refund_minor'] !== 0) $blockers[] = 'unposted_cash_refunds';
         if ($subscriber !== null && ! $subscriber['scanned_accounts_match']) $blockers[] = 'subscriber_accounts_unmatched';
-        if ($continuity !== null && (! $continuity['adjacent_snapshots_match'] || ! $continuity['carry_snapshots_unchanged'])) {
+        if ($continuity !== null && (! $continuity['adjacent_snapshots_match'] || (! $continuity['carry_snapshots_unchanged'] && ! ($continuity['recorded_carry_transitions_matched'] ?? false)))) {
             $blockers[] = 'snapshot_continuity_unmatched';
         }
         if (! app(LedgerProtection::class)->active()) $blockers[] = 'close_ledger_protection_missing';
