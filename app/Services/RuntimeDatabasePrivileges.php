@@ -19,7 +19,7 @@ final class RuntimeDatabasePrivileges
         $pdo = DB::connection()->getPdo();
         $database = $pdo->query('SELECT DATABASE()')->fetchColumn();
         $grants = $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(\PDO::FETCH_COLUMN);
-        $result = $this->evaluate((string) $database, $grants);
+        $result = $this->evaluate((string) $database, $grants, true);
         // SHOW GRANTS alone is insufficient where server-mandatory roles
         // or session roles add effective rights to the runtime identity.
         $roles = $pdo->query('SELECT CURRENT_ROLE()')->fetchColumn();
@@ -35,13 +35,13 @@ final class RuntimeDatabasePrivileges
             $result['accepted'] = false;
             $result['issues'][] = 'runtime_connection_constraints_disabled';
         }
-        $isolation = $this->evaluateCloseControlIsolation((string) $database, $grants);
+        $isolation = $this->evaluateCloseControlIsolation((string) $database, $grants, true);
         $result['close_control_write_isolated'] = $result['accepted'] && $isolation['accepted'];
         $result['close_control_issues'] = array_values(array_unique(array_merge($result['issues'], $isolation['issues'])));
-        $documents = $this->evaluateReviewDocumentIsolation((string) $database, $grants);
+        $documents = $this->evaluateReviewDocumentIsolation((string) $database, $grants, true);
         $result['review_document_write_isolated'] = $result['accepted'] && $documents['accepted'];
         $result['review_document_issues'] = array_values(array_unique(array_merge($result['issues'], $documents['issues'])));
-        $appendOnly = $this->evaluateAppendOnlyIsolation((string) $database, $grants);
+        $appendOnly = $this->evaluateAppendOnlyIsolation((string) $database, $grants, true);
         $result['append_only_write_isolated'] = $result['accepted'] && $appendOnly['accepted'];
         $result['append_only_issues'] = array_values(array_unique(array_merge($result['issues'], $appendOnly['issues'])));
         return $result;
@@ -50,9 +50,9 @@ final class RuntimeDatabasePrivileges
     /** Defense in depth for immutable registry and ledger evidence. Ledger
      * UPDATE remains available for exact meter retirement, but never DELETE.
      * Not a complete application privilege manifest. */
-    public function evaluateAppendOnlyIsolation(string $database, array $grants): array
+    public function evaluateAppendOnlyIsolation(string $database, array $grants, bool $allowActivity = false): array
     {
-        $base = $this->evaluate($database, $grants);
+        $base = $this->evaluate($database, $grants, $allowActivity);
         $issues = $base['issues'];
         $appendOnly = ['financial_posting_operations', 'financial_posting_events',
             'treasury_postings', 'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings',
@@ -85,9 +85,9 @@ final class RuntimeDatabasePrivileges
 
     /** Separate operational identity from the privileged close coordinator.
      * A broad DML allowlist is deliberately insufficient for this check. */
-    public function evaluateCloseControlIsolation(string $database, array $grants): array
+    public function evaluateCloseControlIsolation(string $database, array $grants, bool $allowActivity = false): array
     {
-        $base = $this->evaluate($database, $grants);
+        $base = $this->evaluate($database, $grants, $allowActivity);
         $issues = $base['issues'];
         $protected = ['financial_scopes', 'financial_periods', 'financial_close_commands', 'financial_period_closures'];
         foreach ($grants as $grant) {
@@ -110,9 +110,9 @@ final class RuntimeDatabasePrivileges
      * Ordinary application DML must not be able to manufacture attestations.
      * This is a grant diagnostic, not proof of that writer's implementation.
      */
-    public function evaluateReviewDocumentIsolation(string $database, array $grants): array
+    public function evaluateReviewDocumentIsolation(string $database, array $grants, bool $allowActivity = false): array
     {
-        $base = $this->evaluate($database, $grants);
+        $base = $this->evaluate($database, $grants, $allowActivity);
         $issues = $base['issues'];
         $protected = ['financial_carry_terms', 'financial_carry_reviews',
             'custody_recoverable_proposals', 'custody_recoverable_approvals'];
@@ -139,7 +139,7 @@ final class RuntimeDatabasePrivileges
     }
 
     /** No raw grant strings are returned: MariaDB can include credential hashes. */
-    public function evaluate(string $database, array $grants): array
+    public function evaluate(string $database, array $grants, bool $allowActivity = false): array
     {
         $issues = [];
         $hasDml = false;
@@ -148,6 +148,21 @@ final class RuntimeDatabasePrivileges
         }
         $escapedSchema = str_replace('_', '\\_', $database);
         foreach ($grants as $grant) {
+            // HTTP posting workers may update the same narrow activity
+            // columns as the front-read worker. Review and close policies
+            // call evaluate() without this exception.
+            if ($allowActivity && is_string($grant) && preg_match(
+                '/\AGRANT UPDATE \(([^)]+)\) ON \x60'.preg_quote($database, '/').'\x60\.\x60([A-Za-z0-9_]+)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/',
+                trim($grant), $activity)) {
+                $allowed = ['devices' => ['last_seen_at', 'updated_at'],
+                    'personal_access_tokens' => ['last_used_at', 'updated_at']];
+                $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[1]));
+                if (isset($allowed[$activity[2]]) && array_diff($columns, $allowed[$activity[2]]) === []) {
+                    continue;
+                }
+                $issues[] = 'runtime_activity_columns_forbidden';
+                continue;
+            }
             if (is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_read_trigger_metadata\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                 continue;
             }
