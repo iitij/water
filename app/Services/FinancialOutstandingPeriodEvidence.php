@@ -646,6 +646,52 @@ final class FinancialOutstandingPeriodEvidence
 
     /** For a gated residual loss decision, reconstruct the already posted
      * recovery independently rather than trusting its stored amount alone. */
+    /** Rebuild residual shortage before any candidate recognition document.
+     * Pending settlements and confirmed loss decisions cannot be silently
+     * reclassified. Only actual registered recoveries reduce the amount.
+     */
+    public function prospectiveRecoverableSource(CashSession $session, DateTimeImmutable $now): array
+    {
+        $context = FinancialWriteGate::currentContext();
+        $local = $now->setTimezone(new DateTimeZone('Asia/Aden'));
+        if ($context['scope'] !== 'water' || $context['effective_on'] !== $local->format('Y-m-d')
+            || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+            throw new DomainException('recoverable_requires_current_gate');
+        }
+        $id = (int) $session->id;
+        if (AuditEvent::query()->where('entity_type', 'custody_shortage_loss')
+            ->where('entity_id', (string) $id)->lockForUpdate()->first()) {
+            throw new DomainException('recoverable_loss_conflict');
+        }
+        foreach (CustodyShortageRecoveryProposal::forSession($id)->lockForUpdate()->get() as $proposal) {
+            if (! DB::table('custody_shortage_recoveries')->where('proposal_id', $proposal->id)->lockForUpdate()->first()) {
+                throw new DomainException('recoverable_pending_recovery');
+            }
+        }
+        $next = $local->modify('+1 day')->format('Y-m-d');
+        $this->prospectiveAt = $now;
+        try {
+            $source = $this->verifiedShortageSource($session, $next);
+            $approval = AuditEvent::query()->where('id', $source['count_approval_id'])->lockForUpdate()->sole();
+            foreach ([$session->getRawOriginal('approved_at'), $approval->getRawOriginal('occurred_at')] as $at) {
+                if (! is_string($at) || new DateTimeImmutable($at, new DateTimeZone('UTC')) > $now) {
+                    throw new DomainException('recoverable_count_not_yet_recorded');
+                }
+            }
+            $recovery = $this->verifiedPriorRecovery($session, $next);
+            foreach (DB::table('custody_shortage_recoveries')->where('cash_session_id', $id)->lockForUpdate()->get() as $item) {
+                if ($item->effective_on >= $next) throw new DomainException('recoverable_recovery_not_yet_recorded');
+            }
+            $remaining = SignedMinor::subtract($source['shortage_minor'], $recovery['recovered_minor'] ?? 0);
+            if ($remaining <= 0) throw new DomainException('recoverable_no_remaining_shortage');
+            return $source + ['prior_recovery' => $recovery, 'remaining_minor' => $remaining,
+                'count_on' => (new DateTimeImmutable($approval->getRawOriginal('occurred_at'), new DateTimeZone('UTC')))
+                    ->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d')];
+        } finally {
+            $this->prospectiveAt = null;
+        }
+    }
+
     public function verifiedPriorRecovery(CashSession $session, string $next): ?array
     {
         FinancialWriteGate::currentContext();
