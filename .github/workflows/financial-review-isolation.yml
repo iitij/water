@@ -6,6 +6,9 @@ on:
     paths:
       - 'app/Services/FinancialReviewWriterPrivileges.php'
       - 'app/Services/FinancialCloseWriterPrivileges.php'
+      - 'app/Services/FinancialPrivilegeEvidenceBundle.php'
+      - 'app/Services/FinancialPrivilegeEvidenceCapture.php'
+      - 'tests/Unit/FinancialPrivilegeEvidenceBundleTest.php'
       - 'app/Services/FinancialCloseExecutionBoundary.php'
       - 'app/Services/FinancialCloseCoordinator.php'
       - 'app/Services/FinancialWriterCoverageDiagnostic.php'
@@ -113,3 +116,4 @@ jobs:
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialReviewWriterLiveIsolationTest.php
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseWriterPrivilegesTest.php
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseWriterLiveIsolationTest.php
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialPrivilegeEvidenceBundleTest.php

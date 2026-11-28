@@ -1,0 +1,43 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use DomainException;
+use Illuminate\Support\Facades\DB;
+
+/** Staging/CI observation of one actual account. No raw grants or credentials exported. */
+final class FinancialPrivilegeEvidenceCapture
+{
+    public function capture(string $deployment, string $revision, string $challenge, string $secretKey): array
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql'
+            || DB::transactionLevel() !== 0) {
+            throw new DomainException('privilege_evidence_capture_environment_invalid');
+        }
+        $connection = DB::connection();
+        $pdo = $connection->getPdo();
+        $read = static fn (): array => [
+            'identity' => (string) $pdo->query('SELECT CURRENT_USER()')->fetchColumn(),
+            'database' => (string) $pdo->query('SELECT DATABASE()')->fetchColumn(),
+            'server_uuid' => (string) $pdo->query('SELECT @@GLOBAL.server_uuid')->fetchColumn(),
+        ];
+        $before = $read();
+        $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+        $role = $report['observed_role'];
+        if (! in_array($role, FinancialPrivilegeEvidenceBundle::ROLES, true)
+            || DB::connection() !== $connection || $connection->getPdo() !== $pdo || $read() !== $before) {
+            throw new DomainException('privilege_evidence_capture_identity_unverified');
+        }
+        $policy = $report[$role];
+        $accepted = ($policy['accepted'] ?? false) === true;
+        if ($role === 'runtime') {
+            $accepted = $accepted && ($policy['close_control_write_isolated'] ?? false) === true
+                && ($policy['review_document_write_isolated'] ?? false) === true;
+        }
+        $observation = $before + ['role' => $role, 'deployment' => $deployment,
+            'revision' => $revision, 'challenge' => $challenge, 'observed_at' => time(), 'accepted' => $accepted];
+        return app(FinancialPrivilegeEvidenceBundle::class)->sign($observation, $secretKey);
+    }
+}

@@ -1,0 +1,59 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Unit;
+
+use App\Services\FinancialPrivilegeEvidenceBundle;
+use Tests\TestCase;
+
+final class FinancialPrivilegeEvidenceBundleTest extends TestCase
+{
+    public function test_independent_signatures_bind_challenge_deployment_revision_identity_and_freshness(): void
+    {
+        $service = app(FinancialPrivilegeEvidenceBundle::class);
+        $context = ['deployment' => 'staging', 'revision' => str_repeat('a', 40),
+            'challenge' => str_repeat('b', 64), 'server_uuid' => '11111111-2222-3333-4444-555555555555',
+            'database' => 'water'];
+        $now = 1795880000;
+        $envelopes = $identities = $keys = $secrets = [];
+        foreach (FinancialPrivilegeEvidenceBundle::ROLES as $role) {
+            $pair = sodium_crypto_sign_keypair();
+            $keys[$role] = sodium_crypto_sign_publickey($pair);
+            $secrets[$role] = sodium_crypto_sign_secretkey($pair);
+            $identities[$role] = 'water_'.$role.'@%';
+            $envelopes[] = $service->sign($context + ['role' => $role, 'identity' => $identities[$role],
+                'observed_at' => $now, 'accepted' => true], $secrets[$role]);
+        }
+        $verify = fn ($e, $c = null, $t = null, $k = null, $i = null) =>
+            $service->verify($e, $c ?? $context, $i ?? $identities, $k ?? $keys, $t ?? $now);
+        $result = $verify($envelopes);
+        $this->assertTrue($result['bundle_verified']);
+        $this->assertFalse($result['closure_authorized']);
+        $this->assertFalse($result['exclusive_entrypoints_verified']);
+        $this->assertTrue($verify(array_reverse($envelopes))['bundle_verified']);
+        foreach (['deployment' => 'other', 'revision' => str_repeat('c', 40),
+            'challenge' => str_repeat('d', 64), 'database' => 'other',
+            'server_uuid' => 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'] as $field => $value) {
+            $this->assertContains('privilege_evidence_context_mismatch',
+                $verify($envelopes, array_replace($context, [$field => $value]))['issues']);
+        }
+        $this->assertTrue($verify($envelopes, null, $now + 300)['bundle_verified']);
+        $this->assertContains('privilege_evidence_stale_or_future', $verify($envelopes, null, $now + 301)['issues']);
+        $this->assertContains('privilege_evidence_stale_or_future', $verify($envelopes, null, $now - 1)['issues']);
+        $bad = $envelopes;
+        $bad[0]['observation']['accepted'] = false;
+        $this->assertContains('privilege_evidence_signature_invalid', $verify($bad)['issues']);
+        $bad[0] = $service->sign($bad[0]['observation'], $secrets['runtime']);
+        $this->assertContains('privilege_evidence_policy_rejected', $verify($bad)['issues']);
+        $bad = $envelopes;
+        $bad[0] = $service->sign($bad[0]['observation'], $secrets['review']);
+        $this->assertContains('privilege_evidence_signature_invalid', $verify($bad)['issues']);
+        $bad = $envelopes;
+        $bad[1] = $bad[0];
+        $this->assertContains('privilege_evidence_duplicate_role', $verify($bad)['issues']);
+        $this->assertFalse($verify(array_slice($envelopes, 0, 2))['bundle_verified']);
+        $this->assertFalse($verify($envelopes, null, null, array_replace($keys, ['review' => $keys['runtime']]))['bundle_verified']);
+        $this->assertFalse($verify($envelopes, null, null, null, array_replace($identities, ['close' => 'other@%']))['bundle_verified']);
+    }
+}
