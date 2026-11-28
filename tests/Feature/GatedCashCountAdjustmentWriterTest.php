@@ -15284,4 +15284,75 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame(65, app(CashSessionService::class)->expectedAmountMinor($session->fresh()));
         $this->assertSame(25, DB::transaction(fn () => app(\App\Services\HeldCashReservation::class)->protectedForAccount((int) $account['id'])));
     }
+
+
+    public function test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss_carry_storage_guards(): void
+    {
+        $period = (int) DB::table('financial_periods')->where('month', '2026-11')->value('id');
+        $proposer = $this->actor();
+        $owner = $this->actor();
+        $reviewer = $this->actor();
+        $this->assertTrue(app(\App\Services\FinancialCarryTermsProtection::class)->active());
+        $terms = app(\App\Support\FinancialCarryTermsPolicy::class);
+        // Deliberately synthetic direct DML: exercise the database fence,
+        // not authorization of arbitrary new financial documents.
+        $row = ['row' => 'custody:123', 'amount_minor' => 60,
+            'source_identity' => ['collector_user_id' => (int) $owner->id],
+            'source_hash' => hash('sha256', 'synthetic source')];
+        $proposal = $terms->proposal($row, (int) $owner->id, '2026-12-03',
+            'QA-STORAGE-ONLY', hash('sha256', 'synthetic document'), (int) $proposer->id, '2026-11-25');
+        $record = ['period_id' => $period, 'source_key' => $row['row'], 'amount_minor' => $row['amount_minor'],
+            'proposal_hash' => $terms->proposalHash($proposal),
+            'proposal_json' => json_encode($proposal, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+            'responsible_user_id' => (int) $owner->id, 'proposed_by' => (int) $proposer->id,
+            'proposed_on' => '2026-11-25', 'recorded_at_utc' => '2026-11-25 08:30:00'];
+        $proposals = DB::table('financial_carry_terms');
+        $reviews = DB::table('financial_carry_reviews');
+        $reject = function (callable $action): void {
+            try {
+                $action();
+                $this->fail('Expected carry terms guard rejection.');
+            } catch (\Illuminate\Database\QueryException $error) {
+                $this->assertStringContainsString('Financial carry terms are immutable or fenced', $error->getMessage());
+            }
+        };
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'FROZEN']);
+        $reject(fn () => $proposals->insert($record));
+        $this->assertDatabaseCount('financial_carry_terms', 0);
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'OPEN']);
+        $reject(fn () => $proposals->insert(array_replace($record, ['amount_minor' => 0])));
+        $reject(fn () => $proposals->insert(array_replace($record, ['proposed_on' => '2026-11-24'])));
+        $id = (int) $proposals->insertGetId($record);
+        $review = ['period_id' => $period, 'proposal_id' => $id, 'proposal_hash' => $record['proposal_hash'],
+            'approved_by' => (int) $reviewer->id, 'approved_on' => '2026-11-25',
+            'recorded_at_utc' => '2026-11-25 09:30:00'];
+        $reject(fn () => $reviews->insert(array_replace($review, ['approved_by' => (int) $proposer->id])));
+        $reject(fn () => $reviews->insert(array_replace($review, ['approved_by' => (int) $owner->id])));
+        $reject(fn () => $reviews->insert(array_replace($review, ['proposal_hash' => str_repeat('f', 64)])));
+        $reject(fn () => $reviews->insert(array_replace($review, ['recorded_at_utc' => '2026-11-25 07:30:00'])));
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'FROZEN']);
+        $reject(fn () => $reviews->insert($review));
+        DB::table('financial_periods')->where('id', $period)->update(['state' => 'OPEN']);
+        $reviewId = (int) $reviews->insertGetId($review);
+        $before = (array) DB::table('financial_carry_terms')->where('id', $id)->sole();
+        $beforeReview = (array) DB::table('financial_carry_reviews')->where('id', $reviewId)->sole();
+        $reject(fn () => DB::table('financial_carry_terms')->where('id', $id)->update(['amount_minor' => 61]));
+        $reject(fn () => DB::table('financial_carry_terms')->where('id', $id)->delete());
+        $reject(fn () => DB::table('financial_carry_reviews')->where('id', $reviewId)->update(['approved_by' => $owner->id]));
+        $reject(fn () => DB::table('financial_carry_reviews')->where('id', $reviewId)->delete());
+        if (DB::getDriverName() === 'sqlite') {
+            $replace = function (string $table, array $data) use ($reject): void {
+                $columns = implode(', ', array_keys($data));
+                $bindings = implode(', ', array_fill(0, count($data), '?'));
+                $reject(fn () => DB::statement("INSERT OR REPLACE INTO {$table} ({$columns}) VALUES ({$bindings})", array_values($data)));
+            };
+            $replace('financial_carry_terms', array_replace($record, ['amount_minor' => 99]));
+            $replace('financial_carry_reviews', $review);
+        }
+        $this->assertSame($before, (array) DB::table('financial_carry_terms')->where('id', $id)->sole());
+        $this->assertSame($beforeReview, (array) DB::table('financial_carry_reviews')->where('id', $reviewId)->sole());
+        $this->assertDatabaseCount('financial_carry_terms', 1);
+        $this->assertDatabaseCount('financial_carry_reviews', 1);
+        $this->assertDatabaseCount('financial_period_closures', 0);
+    }
 }
