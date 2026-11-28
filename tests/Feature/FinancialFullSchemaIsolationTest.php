@@ -143,6 +143,42 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 new DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context): void {
                     $this->assertSame(10, $context['epoch']);
                 });
+            // A close worker cannot masquerade as a posting worker even
+            // if its caller disables the close flag or swaps the default PDO.
+            $probeGate = app(FinancialWriteGate::class);
+            $probe = fn () => $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                fn () => $this->fail('Wrong account admitted to writer gate.'));
+            $use('close');
+            try {
+                $probe();
+                $this->fail('Close process entered writer gate.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_close_worker_forbidden', $error->getMessage());
+            }
+            config(['database.financial_close_worker' => false]);
+            try {
+                $probe();
+                $this->fail('Close identity masqueraded as runtime.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+            }
+            $use('runtime');
+            $beforeName = DB::table('subscribers')->where('id', $subscriber->id)->value('name');
+            try {
+                $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($subscriber, $use): void {
+                        DB::table('subscribers')->where('id', $subscriber->id)->update(['name' => 'Rollback probe']);
+                        $use('close');
+                    });
+                $this->fail('Connection substitution accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_transaction_changed', $error->getMessage());
+            } finally {
+                $use('runtime');
+            }
+            $this->assertSame($beforeName, DB::table('subscribers')->where('id', $subscriber->id)->value('name'));
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertDatabaseCount('financial_posting_operations', 0);
             $deny('UPDATE tariff_catalog_locks SET marker = marker WHERE id = 1');
             $invoiceWriter = app(\App\Services\GatedInvoiceTransferWriter::class);
             $receiptWriter = app(\App\Services\GatedCashReceiptWriter::class);

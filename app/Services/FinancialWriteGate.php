@@ -22,7 +22,9 @@ final class FinancialWriteGate
     public static function currentContext(): array
     {
         if (self::$current === null || DB::transactionLevel() <= 0
-            || self::$current['pdo'] !== spl_object_id(DB::connection()->getPdo())) {
+            || self::$current['connection'] !== DB::connection()
+            || self::$current['pdo'] !== DB::connection()->getPdo()
+            || ! self::$current['pdo']->inTransaction()) {
             throw new DomainException('active_held_release_requires_gate');
         }
         return self::$current['context'];
@@ -54,8 +56,16 @@ final class FinancialWriteGate
             throw new DomainException('invalid_financial_destination');
         }
 
+        $connection = DB::connection();
+        $pdo = $connection->getPdo();
+        $role = $this->requireWriterIdentity();
         app(FinancialConnectionIntegrity::class)->requireActive();
-        return DB::transaction(function () use ($scope, $effectiveOn, $asOf, $writer): mixed {
+        return $connection->transaction(function () use ($scope, $effectiveOn, $asOf, $writer, $connection, $pdo, $role): mixed {
+            if (DB::connection() !== $connection || $connection->getPdo() !== $pdo
+                || $connection->transactionLevel() !== 1 || ! $pdo->inTransaction()
+                || $this->requireWriterIdentity() !== $role) {
+                throw new DomainException('financial_gate_transaction_changed');
+            }
             $gate = DB::table('financial_scopes')->where('scope_key', $scope)->lockForUpdate()->first();
             if (! $gate || $gate->scope_key !== $scope || $gate->mode !== 'ACTIVE'
                 || $gate->active_freeze_uuid !== null || $gate->currency !== 'YER'
@@ -88,11 +98,12 @@ final class FinancialWriteGate
             $context = ['period_id' => $id, 'scope' => $scope, 'effective_on' => $effectiveOn,
                 'epoch' => $epoch, 'version' => $version];
             if (self::$current !== null) throw new DomainException('financial_gate_context_conflict');
-            self::$current = ['context' => $context, 'pdo' => spl_object_id(DB::connection()->getPdo())];
+            self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo];
             try {
                 $result = $writer($context);
-                app(FinancialConnectionIntegrity::class)->requireActive();
                 $this->assertUnchanged($context, $expected);
+                app(FinancialConnectionIntegrity::class)->requireActive();
+                if ($this->requireWriterIdentity() !== $role) throw new DomainException('financial_gate_writer_role_changed');
                 return $result;
             } finally {
                 self::$current = null;
@@ -107,7 +118,9 @@ final class FinancialWriteGate
     private function assertUnchanged(array $context, array $expected): void
     {
         if (DB::transactionLevel() !== 1 || self::$current === null
-            || self::$current['pdo'] !== spl_object_id(DB::connection()->getPdo())) {
+            || self::$current['connection'] !== DB::connection()
+            || self::$current['pdo'] !== DB::connection()->getPdo()
+            || ! self::$current['pdo']->inTransaction()) {
             throw new DomainException('financial_gate_transaction_changed');
         }
         $gate = DB::table('financial_scopes')->where('scope_key', $context['scope'])->lockForUpdate()->first();
@@ -126,6 +139,29 @@ final class FinancialWriteGate
                 ->where('action', 'approve')->lockForUpdate()->first()) {
             throw new DomainException('financial_gate_period_changed');
         }
+    }
+
+    /** Configured isolation cannot be bypassed by an ordinary posting caller.
+     * Unconfigured disposable fixtures retain their existing gate behavior.
+     * This check does not certify entry-point exclusivity or raw SQL provenance. */
+    private function requireWriterIdentity(): string
+    {
+        $review = config('database.financial_review_worker') === true;
+        if (config('database.financial_close_worker') === true) {
+            throw new DomainException('financial_gate_close_worker_forbidden');
+        }
+        $runtime = config('database.financial_runtime_identity');
+        $reviewIdentity = config('database.financial_review_worker_identity');
+        $closeIdentity = config('database.financial_close_worker_identity');
+        if (! $review && ! $runtime && ! $reviewIdentity && ! $closeIdentity) return 'unbound';
+        $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+        $role = $review ? 'review' : 'runtime';
+        if ($report['observed_role'] !== $role || ($report[$role]['accepted'] ?? false) !== true
+            || ($role === 'runtime' && (($report[$role]['close_control_write_isolated'] ?? false) !== true
+                || ($report[$role]['review_document_write_isolated'] ?? false) !== true))) {
+            throw new DomainException('financial_gate_writer_identity_unverified');
+        }
+        return $role;
     }
 
     private function counter(mixed $raw): int
