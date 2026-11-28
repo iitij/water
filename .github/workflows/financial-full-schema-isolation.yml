@@ -99,6 +99,12 @@ jobs:
           GRANT INSERT ON water_test.audit_events TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.financial_posting_operations TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.financial_posting_events TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.treasury_accounts TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.cash_sessions TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.cash_session_fundings TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.treasury_transfers TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.treasury_transfer_receipts TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.treasury_postings TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.financial_carry_terms TO 'water_full_review'@'%';
           GRANT INSERT ON water_test.financial_carry_reviews TO 'water_full_review'@'%';
           GRANT INSERT ON water_test.custody_recoverable_proposals TO 'water_full_review'@'%';

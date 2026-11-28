@@ -41,6 +41,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $this->travelTo(\Carbon\Carbon::instance($postingNow));
         $actor = \App\Models\User::factory()->create(['role' => 'admin']);
         $actor->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
+        $collector = \App\Models\User::factory()->create(['role' => 'admin']);
+        $collector->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
+        $receiver = \App\Models\User::factory()->create(['role' => 'admin']);
+        $receiver->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
         $subscriber = \App\Models\Subscriber::create(['name' => 'Synthetic full schema subscriber',
             'square_id' => \App\Models\Square::create(['name' => 'Synthetic full schema square'])->id, 'status' => 'active']);
         \App\Models\Tariff::create(['name' => 'Synthetic tariff', 'unit_price' => '0.10', 'is_active' => true]);
@@ -148,12 +152,60 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
             $this->assertDatabaseCount('financial_posting_operations', 2);
             $this->assertDatabaseCount('financial_posting_events', 2);
+            $treasury = app(\App\Services\GatedTreasuryOpeningFundingWriter::class);
+            $transfer = app(\App\Services\GatedTreasuryTransferWriter::class);
+            $data = static fn (string $code): array => ['code' => $code, 'name' => 'Synthetic '.$code,
+                'channel' => 'cash', 'opening_on' => '2026-11-25', 'opening_amount' => '100.25',
+                'opening_reference' => $code.'-OPEN', 'opening_evidence' => 'Independent synthetic physical opening count'];
+            $openFrom = fn () => $treasury->open($actor, $data('QA-FULL-FROM'),
+                'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $postingNow);
+            $openTo = fn () => $treasury->open($receiver, $data('QA-FULL-TO'),
+                'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $postingNow);
+            $from = $openFrom();
+            $to = $openTo();
+            $this->assertTrue($from['registry_created']);
+            $this->assertTrue($to['registry_created']);
+            $this->assertFalse($openFrom()['registry_created']);
+            $this->assertFalse($openTo()['registry_created']);
+            $fromId = (int) $from['account']['id'];
+            $toId = (int) $to['account']['id'];
+            $fund = fn () => $treasury->fund($collector, $actor, $fromId, '10.25',
+                'QA-FULL-FUND', 'Independent synthetic physical funding receipt',
+                'cccccccc-cccc-4ccc-8ccc-cccccccccccc', $postingNow);
+            $funded = $fund();
+            $this->assertTrue($funded['registry_created']);
+            $this->assertSame('10.25', $funded['session']->opening_amount);
+            $this->assertFalse($fund()['registry_created']);
+            $out = ['from_account_id' => $fromId, 'to_account_id' => $toId, 'amount' => '20.00',
+                'reference' => 'QA-FULL-OUT', 'dispatched_on' => '2026-11-25',
+                'evidence' => 'Independent synthetic physical transfer dispatch'];
+            $dispatch = fn () => $transfer->dispatch($actor, $out,
+                'dddddddd-dddd-4ddd-8ddd-dddddddddddd', $postingNow);
+            $sent = $dispatch();
+            $this->assertTrue($sent['registry_created']);
+            $this->assertFalse($dispatch()['registry_created']);
+            $in = ['amount' => '20.00', 'reference' => 'QA-FULL-IN', 'received_on' => '2026-11-25',
+                'evidence' => 'Independent synthetic physical transfer receipt'];
+            $receive = fn () => $transfer->receive($receiver, (int) $sent['transfer']['id'], $in,
+                'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', $postingNow);
+            $this->assertTrue($receive()['registry_created']);
+            $this->assertFalse($receive()['registry_created']);
+            $this->assertDatabaseCount('treasury_accounts', 2);
+            $this->assertDatabaseCount('cash_session_fundings', 1);
+            $this->assertDatabaseCount('treasury_transfers', 1);
+            $this->assertDatabaseCount('treasury_transfer_receipts', 1);
+            $this->assertDatabaseCount('treasury_postings', 3);
+            $register = app(\App\Services\TreasuryRegisterService::class);
+            $this->assertSame(7000, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertSame(12025, $register->inspect($receiver, $toId)['provisional_recorded_balance_minor']);
+            $this->assertDatabaseCount('financial_posting_operations', 7);
+            $this->assertDatabaseCount('financial_posting_events', 7);
             $periodId = (int) DB::table('financial_periods')->sole()->id;
             $use('close');
             $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
-            $this->assertSame(2, $coverage['matched_legs']);
-            $this->assertSame(2, $coverage['registry_events']);
+            $this->assertSame(7, $coverage['matched_legs']);
+            $this->assertSame(7, $coverage['registry_events']);
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -170,8 +222,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
-            $this->assertDatabaseCount('financial_posting_operations', 2);
-            $this->assertDatabaseCount('financial_posting_events', 2);
+            $this->assertDatabaseCount('financial_posting_operations', 7);
+            $this->assertDatabaseCount('financial_posting_events', 7);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
