@@ -74,7 +74,7 @@ final class RuntimeDatabasePrivileges
             }
             $table = strtolower(trim(substr($scope, strrpos($scope, '.') + 1), chr(96)));
             if (in_array($table, $appendOnly, true)
-                || ($table === 'transactions' && in_array('DELETE', $privileges, true))) {
+                || (in_array($table, ['transactions', 'treasury_accounts'], true) && in_array('DELETE', $privileges, true))) {
                 $issues[] = 'runtime_append_only_table_mutation:'.$table;
             }
         }
