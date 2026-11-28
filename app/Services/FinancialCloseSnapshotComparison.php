@@ -169,4 +169,55 @@ final class FinancialCloseSnapshotComparison
         $base['recorded_amounts_matched'] = $base['amount_issues'] === [];
         return $base;
     }
+
+
+    /** Compare journal terms with the persisted, independently reviewed
+     * document candidates; external authenticity and authority remain separate.
+     */
+    public function inspectCarryTerms(array $state, array $evidence): array
+    {
+        $snapshot = $state['state'] === 'CLOSED' ? ($state['closure']['snapshot'] ?? null)
+            : ($state['attempt']['prepared']['snapshot'] ?? null);
+        $base = ['recorded_terms_matched' => false, 'matched_rows' => [], 'issues' => [],
+            'external_documents_verified' => false, 'actor_authority_verified' => false,
+            'carry_evidence_verified' => false, 'closure_authorized' => false];
+        if (! is_array($snapshot) || ! is_array($snapshot['carries'] ?? null)
+            || ! array_is_list($snapshot['carries']) || ($evidence['recorded_documents_matched'] ?? false) !== true) {
+            $base['issues'][] = ['code' => 'stored_carry_terms_sources_unverified'];
+            return $base;
+        }
+        $expected = [];
+        foreach ($evidence['candidate_carries'] as $carry) {
+            $key = $carry['sector'].':'.$carry['row_key'];
+            if (isset($expected[$key])) {
+                $base['issues'][] = ['code' => 'stored_carry_terms_duplicate', 'row' => $key];
+                continue;
+            }
+            $expected[$key] = ['id' => $carry['id'], 'row' => $key, 'amount' => (string) $carry['amount'],
+                'owner' => $carry['owner'], 'due_on' => $carry['due_on'], 'evidence_hash' => $carry['evidence_hash']];
+        }
+        foreach ($snapshot['carries'] as $saved) {
+            $key = $saved['row'];
+            if (! isset($expected[$key])) {
+                $base['issues'][] = ['code' => 'stored_carry_terms_unmatched', 'row' => $key];
+                continue;
+            }
+            $fields = [];
+            foreach ($expected[$key] as $field => $value) {
+                if (($saved[$field] ?? null) !== $value) $fields[] = $field;
+            }
+            if ($fields === []) {
+                $base['matched_rows'][] = $key;
+            } else {
+                $base['issues'][] = ['code' => 'stored_carry_terms_mismatch', 'row' => $key, 'fields' => $fields];
+            }
+            unset($expected[$key]);
+        }
+        foreach (array_keys($expected) as $key) {
+            $base['issues'][] = ['code' => 'stored_carry_terms_missing', 'row' => $key];
+        }
+        sort($base['matched_rows'], SORT_STRING);
+        $base['recorded_terms_matched'] = $base['issues'] === [];
+        return $base;
+    }
 }
