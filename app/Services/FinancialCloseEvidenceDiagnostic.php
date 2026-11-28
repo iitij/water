@@ -149,6 +149,12 @@ final class FinancialCloseEvidenceDiagnostic
         if ($carryTerms !== null && ! $carryTerms['recorded_documents_matched']) {
             $blockers[] = 'carry_terms_documents_unmatched';
         }
+        $combinedCarry = $ended ? app(FinancialCombinedCarryEvidence::class)->inspect(
+            $outstanding['carry_source_inventory'], $carryTerms, $recoverableDocuments) : null;
+        if ($combinedCarry !== null && (! $combinedCarry['amount_inventory']['recorded_sources_matched']
+            || ! $combinedCarry['term_inventory']['recorded_documents_matched'])) {
+            $blockers[] = 'combined_carry_evidence_unmatched';
+        }
         $manifest = $ended ? $this->cutoffManifest($period, $cashEvidence,
             $settlement['bank_period_evidence'], $subscriberCutoff, $outstanding, $claims, $source, $movement, $accountMovements, $heldMovements, $physicalMovements, $settlement) : null;
         $snapshotComparison = $ended && $journalState !== null
@@ -157,19 +163,20 @@ final class FinancialCloseEvidenceDiagnostic
             $blockers[] = 'stored_snapshot_source_mismatch';
         }
         $carryComparison = $ended && $journalState !== null
-            ? app(FinancialCloseSnapshotComparison::class)->inspectCarries($journalState, $outstanding['carry_source_inventory']) : null;
+            ? app(FinancialCloseSnapshotComparison::class)->inspectCarries($journalState, $combinedCarry['amount_inventory']) : null;
         if ($carryComparison !== null && ! $carryComparison['recorded_amounts_matched']) {
             $blockers[] = 'stored_carry_source_amount_mismatch';
         }
         $storedTerms = $ended && $journalState !== null
-            ? app(FinancialCloseSnapshotComparison::class)->inspectCarryTerms($journalState, $carryTerms) : null;
+            ? app(FinancialCloseSnapshotComparison::class)->inspectCarryTerms($journalState, $combinedCarry['term_inventory']) : null;
         if ($storedTerms !== null && ! $storedTerms['recorded_terms_matched']) {
             $blockers[] = 'stored_carry_terms_mismatch';
         }
         sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
-        $readiness = ['format_version' => 11, 'scope' => 'water', 'period_id' => $periodId,
+        $readiness = ['format_version' => 12, 'scope' => 'water', 'period_id' => $periodId,
+            'combined_carry_evidence_hash' => $combinedCarry === null ? null : hash('sha256', json_encode($combinedCarry, JSON_THROW_ON_ERROR)),
             'stored_carry_terms_hash' => $storedTerms === null ? null : hash('sha256', json_encode($storedTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_evidence_hash' => $carryTerms === null ? null : hash('sha256', json_encode($carryTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_recorded_matched' => $carryTerms['recorded_documents_matched'] ?? false,
@@ -205,6 +212,7 @@ final class FinancialCloseEvidenceDiagnostic
             'stored_snapshot_comparison' => $snapshotComparison,
             'stored_carry_comparison' => $carryComparison,
             'carry_terms_evidence' => $carryTerms,
+            'combined_carry_evidence' => $combinedCarry,
             'stored_carry_terms_comparison' => $storedTerms,
             'cutoff_account_movements' => $accountMovements, 'cutoff_held_movements' => $heldMovements, 'cutoff_physical_movements' => $physicalMovements, 'cutoff_evidence_manifest' => $manifest, 'readiness_inventory' => $readiness, 'blockers' => $blockers, 'source_coverage_verified' => false,
             'period_end_balances_verified' => false, 'closure_authorized' => false];
