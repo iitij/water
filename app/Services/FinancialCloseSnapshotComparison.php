@@ -32,16 +32,17 @@ final class FinancialCloseSnapshotComparison
             && preg_match('/\A[0-9a-f]{64}\z/', $manifestHash) === 1
             && ($snapshot['manifest_hash'] ?? null) === $manifestHash;
         if (! $base['manifest_matched']) $base['issues'][] = ['code' => 'snapshot_comparison_manifest_mismatch'];
-        $index = static function (array $rows, bool $persisted) use (&$base): array {
+        $recoverableMatched = ($candidate['recoverable_candidate_rows_matched'] ?? false) === true;
+        $index = static function (array $rows, bool $persisted) use (&$base, $recoverableMatched): array {
             $indexed = [];
             foreach ($rows as $row) {
                 $sector = $row['sector'];
                 $key = $sector.':'.$row['key'];
-                if ($sector === 'recoverable') {
+                if ($sector === 'recoverable' && ! $recoverableMatched) {
                     $base['issues'][] = ['code' => 'snapshot_comparison_recoverable_unverified', 'row' => $key];
                     continue;
                 }
-                if (! in_array($sector, ['allocation', 'bank', 'cash', 'custody', 'liability', 'subscriber', 'transit'], true)
+                if (! in_array($sector, ['allocation', 'bank', 'cash', 'custody', 'liability', 'recoverable', 'subscriber', 'transit'], true)
                     || isset($indexed[$key])) {
                     $base['issues'][] = ['code' => 'snapshot_comparison_row_identity', 'row' => $key];
                     continue;
