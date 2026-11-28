@@ -95,8 +95,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
                         'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings', 'cash_handovers',
-                        'treasury_transfer_receipts', 'custody_shortage_recoveries'] as $table) {
-                        $deny("UPDATE {$table} SET ".($table === 'financial_posting_operations' ? 'operation_uuid = operation_uuid' : 'id = id')." WHERE 1 = 0");
+                        'treasury_transfer_receipts', 'custody_shortage_recoveries',
+                        'treasury_held_cash_liabilities', 'treasury_held_cash_assignments',
+                        'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
+                        'treasury_held_cash_payouts', 'treasury_held_cash_credits',
+                        'held_cash_release_proposals', 'held_cash_release_withdrawals',
+                        'held_cash_release_journal', 'held_cash_shadow_reinstatements',
+                        'payment_refunds', 'payment_account_transfers'] as $table) {
+                        $column = match ($table) {
+                            'financial_posting_operations', 'treasury_held_cash_assignments',
+                            'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
+                            'treasury_held_cash_payouts', 'held_cash_release_proposals' => 'operation_uuid',
+                            'held_cash_release_withdrawals' => 'proposal_uuid',
+                            default => 'id',
+                        };
+                        $deny("UPDATE {$table} SET {$column} = {$column} WHERE 1 = 0");
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
                     }
                     $deny('DELETE FROM transactions WHERE 1 = 0');
