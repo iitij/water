@@ -690,6 +690,55 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_close_commands', 6);
             $this->assertDatabaseCount('financial_period_closures', 2);
             $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 14, 'active_freeze_uuid' => null]);
+
+            // Deliberately abandon a synthetic freeze. The real proof adapter
+            // may release it only as a separate authenticated close operator.
+            $db->setDefaultConnection($admin);
+            $recoveryId = DB::table('financial_periods')->insertGetId(['scope_key' => 'water',
+                'month' => '2027-01', 'start_on' => '2027-01-01', 'next_on' => '2027-02-01',
+                'state' => 'OPEN', 'version' => 0]);
+            $use('close');
+            $recoveryTime = new DateTimeImmutable('2027-02-01T00:00:00+03:00');
+            $this->travelTo(\Carbon\Carbon::instance($recoveryTime));
+            $recoveryUuid = '51111111-1111-4111-8111-111111111111';
+            $proof->predecessorHash = $nextClosed['result']['closure']['hash'];
+            $coordinator->execute('water', '2027-01', 'freeze', (int) $actor->id,
+                ['uuid' => $recoveryUuid, 'version' => 0, 'reason' => 'Synthetic abandoned close attempt'], $recoveryTime);
+            $abort = ['uuid' => '54444444-4444-4444-8444-444444444444',
+                'attempt_uuid' => $recoveryUuid, 'version' => 1, 'reason' => 'Independent recovery of abandoned freeze'];
+            $closeActor = \App\Models\User::query()->findOrFail($actor->id);
+            $this->actingAs($closeActor, 'sanctum');
+            try {
+                $actualCoordinator->execute('water', '2027-01', 'abort', (int) $actor->id, $abort, $recoveryTime);
+                $this->fail('Requester released own freeze.');
+            } catch (DomainException $error) {
+                $this->assertSame('self_approval', $error->getMessage());
+            }
+            try {
+                $actualCoordinator->execute('water', '2027-01', 'abort', (int) $receiver->id, $abort, $recoveryTime);
+                $this->fail('Unauthenticated recovery actor accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('close_unauthorized', $error->getMessage());
+            }
+            $this->assertDatabaseCount('financial_close_commands', 7);
+            $this->assertDatabaseHas('financial_periods', ['id' => $recoveryId, 'state' => 'FROZEN', 'version' => 1]);
+            $independent = \App\Models\User::query()->findOrFail($receiver->id);
+            $this->actingAs($independent, 'sanctum');
+            $released = $actualCoordinator->execute('water', '2027-01', 'abort', (int) $independent->id, $abort, $recoveryTime);
+            $this->assertSame('OPEN', $released['current_state']);
+            $this->assertSame($recoveryUuid, $released['result']['aborted'][0]['attempt']['uuid']);
+            $this->assertTrue($actualCoordinator->execute('water', '2027-01', 'abort',
+                (int) $independent->id, $abort, $recoveryTime)['replayed']);
+            $this->assertDatabaseCount('financial_close_commands', 8);
+            $this->assertDatabaseCount('financial_period_closures', 2);
+            $this->assertDatabaseCount('financial_posting_operations', 20);
+            $this->assertDatabaseCount('financial_posting_events', 23);
+            $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 16, 'active_freeze_uuid' => null]);
+            $use('runtime');
+            app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
+                new DateTimeImmutable('2027-01-31T15:00:00Z'), function (array $context): void {
+                    $this->assertSame(16, $context['epoch']);
+                });
         } finally {
             $db->setDefaultConnection($admin);
             foreach (['runtime', 'review', 'close'] as $role) $db->purge('full_'.$role);
