@@ -298,6 +298,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
+            // The runtime has INSERT rights, but cannot append an event
+            // absent from the original immutable operation payload.
+            $existingLeg = (array) DB::table('financial_posting_events')
+                ->where('operation_uuid', $invoiceUuid)->first();
+            unset($existingLeg['id']);
+            $eventCount = DB::table('financial_posting_events')->count();
+            foreach ([
+                ['source_type' => 'unsupported_source'],
+                ['source_id' => '999999999'],
+                ['source_hash' => str_repeat('f', 64)],
+            ] as $alteredLeg) {
+                try {
+                    DB::table('financial_posting_events')->insert(array_replace($existingLeg, $alteredLeg));
+                    $this->fail('Extra registry event accepted outside immutable payload.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertTrue(str_contains($error->getMessage(), 'Financial registry event is outside operation payload')
+                        || str_contains($error->getMessage(), 'Financial registry source identity is invalid'));
+                }
+                $this->assertSame($eventCount, DB::table('financial_posting_events')->count());
+            }
             // Direct projection replay and direct evidence insertion must
             // fail even with the actual restricted operational identity.
             $allocationSnapshot = static fn (): array => [
