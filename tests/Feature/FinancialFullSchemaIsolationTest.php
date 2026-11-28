@@ -63,7 +63,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $previous = [];
         foreach ($settings as $key => $value) $previous[$key] = config($key);
         config($settings);
-        foreach (['runtime', 'review', 'close'] as $role) {
+        foreach (['runtime', 'review', 'close', 'reader'] as $role) {
             config(['database.connections.full_'.$role => array_replace(config('database.connections.'.$admin), [
                 'url' => null, 'username' => 'water_full_'.$role, 'password' => 'disposable_full_'.$role,
                 'timezone' => '+00:00',
@@ -84,6 +84,33 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         };
         $now = new DateTimeImmutable('2026-12-01T00:00:00+03:00');
         try {
+            $use('reader');
+            $readerPolicy = app(\App\Services\FinancialNonWriterPrivileges::class);
+            $writers = ['water_full_runtime@%', 'water_full_review@%', 'water_full_close@%'];
+            $this->assertSame(['accepted' => true, 'issues' => []], $readerPolicy->inspect('water_full_reader@%', $writers));
+            $this->assertFalse($readerPolicy->inspect('water_full_runtime@%', $writers)['accepted']);
+            $this->assertDatabaseCount('financial_scopes', 1);
+            // Exercise all base tables, not just a short list of financial
+            // tables: the reader must not possess any direct mutation right.
+            $tables = DB::select("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'");
+            $this->assertNotEmpty($tables);
+            foreach ($tables as $table) {
+                $name = $table->TABLE_NAME;
+                $this->assertMatchesRegularExpression('/\A[A-Za-z0-9_]+\z/', $name);
+                $column = DB::selectOne('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION LIMIT 1', [$name])->COLUMN_NAME;
+                $this->assertMatchesRegularExpression('/\A[A-Za-z0-9_]+\z/', $column);
+                $deny("INSERT INTO {$name} ({$column}) SELECT {$column} FROM {$name} WHERE 1 = 0");
+                $deny("UPDATE {$name} SET {$column} = {$column} WHERE 1 = 0");
+                $deny("DELETE FROM {$name} WHERE 1 = 0");
+            }
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    fn () => $this->fail('Read-only identity reached financial mutation callback.'));
+                $this->fail('Read-only identity entered financial gate.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+            }
+            $this->assertSame(0, DB::transactionLevel());
             foreach (['runtime', 'review', 'close'] as $role) {
                 $use($role);
                 $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
