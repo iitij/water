@@ -597,6 +597,26 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $identities, $keys, $journal);
                 $this->assertFalse($wrongIntent['challenge_consumed']);
                 $this->assertContains('privilege_challenge_unknown_or_context_mismatch', $wrongIntent['issues']);
+                $wrongIdentities = array_replace($identities, ['runtime' => 'different_runtime@%']);
+                $wrongIdentity = $intentService->consume($closeActor, $periodId, 'freeze', $freeze,
+                    $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $wrongIdentities, $keys, $journal);
+                $this->assertFalse($wrongIdentity['bundle_verified']);
+                $this->assertFalse($wrongIdentity['challenge_consumed']);
+                $this->assertSame(['close_privilege_intent_identity_mismatch'], $wrongIdentity['issues']);
+                // Configuration drift must invalidate an issued intent even
+                // if all three worker identities remain structurally distinct.
+                config(['database.financial_runtime_identity' => 'different_runtime@%']);
+                try {
+                    $drifted = $intentService->context($closeActor, $periodId, 'freeze', $freeze,
+                        $now, 'full_schema_qa', $revision);
+                    $this->assertNotSame($context['close_intent_hash'], $drifted['close_intent_hash']);
+                    $wrongConfig = $intentService->consume($closeActor, $periodId, 'freeze', $freeze,
+                        $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $wrongIdentities, $keys, $journal);
+                    $this->assertFalse($wrongConfig['challenge_consumed']);
+                    $this->assertContains('privilege_challenge_unknown_or_context_mismatch', $wrongConfig['issues']);
+                } finally {
+                    config(['database.financial_runtime_identity' => $identities['runtime']]);
+                }
                 $verified = $intentService->consume($closeActor, $periodId, 'freeze', $freeze,
                     $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $identities, $keys, $journal);
                 $this->assertTrue($verified['bundle_verified'], json_encode($verified));
