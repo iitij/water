@@ -33,16 +33,34 @@ final class FinancialClosePrivilegeIntent
         array $envelopes, array $identities, array $keys, FinancialPrivilegeChallengeJournal $journal): array
     {
         return $this->locked($actor, $periodId, $action, $command, $now, $deployment, $revision,
-            function (array $context) use ($journal, $envelopes, $challenge, $identities, $keys): array {
-                ksort($identities, SORT_STRING);
-                if ($identities !== $this->configuredIdentities()) {
-                    return ['bundle_verified' => false, 'challenge_consumed' => false,
-                        'issues' => ['close_privilege_intent_identity_mismatch'],
-                        'exclusive_entrypoints_verified' => false, 'closure_authorized' => false];
-                }
-                return $journal->consume($envelopes, $context + ['challenge' => $challenge],
-                    $identities, $keys, time());
-            });
+            fn (array $context): array => $this->consumeContext($context, $challenge, $envelopes, $identities, $keys, $journal));
+    }
+
+    /** Use only from the existing dedicated close-worker transaction.
+     * Recompute context under the same locks as the eventual state transition.
+     * Consuming a privilege challenge never authorizes a transition by itself. */
+    public function consumeLocked(User $actor, int $periodId, string $action, array $command,
+        DateTimeImmutable $now, string $deployment, string $revision, string $challenge,
+        array $envelopes, array $identities, array $keys, FinancialPrivilegeChallengeJournal $journal,
+        array $identity): array
+    {
+        $context = $this->contextLocked($actor, $periodId, $action, $command, $now, $deployment, $revision, $identity);
+        $result = $this->consumeContext($context, $challenge, $envelopes, $identities, $keys, $journal);
+        app(FinancialCloseExecutionBoundary::class)->assertLocked($identity);
+        return $result;
+    }
+
+    private function consumeContext(array $context, string $challenge, array $envelopes,
+        array $identities, array $keys, FinancialPrivilegeChallengeJournal $journal): array
+    {
+        ksort($identities, SORT_STRING);
+        if ($identities !== $this->configuredIdentities()) {
+            return ['bundle_verified' => false, 'challenge_consumed' => false,
+                'issues' => ['close_privilege_intent_identity_mismatch'],
+                'exclusive_entrypoints_verified' => false, 'closure_authorized' => false];
+        }
+        return $journal->consume($envelopes, $context + ['challenge' => $challenge],
+            $identities, $keys, time());
     }
 
     /** Bind the expected verifier identities to the actual worker configuration. */
@@ -56,6 +74,25 @@ final class FinancialClosePrivilegeIntent
     private function locked(User $actor, int $periodId, string $action, array $command,
         DateTimeImmutable $now, string $deployment, string $revision, callable $callback): array
     {
+        $boundary = app(FinancialCloseExecutionBoundary::class);
+        $identity = $boundary->enter();
+        return $identity[0]->transaction(function () use ($actor, $periodId, $action, $command, $now,
+            $deployment, $revision, $callback, $boundary, $identity): array {
+            $context = $this->contextLocked($actor, $periodId, $action, $command, $now, $deployment, $revision, $identity);
+            $result = $callback($context);
+            $boundary->assertLocked($identity);
+            return $result;
+        }, 1);
+    }
+
+    /** Recompute the exact signed context under the caller's outer transaction.
+     * No state changes, connection switching or nested transaction. */
+    public function contextLocked(User $actor, int $periodId, string $action, array $command,
+        DateTimeImmutable $now, string $deployment, string $revision, array $identity): array
+    {
+        $boundary = app(FinancialCloseExecutionBoundary::class);
+        $boundary->assertLocked($identity);
+        app(FinancialConnectionIntegrity::class)->requireActive();
         $allowed = match ($action) {
             'freeze' => ['reason', 'uuid', 'version'],
             'prepare' => ['attempt_uuid', 'uuid', 'version'],
@@ -71,79 +108,72 @@ final class FinancialClosePrivilegeIntent
             || config('database.financial_close_worker') !== true || DB::getDriverName() !== 'mysql') {
             throw new DomainException('close_privilege_intent_invalid');
         }
-        $boundary = app(FinancialCloseExecutionBoundary::class);
-        $identity = $boundary->enter();
-        return $identity[0]->transaction(function () use ($actor, $periodId, $action, $command, $now,
-            $deployment, $revision, $callback, $boundary, $identity): array {
-            $boundary->assertLocked($identity);
-            $report = $this->diagnostic->inspectLocked($actor, $periodId, $now);
-            $inventory = $report['readiness_inventory'];
-            if (! $this->proof->authorize('water', $action === 'freeze' ? 'request' : $action, (int) $actor->id)
-                || $report['writer_coverage']['connection_privileges']['observed_role'] !== 'close'
-                || $report['writer_coverage']['connection_privileges']['close']['accepted'] !== true
-                || ! $report['period_ended'] || (string) $command['version'] !== $inventory['period_version']
-                || ($action === 'freeze' ? $report['state'] !== 'OPEN' : $report['state'] !== 'FROZEN')
-                || ! is_string($inventory['cutoff_manifest_hash'])) {
-                throw new DomainException('close_privilege_intent_state_unverified');
+        $report = $this->diagnostic->inspectLocked($actor, $periodId, $now);
+        $inventory = $report['readiness_inventory'];
+        if (! $this->proof->authorize('water', $action === 'freeze' ? 'request' : $action, (int) $actor->id)
+            || $report['writer_coverage']['connection_privileges']['observed_role'] !== 'close'
+            || $report['writer_coverage']['connection_privileges']['close']['accepted'] !== true
+            || ! $report['period_ended'] || (string) $command['version'] !== $inventory['period_version']
+            || ($action === 'freeze' ? $report['state'] !== 'OPEN' : $report['state'] !== 'FROZEN')
+            || ! is_string($inventory['cutoff_manifest_hash'])) {
+            throw new DomainException('close_privilege_intent_state_unverified');
+        }
+        $period = DB::table('financial_periods')->where('id', $periodId)->lockForUpdate()->sole();
+        $base = app(\App\Support\FinancialClosePolicy::class)->open('water', $period->month, 'Asia/Aden');
+        [$state, $previousHash] = app(FinancialCloseJournalReader::class)->load($period, $base);
+        if ($action !== 'freeze' && ($command['attempt_uuid'] !== ($state['attempt']['uuid'] ?? null)
+            || $inventory['active_freeze_uuid'] !== $command['attempt_uuid']
+            || ($action === 'approve' && $command['snapshot_hash'] !== ($state['attempt']['prepared']['hash'] ?? null)))) {
+            throw new DomainException('close_privilege_intent_attempt_mismatch');
+        }
+        if ($action === 'prepare' && ($state['attempt']['prepared'] ?? null) !== null) {
+            throw new DomainException('close_privilege_intent_already_prepared');
+        }
+        if ($action === 'approve') {
+            $prepared = $state['attempt']['prepared'] ?? null;
+            if (! is_array($prepared)) throw new DomainException('close_privilege_intent_not_prepared');
+            if ((int) $actor->id === $state['attempt']['requester'] || (int) $actor->id === $prepared['actor']) {
+                throw new DomainException('self_approval');
             }
-            $period = DB::table('financial_periods')->where('id', $periodId)->lockForUpdate()->sole();
-            $base = app(\App\Support\FinancialClosePolicy::class)->open('water', $period->month, 'Asia/Aden');
-            [$state, $previousHash] = app(FinancialCloseJournalReader::class)->load($period, $base);
-            if ($action !== 'freeze' && ($command['attempt_uuid'] !== ($state['attempt']['uuid'] ?? null)
-                || $inventory['active_freeze_uuid'] !== $command['attempt_uuid']
-                || ($action === 'approve' && $command['snapshot_hash'] !== ($state['attempt']['prepared']['hash'] ?? null)))) {
-                throw new DomainException('close_privilege_intent_attempt_mismatch');
+        }
+        // The manifest covers source inventories; bind the exact assembled
+        // snapshot as well, including balances and carry terms. This remains
+        // diagnostic evidence, not authority to freeze or close.
+        $candidate = app(FinancialCloseSnapshotCandidate::class)->inspect($report);
+        if (($candidate['recorded_snapshot_matched'] ?? false) !== true
+            || ! is_string($candidate['candidate_hash'] ?? null)
+            || ! preg_match('/\\A[0-9a-f]{64}\\z/', $candidate['candidate_hash'])) {
+            throw new DomainException('close_privilege_intent_snapshot_unverified');
+        }
+        if ($action === 'approve') {
+            // The command hash alone identifies the saved snapshot, not
+            // whether the independently recomputed sources still agree.
+            if (($report['stored_snapshot_comparison']['snapshot_rows_matched'] ?? false) !== true
+                || ($report['stored_snapshot_comparison']['manifest_matched'] ?? false) !== true
+                || ($report['stored_carry_comparison']['recorded_amounts_matched'] ?? false) !== true
+                || ($report['stored_carry_terms_comparison']['recorded_terms_matched'] ?? false) !== true
+                || ($report['snapshot_continuity']['adjacent_snapshots_match'] ?? false) !== true
+                || (($report['snapshot_continuity']['carry_snapshots_unchanged'] ?? false) !== true
+                    && ($report['snapshot_continuity']['recorded_carry_transitions_matched'] ?? false) !== true)) {
+                throw new DomainException('close_privilege_intent_prepared_snapshot_mismatch');
             }
-            if ($action === 'prepare' && ($state['attempt']['prepared'] ?? null) !== null) {
-                throw new DomainException('close_privilege_intent_already_prepared');
-            }
-            if ($action === 'approve') {
-                $prepared = $state['attempt']['prepared'] ?? null;
-                if (! is_array($prepared)) throw new DomainException('close_privilege_intent_not_prepared');
-                if ((int) $actor->id === $state['attempt']['requester'] || (int) $actor->id === $prepared['actor']) {
-                    throw new DomainException('self_approval');
-                }
-            }
-            // The manifest covers source inventories; bind the exact assembled
-            // snapshot as well, including balances and carry terms. This remains
-            // diagnostic evidence, not authority to freeze or close.
-            $candidate = app(FinancialCloseSnapshotCandidate::class)->inspect($report);
-            if (($candidate['recorded_snapshot_matched'] ?? false) !== true
-                || ! is_string($candidate['candidate_hash'] ?? null)
-                || ! preg_match('/\\A[0-9a-f]{64}\\z/', $candidate['candidate_hash'])) {
-                throw new DomainException('close_privilege_intent_snapshot_unverified');
-            }
-            if ($action === 'approve') {
-                // The command hash alone identifies the saved snapshot, not
-                // whether the independently recomputed sources still agree.
-                if (($report['stored_snapshot_comparison']['snapshot_rows_matched'] ?? false) !== true
-                    || ($report['stored_snapshot_comparison']['manifest_matched'] ?? false) !== true
-                    || ($report['stored_carry_comparison']['recorded_amounts_matched'] ?? false) !== true
-                    || ($report['stored_carry_terms_comparison']['recorded_terms_matched'] ?? false) !== true
-                    || ($report['snapshot_continuity']['adjacent_snapshots_match'] ?? false) !== true
-                    || (($report['snapshot_continuity']['carry_snapshots_unchanged'] ?? false) !== true
-                        && ($report['snapshot_continuity']['recorded_carry_transitions_matched'] ?? false) !== true)) {
-                    throw new DomainException('close_privilege_intent_prepared_snapshot_mismatch');
-                }
-            }
-            $intent = ['scope' => 'water', 'period_id' => $periodId, 'month' => $period->month,
-                'action' => $action, 'actor' => (int) $actor->id, 'command' => $command,
-                'period_state' => $inventory['period_state'], 'period_version' => $inventory['period_version'],
-                'fence_epoch' => $inventory['fence_epoch'], 'active_freeze_uuid' => $inventory['active_freeze_uuid'],
-                'journal_hash' => $previousHash, 'manifest_hash' => $inventory['cutoff_manifest_hash'],
-                'readiness_hash' => $inventory['inventory_hash'],
-                'candidate_snapshot_hash' => $candidate['candidate_hash'],
-                'writer_identities' => $this->configuredIdentities()];
-            $pdo = $identity[1];
-            $context = ['deployment' => $deployment, 'revision' => $revision,
-                'database' => (string) $pdo->query('SELECT DATABASE()')->fetchColumn(),
-                'server_uuid' => (string) $pdo->query('SELECT @@GLOBAL.server_uuid')->fetchColumn(),
-                'close_intent_hash' => hash('sha256', "water.financial.close-intent.v3\n".
-                    json_encode($intent, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR))];
-            $boundary->assertLocked($identity);
-            $result = $callback($context);
-            $boundary->assertLocked($identity);
-            return $result;
-        }, 1);
+        }
+        $intent = ['scope' => 'water', 'period_id' => $periodId, 'month' => $period->month,
+            'action' => $action, 'actor' => (int) $actor->id, 'command' => $command,
+            'period_state' => $inventory['period_state'], 'period_version' => $inventory['period_version'],
+            'fence_epoch' => $inventory['fence_epoch'], 'active_freeze_uuid' => $inventory['active_freeze_uuid'],
+            'journal_hash' => $previousHash, 'manifest_hash' => $inventory['cutoff_manifest_hash'],
+            'readiness_hash' => $inventory['inventory_hash'],
+            'candidate_snapshot_hash' => $candidate['candidate_hash'],
+            'writer_identities' => $this->configuredIdentities()];
+        $pdo = $identity[1];
+        $context = ['deployment' => $deployment, 'revision' => $revision,
+            'database' => (string) $pdo->query('SELECT DATABASE()')->fetchColumn(),
+            'server_uuid' => (string) $pdo->query('SELECT @@GLOBAL.server_uuid')->fetchColumn(),
+            'close_intent_hash' => hash('sha256', "water.financial.close-intent.v3\n".
+                json_encode($intent, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR))];
+        app(FinancialConnectionIntegrity::class)->requireActive();
+        $boundary->assertLocked($identity);
+        return $context;
     }
 }
