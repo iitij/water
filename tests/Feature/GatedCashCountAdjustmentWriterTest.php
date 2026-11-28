@@ -10401,7 +10401,9 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         unset($manifest['manifest_hash']);
         $this->assertSame(hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR)), $hash);
         $readiness = $report['readiness_inventory'];
-        $this->assertSame(8, $readiness['format_version']);
+        $this->assertSame(9, $readiness['format_version']);
+        $this->assertNull($readiness['stored_carry_comparison_hash']);
+        $this->assertNull($report['stored_carry_comparison']);
         $this->assertNull($readiness['stored_snapshot_comparison_hash']);
         $candidate = $report['candidate_snapshot_rows'];
         $this->assertTrue($candidate['matched'], json_encode($candidate));
@@ -10417,6 +10419,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame(['allocation' => 320, 'bank' => 10000, 'cash' => 9785, 'custody' => 60,
             'liability' => 5, 'subscriber' => 310, 'transit' => 400], $totals);
         $carryInventory = $outstanding['carry_source_inventory'];
+        $this->assertSame(hash('sha256', json_encode($carryInventory, JSON_THROW_ON_ERROR)), $readiness['carry_source_inventory_hash']);
         $this->assertTrue($carryInventory['recorded_sources_matched']);
         $this->assertFalse($carryInventory['due_dates_verified']);
         $this->assertFalse($carryInventory['carry_evidence_verified']);
@@ -10551,6 +10554,17 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $frozen = $comparison->inspect($read(), $candidate, $hash);
         $this->assertTrue($frozen['snapshot_rows_matched'], json_encode($frozen));
         $this->assertTrue($frozen['manifest_matched']);
+        $frozenCarries = $comparison->inspectCarries($read(), $carryInventory);
+        $this->assertTrue($frozenCarries['recorded_amounts_matched'], json_encode($frozenCarries));
+        $this->assertSame(array_keys($expectedCarryRows), $frozenCarries['matched_rows']);
+        $this->assertSame([], $frozenCarries['amount_issues']);
+        $this->assertFalse($frozenCarries['due_dates_verified']);
+        $this->assertFalse($frozenCarries['owner_authority_verified']);
+        $this->assertFalse($frozenCarries['carry_evidence_verified']);
+        $this->assertFalse($frozenCarries['closure_authorized']);
+        $this->assertCount(count($carries) * 2, $frozenCarries['term_issues']);
+        $this->assertSame(['stored_carry_due_date_unverified', 'stored_carry_owner_authority_unverified'],
+            array_values(array_unique(array_column($frozenCarries['term_issues'], 'code'))));
         $closed = $qa->execute('water', '2026-11', 'approve', (int) $reviewer->id,
             ['uuid' => 'e238e342-1c32-4ab4-8c46-68dbdb5f6720', 'version' => 2, 'attempt_uuid' => $freeze,
                 'snapshot_hash' => $prepared['attempt']['prepared']['hash']], $now)['result'];
@@ -10558,6 +10572,28 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $stored = $read();
         $check = $comparison->inspect($stored, $candidate, $hash);
         $this->assertSame($frozen, $check);
+        $this->assertSame($frozenCarries, $comparison->inspectCarries($stored, $carryInventory));
+        // Mutate only independent diagnostic inputs, never the immutable journal.
+        $wrongCarry = $carryInventory;
+        $wrongCarry['rows'][0]['amount_minor']++;
+        $key = $wrongCarry['rows'][0]['row'];
+        $mismatch = $comparison->inspectCarries($stored, $wrongCarry);
+        $this->assertFalse($mismatch['recorded_amounts_matched']);
+        $this->assertSame([['code' => 'stored_carry_amount_mismatch', 'row' => $key,
+            'expected_minor' => $wrongCarry['rows'][0]['amount_minor'],
+            'actual_minor' => $carryInventory['rows'][0]['amount_minor']]], $mismatch['amount_issues']);
+        $missingCarry = $carryInventory;
+        array_shift($missingCarry['rows']);
+        $this->assertSame([['code' => 'stored_carry_unmatched_source', 'row' => $key]],
+            $comparison->inspectCarries($stored, $missingCarry)['amount_issues']);
+        $extraCarry = $carryInventory;
+        $extraCarry['rows'][] = array_replace($extraCarry['rows'][0], ['row' => 'transit:999999999']);
+        $this->assertSame([['code' => 'stored_carry_missing', 'row' => 'transit:999999999']],
+            $comparison->inspectCarries($stored, $extraCarry)['amount_issues']);
+        $unverifiedCarry = $carryInventory;
+        $unverifiedCarry['recorded_sources_matched'] = false;
+        $this->assertSame([['code' => 'stored_carry_sources_unverified']],
+            $comparison->inspectCarries($stored, $unverifiedCarry)['amount_issues']);
         $this->assertCount(count($candidate['rows']), $check['matched_rows']);
         $this->assertSame(array_keys($totals), array_values(array_unique(array_map(
             static fn (string $key): string => explode(':', $key, 2)[0], $check['matched_rows']))));
