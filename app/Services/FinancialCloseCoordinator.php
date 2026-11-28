@@ -19,6 +19,7 @@ final class FinancialCloseCoordinator
     public function __construct(
         private readonly FinancialClosePolicy $policy,
         private readonly FinancialCloseProofSource $proof,
+        private readonly ?FinancialClosePrivilegeVerification $privilegeVerification = null,
     ) {}
 
     /** Execute only from a trusted server-side caller, never request facts. */
@@ -90,6 +91,12 @@ final class FinancialCloseCoordinator
                 return ['replayed' => true, 'result' => $history[$command['uuid']], 'current_state' => $state['state']];
             }
 
+            // The verifier is an additional, server-side prerequisite.
+            // It never supplies facts or replaces the business proof.
+            // Abort remains available for independent emergency recovery.
+            if ($action !== 'abort' && $this->privilegeVerification !== null) {
+                $this->privilegeVerification->requireLocked((int) $period->id, $action, $actorId, $command, $now, $identity);
+            }
             $evidence = $this->proof->evidence($action, $state, $actorId);
             $this->need(is_array($evidence['facts'] ?? null), 'close_proof_missing');
             $facts = array_replace($evidence['facts'], [
