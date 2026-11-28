@@ -173,6 +173,33 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
             }
             $use('runtime');
+            // Missing, malformed and aliased identities cannot authorize a
+            // real runtime account. Only disposable testing may be unbound.
+            $identityKeys = ['database.financial_runtime_identity', 'database.financial_review_worker_identity',
+                'database.financial_close_worker_identity'];
+            $identityConfig = array_intersect_key($settings, array_flip($identityKeys));
+            $originalEnvironment = app()->environment();
+            try {
+                foreach ([
+                    ['database.financial_review_worker_identity' => null],
+                    ['database.financial_close_worker_identity' => 'water_full_runtime@localhost'],
+                    ['database.financial_runtime_identity' => false],
+                    array_fill_keys($identityKeys, null),
+                ] as $invalid) {
+                    config(array_replace($identityConfig, $invalid));
+                    app()->instance('env', 'staging');
+                    try {
+                        $probe();
+                        $this->fail('Incomplete or aliased writer identities accepted.');
+                    } catch (DomainException $error) {
+                        $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+                    }
+                    $this->assertSame(0, DB::transactionLevel());
+                }
+            } finally {
+                config($identityConfig);
+                app()->instance('env', $originalEnvironment);
+            }
             $beforeName = DB::table('subscribers')->where('id', $subscriber->id)->value('name');
             try {
                 $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
