@@ -153,7 +153,20 @@ final class FinancialWriteGate
         $runtime = config('database.financial_runtime_identity');
         $reviewIdentity = config('database.financial_review_worker_identity');
         $closeIdentity = config('database.financial_close_worker_identity');
-        if (! $review && ! $runtime && ! $reviewIdentity && ! $closeIdentity) return 'unbound';
+        $identities = [$runtime, $reviewIdentity, $closeIdentity];
+        if (! $review && count(array_filter($identities, static fn ($identity): bool =>
+            $identity !== null && $identity !== '')) === 0 && app()->environment('testing')) {
+            return 'unbound';
+        }
+        foreach ($identities as $identity) {
+            if (! is_string($identity) || preg_match('/\A[A-Za-z0-9_]+@[A-Za-z0-9_.:%-]+\z/', $identity) !== 1) {
+                throw new DomainException('financial_gate_writer_identity_unverified');
+            }
+        }
+        if (count(array_unique(array_map(static fn (string $identity): string =>
+            explode('@', $identity, 2)[0], $identities))) !== 3) {
+            throw new DomainException('financial_gate_writer_identity_unverified');
+        }
         $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
         $role = $review ? 'review' : 'runtime';
         if ($report['observed_role'] !== $role || ($report[$role]['accepted'] ?? false) !== true
