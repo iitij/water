@@ -60,6 +60,7 @@ final class FinancialOutstandingPeriodEvidence
         return $base + ['transit' => $transit, 'custody' => $custody, 'liability' => $liability,
             'variance_exposure' => $variance,
             'recoverable_recognition' => $this->recoverableRecognition($custody, $variance),
+            'recoverable_document_evidence' => app(CustodyRecoverableEvidence::class)->inspect($custody, $start, $next),
             'carry_source_inventory' => $this->carrySourceInventory($transit, $custody, $liability),
             'adjacent_carry' => $this->adjacentCarry($period, $transit, $custody, $held, $variance)];
     }
