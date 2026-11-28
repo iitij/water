@@ -53,12 +53,7 @@ final class FinancialPostingRegistry
         // A real worker must use a source family and leg with a concrete
         // verifier; otherwise it could persist an operation that prevents
         // subsequent close certification. Raw SQL remains separately audited.
-        $unboundFixture = app()->environment('testing') && count(array_filter([
-            config('database.financial_runtime_identity'),
-            config('database.financial_review_worker_identity'),
-            config('database.financial_close_worker_identity'),
-        ], static fn ($identity): bool => $identity !== null && $identity !== '')) === 0;
-        if (! $unboundFixture) {
+        if (FinancialWriteGate::hasBoundWriter()) {
             $supported = [
                 'ledger_transaction' => ['subscriber'],
                 'treasury_posting' => ['treasury'],
