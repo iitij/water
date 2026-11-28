@@ -56,6 +56,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-11-24',
             'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 1]);
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
+            'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
             'database.financial_close_worker_identity' => 'water_full_close@%',
             'database.financial_trigger_metadata_routine' => true,
@@ -88,6 +89,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $readerPolicy = app(\App\Services\FinancialNonWriterPrivileges::class);
             $writers = ['water_full_runtime@%', 'water_full_review@%', 'water_full_close@%'];
             $this->assertSame(['accepted' => true, 'issues' => []], $readerPolicy->inspect('water_full_reader@%', $writers));
+            $this->artisan('financial:database-preflight', ['--reader' => true])->assertExitCode(0);
+            $this->artisan('financial:database-preflight', ['--runtime' => true, '--reader' => true])->assertExitCode(1);
             $this->assertFalse($readerPolicy->inspect('water_full_runtime@%', $writers)['accepted']);
             $this->assertDatabaseCount('financial_scopes', 1);
             // Exercise all base tables, not just a short list of financial
@@ -115,6 +118,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(0, DB::transactionLevel());
             foreach (['runtime', 'review', 'close'] as $role) {
                 $use($role);
+                $this->artisan('financial:database-preflight', ['--reader' => true])->assertExitCode(1);
                 $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
                 $this->assertSame($role, $report['observed_role']);
                 $this->assertTrue($report[$role]['accepted'], json_encode($report));
@@ -1177,7 +1181,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 });
         } finally {
             $db->setDefaultConnection($admin);
-            foreach (['runtime', 'review', 'close'] as $role) $db->purge('full_'.$role);
+            foreach (['runtime', 'review', 'close', 'reader'] as $role) $db->purge('full_'.$role);
             config($previous);
         }
     }
