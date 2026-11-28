@@ -48,6 +48,8 @@ final class FinancialGuardInventory
             'custody_shortage_recovery_proposals' => fn () => app(CustodyShortageRecoveryProposalProtection::class)->active(),
             'custody_shortage_recoveries' => fn () => app(CustodyShortageRecoveryProtection::class)->active(),
             'custody_shortage_period' => fn () => app(CustodyShortagePeriodProtection::class)->active(),
+            'carry_terms_documents' => fn () => app(FinancialCarryTermsProtection::class)->active(),
+            'custody_recoverable_documents' => fn () => app(CustodyRecoverableProtection::class)->active(),
             'completed_refund_request' => fn () => app(CompletedCashRefundRequestProtection::class)->active(),
             'completed_refund_decision' => fn () => app(CompletedCashRefundDecisionProtection::class)->active(),
             'completed_refund_resolution_proposal' => fn () => app(CompletedCashRefundResolutionProposalProtection::class)->active(),
