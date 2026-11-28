@@ -320,6 +320,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
                 $this->assertSame($operationCount, DB::table('financial_posting_operations')->count());
             }
+            // A structurally valid envelope written directly inside the gate
+            // is not a tracked registry write and must roll back at commit.
+            $beforeOperations = DB::table('financial_posting_operations')->count();
+            $beforeEvents = DB::table('financial_posting_events')->count();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($originalOperation, $bytes, $newUuid): void {
+                        DB::table('financial_posting_operations')->insert(array_replace($originalOperation, [
+                            'operation_uuid' => $newUuid, 'canonical_payload' => $bytes,
+                            'payload_hash' => hash('sha256', $bytes),
+                        ]));
+                        $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $newUuid]);
+                    });
+                $this->fail('Untracked registry operation survived gate commit.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_registry_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $newUuid]);
+            $this->assertSame($beforeOperations, DB::table('financial_posting_operations')->count());
+            $this->assertSame($beforeEvents, DB::table('financial_posting_events')->count());
+            $this->assertSame(0, DB::transactionLevel());
             // The runtime has INSERT rights, but cannot append an event
             // absent from the original immutable operation payload.
             $existingLeg = (array) DB::table('financial_posting_events')
