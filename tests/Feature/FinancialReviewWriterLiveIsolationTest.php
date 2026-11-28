@@ -1,0 +1,71 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Feature;
+
+use App\Services\FinancialReviewWriterPrivileges;
+use App\Services\RuntimeDatabasePrivileges;
+use PDO;
+use PDOException;
+use Tests\TestCase;
+
+/** Only a disposable CI schema: tests actual grants and one-connection rollback,
+ * not authorization of production review documents or the real schema triggers.
+ */
+final class FinancialReviewWriterLiveIsolationTest extends TestCase
+{
+    public function test_live_mysql_review_worker_and_runtime_privileges_are_separated(): void
+    {
+        if (getenv('FINANCIAL_REVIEW_ISOLATION_QA') !== '1') {
+            $this->markTestSkipped('Requires explicitly provisioned disposable MySQL review isolation fixture.');
+        }
+        $dsn = 'mysql:host=127.0.0.1;port=3306;dbname=reviewqa;charset=utf8mb4';
+        $options = [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION];
+        $runtime = new PDO($dsn, 'water_runtime', 'disposable_runtime_qa', $options);
+        $worker = new PDO($dsn, 'water_review', 'disposable_review_qa', $options);
+        $identity = static fn (PDO $pdo): string => (string) $pdo->query('SELECT CURRENT_USER()')->fetchColumn();
+        $grants = static fn (PDO $pdo): array => $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(PDO::FETCH_COLUMN);
+        $this->assertSame('water_runtime@%', $identity($runtime));
+        $this->assertSame('water_review@%', $identity($worker));
+        $runtimePolicy = app(RuntimeDatabasePrivileges::class);
+        $this->assertTrue($runtimePolicy->evaluateReviewDocumentIsolation('reviewqa', $grants($runtime))['accepted']);
+        $this->assertTrue($runtimePolicy->evaluateCloseControlIsolation('reviewqa', $grants($runtime))['accepted']);
+        $result = app(FinancialReviewWriterPrivileges::class)->evaluate('reviewqa', $identity($worker),
+            'water_review@%', 'water_runtime@%', $grants($worker), $worker->query('SELECT CURRENT_ROLE()')->fetchColumn());
+        $this->assertTrue($result['accepted'], json_encode($result));
+        $deny = function (PDO $pdo, string $sql): void {
+            try {
+                $pdo->exec($sql);
+                $this->fail('Unexpected direct DML permission.');
+            } catch (PDOException $error) {
+                $this->assertSame(1142, (int) ($error->errorInfo[1] ?? 0));
+            }
+        };
+        foreach (['financial_carry_terms', 'financial_carry_reviews', 'custody_recoverable_proposals',
+            'custody_recoverable_approvals'] as $table) {
+            $deny($runtime, "INSERT INTO {$table} (id) VALUES (1)");
+            $deny($runtime, "UPDATE {$table} SET id = 2 WHERE id = 1");
+            $deny($runtime, "DELETE FROM {$table} WHERE id = 1");
+            $deny($worker, "UPDATE {$table} SET id = 2 WHERE id = 1");
+            $deny($worker, "DELETE FROM {$table} WHERE id = 1");
+        }
+        foreach (['financial_scopes', 'financial_periods', 'financial_close_commands', 'financial_period_closures',
+            'treasury_postings', 'users'] as $table) {
+            $deny($worker, "INSERT INTO {$table} (id) VALUES (2)");
+            $deny($worker, "UPDATE {$table} SET id = 2 WHERE id = 1");
+            $deny($worker, "DELETE FROM {$table} WHERE id = 1");
+        }
+        $worker->beginTransaction();
+        try {
+            $this->assertSame(1, (int) $worker->query('SELECT id FROM financial_scopes WHERE id = 1 FOR UPDATE')->fetchColumn());
+            $worker->exec('INSERT INTO financial_carry_terms (id) VALUES (1)');
+            $worker->exec('INSERT INTO financial_carry_reviews (id) VALUES (1)');
+            $this->assertSame(1, (int) $worker->query('SELECT COUNT(*) FROM financial_carry_reviews')->fetchColumn());
+        } finally {
+            $worker->rollBack();
+        }
+        $this->assertSame(0, (int) $runtime->query('SELECT COUNT(*) FROM financial_carry_terms')->fetchColumn());
+        $this->assertSame(0, (int) $runtime->query('SELECT COUNT(*) FROM financial_carry_reviews')->fetchColumn());
+    }
+}
