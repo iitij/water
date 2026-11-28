@@ -397,7 +397,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             try {
                 $headers = ['Authorization' => 'Bearer '.$issued->plainTextToken,
                     'X-Device-Id' => $device->device_uuid];
-                $payload = ['subscriber_id' => $subscriber->id, 'amount' => '0.04',
+                $payload = ['subscriber_id' => $subscriber->id, 'invoice_id' => $invoice['invoice']->id, 'amount' => '0.04',
                     'payment_method' => 'cash', 'payment_date' => '2026-11-25', 'sync_uuid' => $receiptUuid];
                 $this->getJson('/api/me', $headers)->assertForbidden();
                 $this->postJson('/api/refresh', [], $headers)->assertForbidden();
@@ -410,6 +410,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertCreated()->json('payment.id');
                 $this->postJson('/api/subscribers/'.$subscriber->id.'/collect-payment', $payload, $headers)
                     ->assertCreated()->assertJsonPath('payment.id', $receiptId);
+                $this->postJson('/api/invoices/pay', $payload, $headers)
+                    ->assertCreated()->assertJsonPath('payment.id', $receiptId);
+                $this->postJson('/api/invoices/'.$invoice['invoice']->id.'/pay', $payload, $headers)
+                    ->assertCreated()->assertJsonPath('payment.id', $receiptId);
+                $this->postJson('/api/invoices/'.$invoice['invoice']->id.'/pay', array_replace($payload, ['amount' => '0.05']), $headers)
+                    ->assertStatus(409);
+                $this->postJson('/api/invoices', [], $headers)->assertForbidden();
+                $this->patchJson('/api/invoices/'.$invoice['invoice']->id, ['total_amount' => '0.01'], $headers)->assertForbidden();
                 $this->assertDatabaseCount('payments', 1);
                 $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $receiptUuid]);
                 $this->assertDatabaseCount('financial_posting_operations', 2);
@@ -421,7 +429,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
             }
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
-            $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow)['registry_created']);
+            $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow, invoiceId: (int) $invoice['invoice']->id)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
             // Reject a new operation with an inconsistent identity or digest
             // using the real restricted runtime account, not a migration user.
