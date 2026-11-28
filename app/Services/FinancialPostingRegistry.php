@@ -49,6 +49,29 @@ final class FinancialPostingRegistry
 
         $this->need(app(FinancialPostingRegistryProtection::class)->active(), 'posting_registry_protection_missing');
         $canonicalLegs = $this->legs($legs);
+        // Generic legs are useful in disposable registry-format tests only.
+        // A real worker must use a source family and leg with a concrete
+        // verifier; otherwise it could persist an operation that prevents
+        // subsequent close certification. Raw SQL remains separately audited.
+        $unboundFixture = app()->environment('testing') && count(array_filter([
+            config('database.financial_runtime_identity'),
+            config('database.financial_review_worker_identity'),
+            config('database.financial_close_worker_identity'),
+        ], static fn ($identity): bool => $identity !== null && $identity !== '')) === 0;
+        if (! $unboundFixture) {
+            $supported = [
+                'ledger_transaction' => ['subscriber'],
+                'treasury_posting' => ['treasury'],
+                'treasury_opening' => ['opening'],
+                'held_cash_assignment' => ['identified_liability', 'unidentified_liability'],
+                'held_cash_payout' => ['identified_liability', 'treasury'],
+                'held_cash_credit' => ['identified_liability'],
+            ];
+            foreach ($canonicalLegs as $leg) {
+                $this->need(in_array($leg['leg'], $supported[$leg['source_type']] ?? [], true),
+                    'posting_source_family_unverified');
+            }
+        }
         $payload = [
             'format' => 1, 'operation_uuid' => $uuid, 'scope' => $context['scope'],
             'period_id' => $context['period_id'], 'effective_on' => $context['effective_on'],
