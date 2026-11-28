@@ -353,6 +353,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('transactions', 3);
             $this->assertDatabaseCount('financial_posting_operations', 18);
             $this->assertDatabaseCount('financial_posting_events', 21);
+            // Resolve the till surplus by proving a receipt already included
+            // in its physical count, without receiving the same cash twice.
+            $late = app(\App\Services\LateReceiptReviewService::class);
+            $lateUuid = '10000010-1111-4111-8111-111111111111';
+            $claim = ['sync_uuid' => $lateUuid, 'cash_session_id' => (int) $surplusSession->id,
+                'subscriber_id' => (int) $subscriber->id, 'amount' => '2.00',
+                'payment_date' => $date, 'payment_method' => 'cash',
+                'reference_number' => 'QA-COUNTED-RECEIPT', 'reason' => 'Synthetic late receipt evidence'];
+            $submitted = $late->submit($surplusCollector, $claim);
+            $this->assertSame('pending', $submitted['status']);
+            $this->assertSame((int) $submitted['id'], (int) $late->submit($surplusCollector, $claim)['id']);
+            $this->assertSame(294, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
+            $countedWriter = app(\App\Services\GatedCountedCashWriter::class);
+            $postCounted = fn () => $countedWriter->allocate($receiver, (int) $submitted['id'],
+                $date, 'QA-COUNTED-SETTLEMENT', 'Synthetic independently verified counted receipt evidence',
+                $lateUuid, $postingNow);
+            $counted = $postCounted();
+            $this->assertTrue($counted['registry_created']);
+            $this->assertSame(200, $counted['allocation']['allocated_minor']);
+            $this->assertSame(0, $counted['allocation']['available_minor']);
+            $this->assertFalse($postCounted()['registry_created']);
+            $this->assertSame(494, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
+            $this->assertSame(7725, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertSame(12325, $register->inspect($actor, $toId)['provisional_recorded_balance_minor']);
+            $this->assertSame(200, DB::transaction(fn () => app(\App\Services\HandoverSurplusReservation::class)->forAccount($fromId)));
+            $this->assertDatabaseCount('payments', 2);
+            $this->assertDatabaseCount('transactions', 4);
+            $this->assertDatabaseCount('financial_posting_operations', 19);
+            $this->assertDatabaseCount('financial_posting_events', 22);
             $periodId = (int) DB::table('financial_periods')->sole()->id;
             $terms = app(\App\Services\FinancialTransitCarryTermsWriter::class);
             $this->actingAs($actor, 'sanctum');
@@ -393,8 +422,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
             $this->assertDatabaseCount('financial_carry_reviews', 1);
-            $this->assertDatabaseCount('financial_posting_operations', 18);
-            $this->assertDatabaseCount('financial_posting_events', 21);
+            $this->assertDatabaseCount('financial_posting_operations', 19);
+            $this->assertDatabaseCount('financial_posting_events', 22);
             // Independent equal physical observations at the actual cutoff.
             $use('runtime');
             $this->travelTo(\Carbon\Carbon::parse('2026-11-30T15:00:00Z'));
@@ -437,7 +466,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(200, $variance['new_shortage_minor']);
             $this->assertSame(200, $variance['recovered_minor']);
             $this->assertSame(0, $variance['unresolved_shortage_minor']);
-            $this->assertSame(200, $variance['unallocated_surplus_minor']);
+            $this->assertSame(0, $variance['unallocated_surplus_minor']);
+            $this->assertTrue($outstanding['custody']['all_count_variances_resolved']);
             $this->assertSame(200, $variance['surplus_liquidity_reserve_minor']);
             $this->assertTrue($outstanding['carry_source_inventory']['recorded_sources_matched'], json_encode($outstanding['carry_source_inventory']));
             $termsEvidence = DB::transaction(fn () => app(\App\Services\FinancialCarryTermsEvidence::class)
@@ -449,8 +479,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($outstanding['closure_authorized']);
             $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
-            $this->assertSame(21, $coverage['matched_legs']);
-            $this->assertSame(21, $coverage['registry_events']);
+            $this->assertSame(22, $coverage['matched_legs']);
+            $this->assertSame(22, $coverage['registry_events']);
             // The actual proof adapter must not certify an incomplete close,
             // even with valid account separation and matching source records.
             $closeActor = \App\Models\User::query()->findOrFail($actor->id);
@@ -460,7 +490,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($report['source']['scanned_sources_match'], json_encode($report['source']));
             $this->assertTrue($report['cash_period_evidence']['all_accounts_matched'], json_encode($report['cash_period_evidence']));
             $this->assertTrue($report['writer_coverage']['connection_privileges']['close']['accepted']);
-            $this->assertContains('custody_count_variances_unresolved', $report['blockers']);
+            $this->assertNotContains('custody_count_variances_unresolved', $report['blockers']);
+            $this->assertContains('complete_writer_coverage_unverified', $report['blockers']);
             $this->assertContains('trusted_close_proof_not_bound', $report['blockers']);
             $this->assertFalse($report['closure_authorized']);
             $actualCoordinator = new FinancialCloseCoordinator(new FinancialClosePolicy(),
@@ -470,7 +501,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->fail('Incomplete actual evidence authorized a freeze.');
             } catch (DomainException $error) {
                 $this->assertStringStartsWith('close_readiness_unverified:', $error->getMessage());
-                $this->assertStringContainsString('custody_count_variances_unresolved', $error->getMessage());
+                $this->assertStringContainsString('complete_writer_coverage_unverified', $error->getMessage());
             }
             $this->assertDatabaseCount('financial_close_commands', 0);
             $this->assertDatabaseCount('financial_period_closures', 0);
@@ -494,8 +525,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
-            $this->assertDatabaseCount('financial_posting_operations', 18);
-            $this->assertDatabaseCount('financial_posting_events', 21);
+            $this->assertDatabaseCount('financial_posting_operations', 19);
+            $this->assertDatabaseCount('financial_posting_events', 22);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);

@@ -111,6 +111,7 @@ jobs:
           GRANT INSERT ON water_test.treasury_held_cash_payout_authorizations TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.treasury_held_cash_payouts TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.treasury_held_cash_credits TO 'water_full_runtime'@'%';
+          GRANT INSERT, UPDATE ON water_test.late_receipt_reviews TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.cash_session_fundings TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.treasury_transfers TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.treasury_transfer_receipts TO 'water_full_runtime'@'%';
