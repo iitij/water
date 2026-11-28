@@ -45,6 +45,11 @@ final class FinancialWriterCoverageDiagnostic
         'custody_shortage_recovery_approval' => ['custody_shortage_recovery_proposals', 'custody_shortage_recoveries',
             'custody_shortage_period', 'source_period', 'dated_source_destinations', 'session_transfer_destinations', 'registry', 'registry_source_identity'],
         'custody_shortage_loss_proposal_and_approval' => ['custody_shortage_decisions', 'custody_shortage_period'],
+        'transit_carry_terms_proposal_and_approval' => ['carry_terms_documents', 'registry', 'registry_source_identity', 'session_transfer_destinations'],
+        'custody_carry_terms_proposal_and_approval' => ['carry_terms_documents', 'registry', 'registry_source_identity', 'session_transfer_destinations', 'financial_approval_audit'],
+        'held_carry_terms_proposal_and_approval' => ['carry_terms_documents', 'held_documents', 'held_cash_destinations', 'held_registry_links'],
+        'custody_recoverable_proposal_and_approval' => ['custody_recoverable_documents', 'custody_shortage_decisions',
+            'custody_shortage_period', 'custody_shortage_recovery_proposals', 'custody_shortage_recoveries', 'registry', 'registry_source_identity'],
     ];
 
     public function inspect(): array
