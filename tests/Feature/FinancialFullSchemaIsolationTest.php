@@ -1278,6 +1278,67 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 new DateTimeImmutable('2027-01-31T15:00:00Z'), function (array $context): void {
                     $this->assertSame(16, $context['epoch']);
                 });
+
+            // Separate synthetic January account: no change to already closed
+            // November/December source documents or snapshot assertions.
+            $reversalNow = new DateTimeImmutable('2027-01-31T15:00:00Z');
+            $this->travelTo(\Carbon\Carbon::instance($reversalNow));
+            $db->setDefaultConnection($admin);
+            $reversalSubscriber = \App\Models\Subscriber::create([
+                'name' => 'Synthetic January reversal account', 'square_id' => $subscriber->square_id, 'status' => 'active']);
+            $reversalMeter = \App\Models\Meter::create(['subscriber_id' => $reversalSubscriber->id,
+                'unique_code' => 'QA-JAN-REVERSAL-METER']);
+            $this->createMeasuredReading(['meter_id' => $reversalMeter->id, 'reading_date' => '2027-01-30',
+                'period_start' => '2027-01-01', 'period_end' => '2027-01-30', 'previous_reading' => 0, 'current_reading' => 1]);
+            \App\Models\Setting::set('void_approval_threshold', '0.04');
+            $reviewToken = \App\Models\User::findOrFail($receiver->id)->createToken('qa-reversal-review')->plainTextToken;
+            $use('runtime');
+            $reversalInvoice = $invoiceWriter->issue($actor, (int) $reversalSubscriber->id, (int) $reversalMeter->id,
+                '61111111-1111-4111-8111-111111111111', $reversalNow)['invoice'];
+            $reversalPayment = $receiptWriter->collect($actor, (int) $reversalSubscriber->id, '0.04',
+                '62222222-2222-4222-8222-222222222222', $reversalNow, invoiceId: (int) $reversalInvoice->id)['payment'];
+            $this->assertDatabaseCount('financial_posting_operations', 22);
+            $this->assertDatabaseCount('financial_posting_events', 25);
+            $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
+
+            config(['database.financial_http_write_worker' => true]);
+            app('auth')->forgetGuards();
+            try {
+                $requestHeaders = ['Authorization' => 'Bearer '.$issued->plainTextToken];
+                $reviewHeaders = ['Authorization' => 'Bearer '.$reviewToken];
+                $voidPath = '/api/payments/'.$reversalPayment->id.'/void';
+                $decisionPath = '/api/payments/'.$reversalPayment->id.'/void-decision';
+                $intent = ['reason' => 'Synthetic erroneous January receipt', 'intent_uuid' => '63333333-3333-4333-8333-333333333333'];
+                $requestId = $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)
+                    ->assertJsonPath('pending_approval', true)->json('request_id');
+                $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)->assertJsonPath('request_id', $requestId);
+                $this->assertDatabaseCount('financial_posting_operations', 22);
+                $decision = ['approve' => true, 'request_id' => $requestId,
+                    'operation_uuid' => '64444444-4444-4444-8444-444444444444', 'notes' => 'Independent synthetic decision'];
+                $this->postJson($decisionPath, $decision, $requestHeaders)->assertForbidden();
+                $this->assertDatabaseCount('financial_posting_operations', 22);
+                app('auth')->forgetGuards();
+                $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
+                $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
+                $this->assertDatabaseCount('financial_posting_operations', 23);
+                $this->assertDatabaseCount('financial_posting_events', 26);
+                $this->assertSame(-10, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
+
+                app('auth')->forgetGuards();
+                $cancelPath = '/api/invoices/'.$reversalInvoice->id.'/cancel';
+                $cancel = ['reason' => 'Synthetic erroneous January invoice', 'operation_uuid' => '65555555-5555-4555-8555-555555555555'];
+                $this->postJson($cancelPath, ['reason' => $cancel['reason']], $requestHeaders)->assertUnprocessable();
+                $this->postJson($cancelPath, $cancel, $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
+                $this->postJson($cancelPath, $cancel, $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
+                $this->assertDatabaseCount('financial_posting_operations', 24);
+                $this->assertDatabaseCount('financial_posting_events', 27);
+                $this->assertSame(0, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
+                $this->assertDatabaseCount('financial_period_closures', 2);
+                $this->assertSame(0, DB::transactionLevel());
+            } finally {
+                config(['database.financial_http_write_worker' => false]);
+                app('auth')->forgetGuards();
+            }
         } finally {
             $db->setDefaultConnection($admin);
             foreach (['runtime', 'review', 'close', 'reader', 'front'] as $role) $db->purge('full_'.$role);
