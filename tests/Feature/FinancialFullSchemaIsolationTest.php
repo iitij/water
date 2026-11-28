@@ -395,6 +395,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_carry_reviews', 1);
             $this->assertDatabaseCount('financial_posting_operations', 18);
             $this->assertDatabaseCount('financial_posting_events', 21);
+            // Independent equal physical observations at the actual cutoff.
+            $use('runtime');
+            $this->travelTo(\Carbon\Carbon::parse('2026-11-30T15:00:00Z'));
+            foreach ([$fromId => '77.25', $toId => '123.25'] as $accountId => $amount) {
+                $count = $counts->record($actor, $accountId, $amount, 'QA-FINAL-COUNT-'.$accountId,
+                    'Synthetic independent final-day physical count');
+                $this->assertSame(0, (int) $count['count']['variance_minor']);
+                $counts->review($receiver, (int) $count['count']['id'], true, 'Synthetic independent final-day count review');
+            }
             $use('close');
             $this->assertDatabaseHas('financial_carry_terms', ['id' => $proposal['proposal_id'],
                 'source_key' => 'transit:'.$pendingId, 'amount_minor' => 500, 'responsible_user_id' => $actor->id,
@@ -442,6 +451,33 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
             $this->assertSame(21, $coverage['matched_legs']);
             $this->assertSame(21, $coverage['registry_events']);
+            // The actual proof adapter must not certify an incomplete close,
+            // even with valid account separation and matching source records.
+            $closeActor = \App\Models\User::query()->findOrFail($actor->id);
+            $this->actingAs($closeActor, 'sanctum');
+            $diagnostic = app(\App\Services\FinancialCloseEvidenceDiagnostic::class);
+            $report = $diagnostic->inspect($closeActor, $periodId, $now);
+            $this->assertTrue($report['source']['scanned_sources_match'], json_encode($report['source']));
+            $this->assertTrue($report['cash_period_evidence']['all_accounts_matched'], json_encode($report['cash_period_evidence']));
+            $this->assertTrue($report['writer_coverage']['connection_privileges']['close']['accepted']);
+            $this->assertContains('custody_count_variances_unresolved', $report['blockers']);
+            $this->assertContains('trusted_close_proof_not_bound', $report['blockers']);
+            $this->assertFalse($report['closure_authorized']);
+            $actualCoordinator = new FinancialCloseCoordinator(new FinancialClosePolicy(),
+                app(\App\Services\FinancialCloseReadinessProofSource::class));
+            try {
+                $actualCoordinator->execute('water', '2026-11', 'freeze', (int) $closeActor->id, $freeze, $now);
+                $this->fail('Incomplete actual evidence authorized a freeze.');
+            } catch (DomainException $error) {
+                $this->assertStringStartsWith('close_readiness_unverified:', $error->getMessage());
+                $this->assertStringContainsString('custody_count_variances_unresolved', $error->getMessage());
+            }
+            $this->assertDatabaseCount('financial_close_commands', 0);
+            $this->assertDatabaseCount('financial_period_closures', 0);
+            $this->assertDatabaseHas('financial_periods', ['id' => $periodId, 'state' => 'OPEN', 'version' => 0]);
+            $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 10, 'active_freeze_uuid' => null]);
+            // Below is an isolated synthetic state-machine exercise, not
+            // certification of the actual financial evidence above.
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {

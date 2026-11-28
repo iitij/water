@@ -15936,17 +15936,25 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $hash = hash('sha256', 'disposable boundary document');
         $callCarry = fn () => $carry->propose($actor, 1, '2026-12-03', 'QA-BOUNDARY', $hash);
         $callDebt = fn () => $debt->propose($actor, 1, '2026-12-03', 'QA-BOUNDARY', $hash);
-        config(['database.financial_review_worker' => true, 'database.financial_review_worker_identity' => null,
-            'database.financial_runtime_identity' => null]);
+        $settings = ['database.financial_review_worker' => true, 'database.financial_review_worker_identity' => null,
+            'database.financial_runtime_identity' => null, 'database.financial_close_worker_identity' => null,
+            'database.financial_close_worker' => false];
+        $previous = [];
+        foreach ($settings as $key => $value) $previous[$key] = config($key);
+        config($settings);
         try {
             $this->rejects('review_worker_identity_missing', $callCarry);
             $this->rejects('review_worker_identity_missing', $callDebt);
             config(['database.financial_review_worker_identity' => 'water_review@%',
-                'database.financial_runtime_identity' => 'water_runtime@%']);
+                'database.financial_runtime_identity' => 'water_runtime@%',
+                'database.financial_close_worker_identity' => 'water_close@%']);
             $this->rejects('review_worker_privileges_unverified', $callCarry);
             $this->rejects('review_worker_privileges_unverified', $callDebt);
-        } finally {
             config(['database.financial_review_worker' => false]);
+            $this->rejects('review_worker_process_required', $callCarry);
+            $this->rejects('review_worker_process_required', $callDebt);
+        } finally {
+            config($previous);
         }
         $boundary = app(\App\Services\FinancialReviewExecutionBoundary::class);
         $pdo = $boundary->enter();
