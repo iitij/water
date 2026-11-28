@@ -59,6 +59,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             'user_id' => $actor->id, 'last_seen_at' => $postingNow]);
         $issued = $actor->createToken('qa-front-activity');
         $token = $issued->accessToken;
+        $treasuryReceiverToken = $receiver->createToken('qa-treasury-receiver')->plainTextToken;
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
@@ -537,10 +538,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $postingNow);
             $openTo = fn () => $treasury->open($receiver, $data('QA-FULL-TO'),
                 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $postingNow);
-            $from = $openFrom();
-            $to = $openTo();
-            $this->assertTrue($from['registry_created']);
-            $this->assertTrue($to['registry_created']);
+            $treasuryHttp = function (string $path, array $payload, string $token) {
+                config(['database.financial_http_write_worker' => true]);
+                app('auth')->forgetGuards();
+                try {
+                    return $this->postJson($path, $payload, ['Authorization' => 'Bearer '.$token]);
+                } finally {
+                    config(['database.financial_http_write_worker' => false]);
+                    app('auth')->forgetGuards();
+                }
+            };
+            $treasuryHttp('/api/treasury/accounts', $data('QA-FULL-FROM'), $issued->plainTextToken)->assertUnprocessable();
+            $fromPayload = $data('QA-FULL-FROM') + ['operation_uuid' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'];
+            $toPayload = $data('QA-FULL-TO') + ['operation_uuid' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'];
+            $from = $treasuryHttp('/api/treasury/accounts', $fromPayload, $issued->plainTextToken)->assertOk()->json();
+            $to = $treasuryHttp('/api/treasury/accounts', $toPayload, $treasuryReceiverToken)->assertOk()->json();
+            $treasuryHttp('/api/treasury/accounts', $fromPayload, $issued->plainTextToken)->assertOk()
+                ->assertJsonPath('account.id', $from['account']['id']);
+            $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $fromPayload['operation_uuid']]);
+            $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $toPayload['operation_uuid']]);
             $this->assertFalse($openFrom()['registry_created']);
             $this->assertFalse($openTo()['registry_created']);
             $fromId = (int) $from['account']['id'];
@@ -570,8 +586,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $fund = fn () => $treasury->fund($collector, $actor, $fromId, '10.25',
                 'QA-FULL-FUND', 'Independent synthetic physical funding receipt',
                 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', $postingNow);
+            $fundPayload = ['collector_id' => $collector->id, 'amount' => '10.25', 'reference' => 'QA-FULL-FUND',
+                'evidence' => 'Independent synthetic physical funding receipt', 'operation_uuid' => 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'];
+            $fundPath = '/api/treasury/accounts/'.$fromId.'/fund-collector';
+            $fundSessionId = $treasuryHttp($fundPath, $fundPayload, $issued->plainTextToken)->assertOk()->json('cash_session.id');
+            $treasuryHttp($fundPath, $fundPayload, $issued->plainTextToken)->assertOk()->assertJsonPath('cash_session.id', $fundSessionId);
             $funded = $fund();
-            $this->assertTrue($funded['registry_created']);
+            $this->assertFalse($funded['registry_created']);
+            $this->assertSame($fundSessionId, $funded['session']->id);
             $this->assertSame('10.25', $funded['session']->opening_amount);
             $this->assertFalse($fund()['registry_created']);
             $out = ['from_account_id' => $fromId, 'to_account_id' => $toId, 'amount' => '20.00',
@@ -579,15 +601,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'evidence' => 'Independent synthetic physical transfer dispatch'];
             $dispatch = fn () => $transfer->dispatch($actor, $out,
                 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', $postingNow);
-            $sent = $dispatch();
-            $this->assertTrue($sent['registry_created']);
+            $outPayload = $out + ['operation_uuid' => 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'];
+            $sent = $treasuryHttp('/api/treasury/transfers', $outPayload, $issued->plainTextToken)->assertOk()->json();
+            $treasuryHttp('/api/treasury/transfers', $outPayload, $issued->plainTextToken)->assertOk()
+                ->assertJsonPath('transfer.id', $sent['transfer']['id']);
             $this->assertFalse($dispatch()['registry_created']);
             $in = ['amount' => '20.00', 'reference' => 'QA-FULL-IN', 'received_on' => '2026-11-25',
                 'evidence' => 'Independent synthetic physical transfer receipt'];
             $receive = fn () => $transfer->receive($receiver, (int) $sent['transfer']['id'], $in,
                 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', $postingNow);
-            $this->assertTrue($receive()['registry_created']);
+            $inPayload = $in + ['operation_uuid' => 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'];
+            $receivePath = '/api/treasury/transfers/'.$sent['transfer']['id'].'/receive';
+            $treasuryHttp($receivePath, $inPayload, $issued->plainTextToken)->assertForbidden();
+            $this->assertDatabaseCount('treasury_transfer_receipts', 0);
+            $receiptId = $treasuryHttp($receivePath, $inPayload, $treasuryReceiverToken)->assertOk()->json('transfer.receipt.id');
+            $this->assertNotNull($receiptId);
+            $treasuryHttp($receivePath, $inPayload, $treasuryReceiverToken)->assertOk()
+                ->assertJsonPath('transfer.receipt.id', $receiptId);
             $this->assertFalse($receive()['registry_created']);
+            $treasuryHttp('/api/treasury/accounts/'.$fromId.'/postings', [], $issued->plainTextToken)->assertForbidden();
             $this->assertDatabaseCount('treasury_accounts', 2);
             $this->assertDatabaseCount('cash_session_fundings', 1);
             $this->assertDatabaseCount('treasury_transfers', 1);
