@@ -10483,6 +10483,10 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame(12, $readiness['format_version']);
         $this->assertSame(hash('sha256', json_encode($report['combined_carry_evidence'], JSON_THROW_ON_ERROR)),
             $readiness['combined_carry_evidence_hash']);
+        $this->assertTrue($report['writer_coverage']['guards']['carry_terms_documents']);
+        $this->assertTrue($report['writer_coverage']['guards']['custody_recoverable_documents']);
+        $this->assertFalse($report['writer_coverage']['runtime_review_document_write_isolated']);
+        $this->assertContains('runtime_review_document_write_isolation_unverified', $report['blockers']);
         $carryTermsEvidence = $report['carry_terms_evidence'];
         $this->assertTrue($carryTermsEvidence['recorded_documents_matched'], json_encode($carryTermsEvidence));
         $this->assertTrue($readiness['carry_terms_recorded_matched']);
@@ -15869,5 +15873,50 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $blocked = $combined->inspect($emptyInventory, $emptyTerms, $unverified);
         $this->assertFalse($blocked['amount_inventory']['recorded_sources_matched']);
         $this->assertFalse($blocked['term_inventory']['recorded_documents_matched']);
+    }
+
+
+    public function test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss_review_writer_inventory(): void
+    {
+        $guards = app(\App\Services\FinancialGuardInventory::class)->inspect();
+        $this->assertTrue($guards['carry_terms_documents']);
+        $this->assertTrue($guards['custody_recoverable_documents']);
+        $coverage = app(\App\Services\FinancialWriterCoverageDiagnostic::class);
+        $families = collect($coverage->directWriterInventory($guards))->keyBy('family');
+        foreach (['transit_carry_terms_proposal_and_approval', 'custody_carry_terms_proposal_and_approval',
+            'held_carry_terms_proposal_and_approval', 'custody_recoverable_proposal_and_approval'] as $family) {
+            $this->assertArrayHasKey($family, $families->all());
+            $this->assertFalse($families[$family]['exclusive_entrypoints_verified']);
+        }
+        foreach (['carry_terms_documents', 'custody_recoverable_documents'] as $missing) {
+            $bad = $guards;
+            unset($bad[$missing]);
+            $affected = collect($coverage->directWriterInventory($bad))->filter(fn ($row) =>
+                in_array($missing, $row['required_guards'], true));
+            $this->assertCount($missing === 'carry_terms_documents' ? 3 : 1, $affected);
+            foreach ($affected as $row) {
+                $this->assertFalse($row['listed_guards_active']);
+                $this->assertContains($missing, $row['missing_guards']);
+            }
+        }
+        $grants = app(\App\Services\RuntimeDatabasePrivileges::class);
+        $suffix = " TO 'water_runtime'@'localhost'";
+        $ordinary = ["GRANT SELECT ON \x60water\x60.*".$suffix,
+            "GRANT INSERT, UPDATE ON \x60water\x60.\x60subscribers\x60".$suffix];
+        $this->assertTrue($grants->evaluateReviewDocumentIsolation('water', $ordinary)['accepted']);
+        foreach (['financial_carry_terms', 'financial_carry_reviews', 'custody_recoverable_proposals',
+            'custody_recoverable_approvals'] as $table) {
+            foreach (['INSERT', 'UPDATE', 'DELETE'] as $right) {
+                $result = $grants->evaluateReviewDocumentIsolation('water', array_merge($ordinary,
+                    ["GRANT {$right} ON \x60water\x60.\x60{$table}\x60".$suffix]));
+                $this->assertFalse($result['accepted']);
+                $this->assertContains('runtime_review_document_table_write', $result['issues']);
+            }
+        }
+        $result = $grants->evaluateReviewDocumentIsolation('water', array_merge($ordinary,
+            ["GRANT INSERT ON \x60water\x60.*".$suffix]));
+        $this->assertFalse($result['accepted']);
+        $this->assertContains('runtime_review_document_schema_write', $result['issues']);
+        $this->assertFalse($grants->evaluateReviewDocumentIsolation('water', [])['accepted']);
     }
 }
