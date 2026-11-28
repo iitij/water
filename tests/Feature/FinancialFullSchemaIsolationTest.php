@@ -903,11 +903,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app(\App\Services\FinancialCloseReadinessProofSource::class));
             try {
                 $actualCoordinator->execute('water', '2026-11', 'freeze', (int) $closeActor->id, $freeze, $now);
-                $this->fail('Incomplete actual evidence authorized a freeze.');
+                $this->fail('Actual coordinator accepted a freeze without signed privileges.');
             } catch (DomainException $error) {
-                $this->assertStringStartsWith('close_readiness_unverified:', $error->getMessage());
-                $this->assertStringContainsString('complete_writer_coverage_unverified', $error->getMessage());
+                $this->assertSame('close_privilege_verification_required', $error->getMessage());
             }
+            $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseCount('financial_close_commands', 0);
             $this->assertDatabaseCount('financial_period_closures', 0);
             $this->assertDatabaseHas('financial_periods', ['id' => $periodId, 'state' => 'OPEN', 'version' => 0]);
