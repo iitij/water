@@ -91,7 +91,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertTrue($report[$role]['accepted'], json_encode($report));
                 if ($role === 'runtime') {
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
-                    foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings', 'payment_allocation_revisions'] as $table) {
+                    foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
+                        'payment_allocation_revisions', 'cash_session_fundings', 'cash_handovers',
+                        'treasury_transfer_receipts', 'custody_shortage_recoveries'] as $table) {
                         $deny("UPDATE {$table} SET ".($table === 'financial_posting_operations' ? 'operation_uuid = operation_uuid' : 'id = id')." WHERE 1 = 0");
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
                     }
