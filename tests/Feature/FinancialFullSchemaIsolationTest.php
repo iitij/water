@@ -1288,13 +1288,33 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'name' => 'Synthetic January reversal account', 'square_id' => $subscriber->square_id, 'status' => 'active']);
             $reversalMeter = \App\Models\Meter::create(['subscriber_id' => $reversalSubscriber->id,
                 'unique_code' => 'QA-JAN-REVERSAL-METER']);
-            $this->createMeasuredReading(['meter_id' => $reversalMeter->id, 'reading_date' => '2027-01-30',
+            $reversalReading = $this->createMeasuredReading(['meter_id' => $reversalMeter->id, 'reading_date' => '2027-01-30',
                 'period_start' => '2027-01-01', 'period_end' => '2027-01-30', 'previous_reading' => 0, 'current_reading' => 1]);
+            $autoSubscriber = \App\Models\Subscriber::create([
+                'name' => 'Synthetic January automatic invoice account', 'square_id' => $subscriber->square_id, 'status' => 'active']);
+            $autoMeter = \App\Models\Meter::create(['subscriber_id' => $autoSubscriber->id,
+                'unique_code' => 'QA-JAN-AUTO-METER', 'installed_at' => '2027-01-01']);
+            \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
             \App\Models\Setting::set('void_approval_threshold', '0.04');
             $reviewToken = \App\Models\User::findOrFail($receiver->id)->createToken('qa-reversal-review')->plainTextToken;
             $use('runtime');
-            $reversalInvoice = $invoiceWriter->issue($actor, (int) $reversalSubscriber->id, (int) $reversalMeter->id,
-                '61111111-1111-4111-8111-111111111111', $reversalNow)['invoice'];
+            config(['database.financial_http_write_worker' => true]);
+            app('auth')->forgetGuards();
+            try {
+                $headers = ['Authorization' => 'Bearer '.$issued->plainTextToken];
+                $batch = ['ids' => [(int) $reversalReading->id],
+                    'operation_uuid' => '61111111-1111-4111-8111-111111111111'];
+                $this->postJson('/api/readings/bulk-invoice', ['ids' => $batch['ids']], $headers)->assertUnprocessable();
+                $reversalInvoiceId = $this->postJson('/api/readings/bulk-invoice', $batch, $headers)
+                    ->assertCreated()->assertJsonPath('invoices_issued', 1)->json('invoices.0.id');
+                $this->postJson('/api/readings/bulk-issue-invoices', $batch, $headers)->assertCreated()
+                    ->assertJsonPath('invoices.0.id', $reversalInvoiceId);
+                $reversalInvoice = \App\Models\Invoice::findOrFail($reversalInvoiceId);
+                $this->assertDatabaseHas('readings', ['id' => $reversalReading->id, 'invoice_id' => $reversalInvoiceId]);
+            } finally {
+                config(['database.financial_http_write_worker' => false]);
+                app('auth')->forgetGuards();
+            }
             $reversalPayment = $receiptWriter->collect($actor, (int) $reversalSubscriber->id, '0.04',
                 '62222222-2222-4222-8222-222222222222', $reversalNow, invoiceId: (int) $reversalInvoice->id)['payment'];
             $this->assertDatabaseCount('financial_posting_operations', 22);
@@ -1333,6 +1353,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('financial_posting_operations', 24);
                 $this->assertDatabaseCount('financial_posting_events', 27);
                 $this->assertSame(0, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
+
+                // A new measured observation produces exactly one invoice.
+                // A batch sync retry resumes the same observation, not a second bill.
+                $reading = ['meter_id' => $autoMeter->id, 'reading_date' => '2027-01-30',
+                    'actual_reading_date' => '2027-01-30', 'current_reading' => '2.00',
+                    'sync_uuid' => '66666666-6666-4666-8666-666666666667'];
+                $this->postJson('/api/readings', array_diff_key($reading, ['sync_uuid' => true]), $requestHeaders)->assertUnprocessable();
+                $this->assertDatabaseMissing('readings', ['meter_id' => $autoMeter->id]);
+                $created = $this->postJson('/api/readings', $reading, $requestHeaders)
+                    ->assertCreated()->assertJsonPath('invoice_issued', true)->assertJsonPath('invoice_error', null);
+                $readingId = $created->json('reading.id');
+                $invoiceId = $created->json('reading.invoice_id');
+                $this->assertNotNull($invoiceId);
+                $this->postJson('/api/readings/sync-batch', ['readings' => [$reading]], $requestHeaders)
+                    ->assertOk()->assertJsonPath('success_count', 1)->assertJsonPath('results.0.duplicate', true)
+                    ->assertJsonPath('results.0.reading.id', $readingId)
+                    ->assertJsonPath('results.0.reading.invoice_id', $invoiceId);
+                $this->postJson('/api/readings', array_replace($reading, ['current_reading' => '3.00']), $requestHeaders)
+                    ->assertStatus(409);
+                $this->postJson('/api/invoices', ['subscriber_id' => $autoSubscriber->id], $requestHeaders)->assertForbidden();
+                $this->assertSame(1, DB::table('readings')->where('meter_id', $autoMeter->id)->count());
+                $this->assertSame(1, DB::table('invoices')->where('subscriber_id', $autoSubscriber->id)->count());
+                $this->assertSame(-20, app(\App\Services\TransactionService::class)->accountBalanceMinor($autoSubscriber));
+                $this->assertDatabaseCount('financial_posting_operations', 25);
+                $this->assertDatabaseCount('financial_posting_events', 28);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
