@@ -39,9 +39,13 @@ final class FinancialReviewExecutionBoundary
         }
         // Existing disposable integration fixtures use a migration account.
         // No staging or production process is allowed to use this exception.
-        if (app()->environment('testing') && config('database.financial_review_worker') !== true) return;
+        if (app()->environment('testing') && config('database.financial_review_worker') !== true
+            && config('database.financial_close_worker') !== true
+            && ! config('database.financial_review_worker_identity')
+            && ! config('database.financial_close_worker_identity')) return;
 
-        if (config('database.financial_review_worker') !== true) {
+        if (config('database.financial_review_worker') !== true
+            || config('database.financial_close_worker') === true) {
             throw new DomainException('review_worker_process_required');
         }
         $worker = config('database.financial_review_worker_identity');

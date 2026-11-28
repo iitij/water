@@ -120,6 +120,21 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
             }
             $db->setDefaultConnection('close_boundary_close');
             $identity = $boundary->enter();
+            config(['database.financial_close_worker' => false]);
+            try {
+                $boundary->enter();
+                $this->fail('Configured close identity bypassed worker flag.');
+            } catch (\DomainException $e) {
+                $this->assertSame('close_worker_process_required', $e->getMessage());
+            }
+            config(['database.financial_close_worker' => true, 'database.financial_review_worker' => true]);
+            try {
+                $boundary->enter();
+                $this->fail('Conflicting worker flags accepted.');
+            } catch (\DomainException $e) {
+                $this->assertSame('close_worker_process_required', $e->getMessage());
+            }
+            config(['database.financial_review_worker' => false]);
             $this->assertSame($db->connection()->getPdo(), $identity[1]);
             try {
                 $identity[0]->transaction(function () use ($db, $boundary, $identity): void {

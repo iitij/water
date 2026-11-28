@@ -40,7 +40,10 @@ final class FinancialCloseExecutionBoundary
             throw new DomainException('close_worker_environment_forbidden');
         }
         // Existing synthetic tests use a disposable migration identity only.
-        if (app()->environment('testing') && config('database.financial_close_worker') !== true) return;
+        if (app()->environment('testing') && config('database.financial_close_worker') !== true
+            && config('database.financial_review_worker') !== true
+            && ! config('database.financial_review_worker_identity')
+            && ! config('database.financial_close_worker_identity')) return;
         if (config('database.financial_close_worker') !== true
             || config('database.financial_review_worker') === true) {
             throw new DomainException('close_worker_process_required');

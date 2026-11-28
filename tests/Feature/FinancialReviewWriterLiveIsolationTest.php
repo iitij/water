@@ -85,6 +85,8 @@ final class FinancialReviewWriterLiveIsolationTest extends TestCase
             'database.financial_review_worker' => true,
             'database.financial_review_worker_identity' => 'water_review@%',
             'database.financial_runtime_identity' => 'water_runtime@%',
+            'database.financial_close_worker_identity' => 'water_close@%',
+            'database.financial_close_worker' => false,
             'database.financial_trigger_metadata_routine' => true]);
         $boundary = app(\App\Services\FinancialReviewExecutionBoundary::class);
         $db = app('db');
@@ -100,6 +102,24 @@ final class FinancialReviewWriterLiveIsolationTest extends TestCase
             $report = app(FinancialReviewWriterPrivileges::class)->inspect('water_review@%', 'water_runtime@%');
             $this->assertTrue($report['accepted'], json_encode($report));
             $pdo = $boundary->enter();
+            $reject = function (string $reason) use ($boundary): void {
+                try {
+                    $boundary->enter();
+                    $this->fail('Conflicting or incomplete review configuration accepted.');
+                } catch (\DomainException $e) {
+                    $this->assertSame($reason, $e->getMessage());
+                }
+            };
+            config(['database.financial_review_worker' => false]);
+            $reject('review_worker_process_required');
+            config(['database.financial_review_worker' => true, 'database.financial_close_worker' => true]);
+            $reject('review_worker_process_required');
+            config(['database.financial_close_worker' => false, 'database.financial_close_worker_identity' => null]);
+            $reject('review_worker_privileges_unverified');
+            config(['database.financial_close_worker_identity' => 'water_review@localhost']);
+            $reject('review_worker_privileges_unverified');
+            config(['database.financial_close_worker_identity' => 'water_close@%']);
+            $this->assertSame($pdo, $boundary->enter());
             try {
                 app(\App\Services\FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25',
                     new \DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context) use ($boundary, $pdo, $db) {
@@ -123,6 +143,10 @@ final class FinancialReviewWriterLiveIsolationTest extends TestCase
             $db->purge('review_worker_qa');
             $db->purge('review_runtime_qa');
             config(['database.financial_review_worker' => false,
+                'database.financial_close_worker' => false,
+                'database.financial_review_worker_identity' => null,
+                'database.financial_runtime_identity' => null,
+                'database.financial_close_worker_identity' => null,
                 'database.financial_trigger_metadata_routine' => false]);
         }
     }

@@ -18,6 +18,20 @@ final class FinancialReviewWriterPrivileges
 
     public function inspect(string $expectedWorker, string $ordinaryRuntime): array
     {
+        // A configured review process must be a third, distinct identity.
+        // Do not accept a two-account setup as evidence of three-way isolation.
+        $close = config('database.financial_close_worker_identity');
+        $identities = [$expectedWorker, $ordinaryRuntime, $close];
+        foreach ($identities as $identity) {
+            if (! is_string($identity) || ! preg_match('/\A[A-Za-z0-9_]+@[A-Za-z0-9_.:%-]+\z/', $identity)) {
+                return ['accepted' => false, 'issues' => ['review_worker_identity_not_isolated']];
+            }
+        }
+        if (count(array_unique(array_map(
+            static fn (string $identity): string => explode('@', $identity, 2)[0], $identities
+        ))) !== 3) {
+            return ['accepted' => false, 'issues' => ['review_worker_identity_not_isolated']];
+        }
         if (! in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
             return ['accepted' => false, 'issues' => ['review_worker_mysql_required']];
         }
