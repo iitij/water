@@ -157,10 +157,16 @@ final class FinancialCloseEvidenceDiagnostic
         if ($carryComparison !== null && ! $carryComparison['recorded_amounts_matched']) {
             $blockers[] = 'stored_carry_source_amount_mismatch';
         }
+        $storedTerms = $ended && $journalState !== null
+            ? app(FinancialCloseSnapshotComparison::class)->inspectCarryTerms($journalState, $carryTerms) : null;
+        if ($storedTerms !== null && ! $storedTerms['recorded_terms_matched']) {
+            $blockers[] = 'stored_carry_terms_mismatch';
+        }
         sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
         $readiness = ['format_version' => 10, 'scope' => 'water', 'period_id' => $periodId,
+            'stored_carry_terms_hash' => $storedTerms === null ? null : hash('sha256', json_encode($storedTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_evidence_hash' => $carryTerms === null ? null : hash('sha256', json_encode($carryTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_recorded_matched' => $carryTerms['recorded_documents_matched'] ?? false,
             'carry_source_inventory_hash' => $outstanding === null ? null : hash('sha256', json_encode($outstanding['carry_source_inventory'], JSON_THROW_ON_ERROR)),
@@ -194,6 +200,7 @@ final class FinancialCloseEvidenceDiagnostic
             'stored_snapshot_comparison' => $snapshotComparison,
             'stored_carry_comparison' => $carryComparison,
             'carry_terms_evidence' => $carryTerms,
+            'stored_carry_terms_comparison' => $storedTerms,
             'cutoff_account_movements' => $accountMovements, 'cutoff_held_movements' => $heldMovements, 'cutoff_physical_movements' => $physicalMovements, 'cutoff_evidence_manifest' => $manifest, 'readiness_inventory' => $readiness, 'blockers' => $blockers, 'source_coverage_verified' => false,
             'period_end_balances_verified' => false, 'closure_authorized' => false];
     }
