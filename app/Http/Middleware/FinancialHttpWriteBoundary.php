@@ -12,7 +12,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 /** Dedicated prospective HTTP receipt process. Never falls back to an
  * uninitialized financial scope or switches connections on behalf of a caller.
- * This inventory is deliberately limited to reviewed cash receipt routes. */
+ * This inventory is limited to reviewed receipt and reversal routes. */
 final class FinancialHttpWriteBoundary
 {
     public function handle(Request $request, Closure $next): Response
