@@ -10472,6 +10472,76 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertDatabaseCount('financial_close_commands', 0);
         $this->assertDatabaseCount('financial_period_closures', 0);
         $this->assertSame($report, $diagnostic->inspect($reviewer, $period, $now));
+
+        // Exercise persisted journal normalization with all seven source-derived
+        // sectors. This adapter and carry metadata are disposable QA fixtures;
+        // neither independent carry rights nor production proof are certified.
+        $carries = [];
+        foreach ($candidate['rows'] as $item) {
+            if (in_array($item['sector'], ['custody', 'liability', 'transit'], true) && $item['closing'] > 0) {
+                $carries[] = ['id' => 'qa-carry-'.count($carries), 'sector' => $item['sector'],
+                    'row_key' => $item['key'], 'amount' => $item['closing'], 'owner' => (int) $reviewer->id,
+                    'due_on' => '2026-12-01', 'evidence_hash' => $item['source_hash']];
+            }
+        }
+        $snapshot = ['manifest_hash' => $hash,
+            'coverage' => array_fill_keys(['allocation', 'bank', 'cash', 'custody', 'liability', 'recoverable', 'subscriber', 'transit'], true),
+            'rows' => $candidate['rows'], 'carries' => $carries];
+        $proof = new class($hash, $snapshot) implements \App\Services\FinancialCloseProofSource {
+            public function __construct(private string $manifest, private array $snapshot) {}
+            public function authorize(string $scope, string $capability, int $actorId): bool
+            {
+                return app()->environment('testing') && $scope === 'water' && $actorId > 0;
+            }
+            public function evidence(string $action, array $period, int $actorId): array
+            {
+                return ['facts' => ['predecessor_verified' => true, 'predecessor_hash' => str_repeat('a', 64),
+                    'writers_drained' => true, 'coverage_verified' => true, 'no_unexplained_variance' => true,
+                    'carry_evidence_verified' => true, 'manifest_hash' => $this->manifest,
+                    'snapshot_verified' => true, 'snapshot_hash' => $period['attempt']['prepared']['hash'] ?? null,
+                    'persisted_effects_verified' => true], 'snapshot' => $this->snapshot];
+            }
+        };
+        $qa = new \App\Services\FinancialCloseCoordinator(new \App\Support\FinancialClosePolicy(), $proof);
+        $freeze = 'e238e340-1c32-4ab4-8c46-68dbdb5f6720';
+        $this->assertSame('FROZEN', $qa->execute('water', '2026-11', 'freeze', (int) $sender->id,
+            ['uuid' => $freeze, 'version' => 0, 'reason' => 'Disposable seven-sector journal test only'], $now)['current_state']);
+        $prepared = $qa->execute('water', '2026-11', 'prepare', (int) $sender->id,
+            ['uuid' => 'e238e341-1c32-4ab4-8c46-68dbdb5f6720', 'version' => 1, 'attempt_uuid' => $freeze], $now)['result'];
+        $read = fn () => DB::transaction(fn () => app(\App\Services\FinancialCloseJournalReader::class)->inspect('water', $period)['state']);
+        $comparison = app(\App\Services\FinancialCloseSnapshotComparison::class);
+        $frozen = $comparison->inspect($read(), $candidate, $hash);
+        $this->assertTrue($frozen['snapshot_rows_matched'], json_encode($frozen));
+        $this->assertTrue($frozen['manifest_matched']);
+        $closed = $qa->execute('water', '2026-11', 'approve', (int) $reviewer->id,
+            ['uuid' => 'e238e342-1c32-4ab4-8c46-68dbdb5f6720', 'version' => 2, 'attempt_uuid' => $freeze,
+                'snapshot_hash' => $prepared['attempt']['prepared']['hash']], $now)['result'];
+        $this->assertSame('CLOSED', $closed['state']);
+        $stored = $read();
+        $check = $comparison->inspect($stored, $candidate, $hash);
+        $this->assertSame($frozen, $check);
+        $this->assertCount(count($candidate['rows']), $check['matched_rows']);
+        $this->assertSame(array_keys($totals), array_values(array_unique(array_map(
+            static fn (string $key): string => explode(':', $key, 2)[0], $check['matched_rows']))));
+        $this->assertSame(['recoverable'], $check['uncovered_sectors']);
+        $this->assertFalse($check['closure_authorized']);
+        foreach (array_keys($totals) as $sector) {
+            $wrong = $candidate;
+            foreach ($wrong['rows'] as &$item) {
+                if ($item['sector'] !== $sector) continue;
+                $key = $sector.':'.$item['key'];
+                $item['source_hash'] = $item['source_hash'] === str_repeat('b', 64) ? str_repeat('c', 64) : str_repeat('b', 64);
+                break;
+            }
+            unset($item);
+            $mismatch = $comparison->inspect($stored, $wrong, $hash);
+            $this->assertFalse($mismatch['snapshot_rows_matched']);
+            $this->assertSame([['code' => 'snapshot_comparison_row_mismatch', 'row' => $key,
+                'fields' => ['source_hash']]], $mismatch['issues']);
+        }
+        $this->assertDatabaseCount('financial_close_commands', 3);
+        $this->assertDatabaseCount('financial_period_closures', 1);
+        $this->assertSame($stored, $read());
     }
 
     public function test_subscriber_retirement_preserves_empty_cutoff_identity_and_financial_history(): void
