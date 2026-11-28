@@ -137,6 +137,30 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseHas('personal_access_tokens', ['id' => $token->id,
                 'last_used_at' => '2026-11-25 08:30:00']);
             app('auth')->forgetGuards();
+            // Opt-in front worker must admit only reviewed reads and reject
+            // other requests before dispatch, even with a valid user token.
+            config(['database.financial_front_read_worker' => true,
+                'database.financial_front_read_identity' => 'water_full_front@%']);
+            try {
+                $headers = ['Authorization' => 'Bearer '.$issued->plainTextToken,
+                    'X-Device-Id' => $device->device_uuid];
+                $this->getJson('/api/me', $headers)->assertOk()->assertJsonPath('user.id', $actor->id);
+                $this->getJson('/api/transactions', $headers)->assertOk();
+                $this->postJson('/api/payments', [], $headers)->assertForbidden();
+                $this->postJson('/api/refresh', [], $headers)->assertForbidden();
+                $this->getJson('/api/settings', $headers)->assertForbidden();
+                $this->getJson('/admin', $headers)->assertForbidden();
+                $this->postJson('/api/me', ['_method' => 'GET'], $headers)->assertForbidden();
+                // Wrong PDO is rejected even for allowed reads. Do not
+                // silently switch to a writer account when a read fails.
+                $use('runtime');
+                $this->getJson('/api/me', $headers)->assertStatus(503);
+            } finally {
+                config(['database.financial_front_read_worker' => false,
+                    'database.financial_front_read_identity' => null]);
+                $use('front');
+                app('auth')->forgetGuards();
+            }
             $deny('UPDATE devices SET revoked_at = NULL WHERE 1 = 0');
             $deny('UPDATE devices SET user_id = user_id WHERE 1 = 0');
             $deny('UPDATE personal_access_tokens SET abilities = abilities WHERE 1 = 0');
