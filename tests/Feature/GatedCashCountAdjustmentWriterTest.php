@@ -15512,4 +15512,79 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertDatabaseCount('financial_carry_reviews', 1);
         $this->assertDatabaseCount('financial_period_closures', 0);
     }
+
+
+    public function test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss_recoverable_policy(): void
+    {
+        $policy = app(\App\Support\CustodyRecoverablePolicy::class);
+        // Synthetic canonical events only. These do not prove the existence
+        // of an enforceable debt or grant an operational posting capability.
+        $event = static fn (string $source, string $kind, int $minor, string $date, int $cash): array => [
+            'source' => $source, 'kind' => $kind, 'minor' => $minor,
+            'effective_on' => $date, 'treasury_minor' => $cash,
+            'session_id' => 1, 'collector_id' => 2, 'proposed_by' => 3, 'approved_by' => 4,
+            'evidence_hash' => hash('sha256', $source),
+        ];
+        $run = fn (array $events, string $start = '2026-11-01', string $next = '2026-12-01') =>
+            $policy->reconcile(1, 2, 200, '2026-11-25', $start, $next, $events);
+        $cash = $event('recovery:1', 'cash_recovery', 120, '2026-11-25', 120);
+        $loss = $event('loss:1', 'confirmed_loss', 80, '2026-11-26', 0);
+        $unclassified = $run([]);
+        $this->assertSame(200, $unclassified['unrecognized_shortage_minor']);
+        $this->assertSame(0, $unclassified['closing_minor']);
+        $beforeRecognition = $run([$cash]);
+        $this->assertSame(80, $beforeRecognition['unrecognized_shortage_minor']);
+        $this->assertSame(0, $beforeRecognition['closing_minor']);
+        $settled = $run([$cash, $loss]);
+        $this->assertSame(0, $settled['unresolved_shortage_minor']);
+        $this->assertSame(0, $settled['recognized_minor']);
+        $this->assertSame(0, $settled['closing_minor']);
+        $recognition = $event('recognize:1', 'recognize_receivable', 80, '2026-11-26', 0)
+            + ['due_on' => '2026-12-03', 'entitlement_hash' => hash('sha256', 'synthetic entitlement')];
+        $nov = $run([$cash, $recognition]);
+        $this->assertSame(0, $nov['opening_minor']);
+        $this->assertSame(80, $nov['recognized_minor']);
+        $this->assertSame(80, $nov['movement_minor']);
+        $this->assertSame(80, $nov['closing_minor']);
+        $this->assertSame(0, $nov['unrecognized_shortage_minor']);
+        $this->assertFalse($nov['overdue_at_cutoff']);
+        $this->assertFalse($nov['persisted_recognition_verified']);
+        $this->assertFalse($nov['entitlement_verified']);
+        $this->assertFalse($nov['closure_authorized']);
+        $this->assertSame($nov, $run([$cash, $recognition]));
+        $laterCash = $event('recovery:2', 'cash_recovery', 30, '2026-12-02', 30);
+        $laterLoss = $event('loss:2', 'confirmed_loss', 50, '2026-12-04', 0);
+        $dec = $run([$cash, $recognition, $laterCash, $laterLoss], '2026-12-01', '2027-01-01');
+        $this->assertSame($nov['closing_minor'], $dec['opening_minor']);
+        $this->assertSame(0, $dec['recognized_minor']);
+        $this->assertSame(30, $dec['recovered_receivable_minor']);
+        $this->assertSame(50, $dec['written_off_receivable_minor']);
+        $this->assertSame(-80, $dec['movement_minor']);
+        $this->assertSame(0, $dec['closing_minor']);
+        $this->assertSame(0, $dec['unresolved_shortage_minor']);
+        $overdue = $run([$cash, $recognition, $laterCash], '2026-12-01', '2027-01-01');
+        $this->assertSame(50, $overdue['closing_minor']);
+        $this->assertTrue($overdue['overdue_at_cutoff']);
+        $this->assertSame('2026-12-03', $overdue['recognition']['due_on']);
+        foreach ([
+            ['minor' => 79], ['treasury_minor' => 80], ['proposed_by' => 2],
+            ['entitlement_hash' => null], ['due_on' => '2026-02-30'],
+        ] as $changed) {
+            $this->rejects('recoverable_recognition_invalid', fn () => $run([$cash, array_replace($recognition, $changed)]));
+        }
+        $this->rejects('recoverable_recognition_invalid', fn () => $run([$cash, $recognition,
+            array_replace($recognition, ['source' => 'recognize:2'])]));
+        foreach ([
+            ['minor' => 81], ['session_id' => 9], ['collector_id' => 9],
+            ['approved_by' => 3], ['approved_by' => 2], ['effective_on' => '2026-12-01'],
+            ['effective_on' => '2026-11-24'], ['source' => 'recovery:1'],
+        ] as $changed) {
+            $this->rejects('recoverable_event_invalid', fn () => $run([$cash, array_replace($recognition, $changed)]));
+        }
+        $this->rejects('recoverable_cash_effect_mismatch', fn () => $run([$cash, $recognition,
+            array_replace($loss, ['treasury_minor' => 80])]));
+        $this->rejects('recoverable_cash_effect_mismatch', fn () => $run([array_replace($cash, ['treasury_minor' => 0])]));
+        $this->assertDatabaseCount('financial_close_commands', 0);
+        $this->assertDatabaseCount('financial_period_closures', 0);
+    }
 }
