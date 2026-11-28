@@ -42,7 +42,7 @@ jobs:
       - name: Recheck affected integrated cutoff and readiness inventory
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss' tests/Feature/GatedCashCountAdjustmentWriterTest.php
       - name: Verify direct registry insert protection
-        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
   mysql:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
@@ -107,4 +107,4 @@ jobs:
       - name: Recheck affected integrated cutoff and readiness inventory
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss' tests/Feature/GatedCashCountAdjustmentWriterTest.php
       - name: Verify direct registry insert protection
-        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
