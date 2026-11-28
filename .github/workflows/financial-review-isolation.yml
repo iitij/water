@@ -5,6 +5,8 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - 'app/Services/FinancialReviewWriterPrivileges.php'
+      - 'app/Services/FinancialReviewExecutionBoundary.php'
+      - 'app/Services/FinancialWriteGate.php'
       - 'app/Services/RuntimeDatabasePrivileges.php'
       - 'tests/Unit/FinancialReviewWriterPrivilegesTest.php'
       - 'tests/Feature/FinancialReviewWriterLiveIsolationTest.php'
@@ -68,14 +70,16 @@ jobs:
           CREATE TABLE financial_carry_reviews LIKE financial_carry_terms;
           CREATE TABLE custody_recoverable_proposals LIKE financial_carry_terms;
           CREATE TABLE custody_recoverable_approvals LIKE financial_carry_terms;
-          CREATE TABLE financial_scopes LIKE financial_carry_terms;
-          CREATE TABLE financial_periods LIKE financial_carry_terms;
-          CREATE TABLE financial_close_commands LIKE financial_carry_terms;
-          CREATE TABLE financial_period_closures LIKE financial_carry_terms;
+          CREATE TABLE financial_scopes (id INT PRIMARY KEY, scope_key VARCHAR(64) NOT NULL UNIQUE, mode VARCHAR(16) NOT NULL, currency CHAR(3) NOT NULL, timezone VARCHAR(64) NOT NULL, calendar_version INT NOT NULL, fence_epoch INT NOT NULL, active_freeze_uuid VARCHAR(36) NULL) ENGINE=InnoDB;
+          CREATE TABLE financial_periods (id INT PRIMARY KEY, scope_key VARCHAR(64) NOT NULL, month CHAR(7) NOT NULL, state VARCHAR(16) NOT NULL, start_on DATE NOT NULL, next_on DATE NOT NULL, version INT NOT NULL, UNIQUE (scope_key, month)) ENGINE=InnoDB;
+          CREATE TABLE financial_close_commands (id INT PRIMARY KEY, period_id INT NOT NULL, action VARCHAR(20) NOT NULL) ENGINE=InnoDB;
+          CREATE TABLE financial_period_closures (id INT PRIMARY KEY, period_id INT NOT NULL) ENGINE=InnoDB;
           CREATE TABLE treasury_postings LIKE financial_carry_terms;
           CREATE TABLE users LIKE financial_carry_terms;
           CREATE TABLE subscribers LIKE financial_carry_terms;
-          INSERT INTO financial_scopes VALUES (1);
+          INSERT INTO financial_scopes VALUES (1, 'water', 'ACTIVE', 'YER', 'Asia/Aden', 1, 0, NULL);
+          INSERT INTO financial_periods VALUES (1, 'water', '2026-11', 'OPEN', '2026-11-01', '2026-12-01', 0);
+          CREATE TRIGGER qa_review_metadata BEFORE INSERT ON financial_carry_terms FOR EACH ROW SET NEW.id = NEW.id;
           CREATE PROCEDURE financial_read_trigger_metadata() READS SQL DATA SQL SECURITY DEFINER SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = 'reviewqa';
           CREATE USER 'water_runtime'@'%' IDENTIFIED BY 'disposable_runtime_qa';
           CREATE USER 'water_review'@'%' IDENTIFIED BY 'disposable_review_qa';
