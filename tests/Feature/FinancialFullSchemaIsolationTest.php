@@ -812,8 +812,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 } finally {
                     config(['database.financial_runtime_identity' => $identities['runtime']]);
                 }
-                $verified = $intentService->consume($closeActor, $periodId, 'freeze', $freeze,
-                    $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $identities, $keys, $journal);
+                $boundary = app(\App\Services\FinancialCloseExecutionBoundary::class);
+                $identity = $boundary->enter();
+                try {
+                    $intentService->contextLocked($closeActor, $periodId, 'freeze', $freeze,
+                        $now, 'full_schema_qa', $revision, $identity);
+                    $this->fail('Locked intent accepted without an outer transaction.');
+                } catch (DomainException $error) {
+                    $this->assertSame('close_worker_connection_changed', $error->getMessage());
+                }
+                $verified = null;
+                $identity[0]->beginTransaction();
+                try {
+                    $locked = $intentService->contextLocked($closeActor, $periodId, 'freeze', $freeze,
+                        $now, 'full_schema_qa', $revision, $identity);
+                    $this->assertSame(array_diff_key($context, ['challenge' => true]), $locked);
+                    $verified = $intentService->consumeLocked($closeActor, $periodId, 'freeze', $freeze,
+                        $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $identities, $keys, $journal, $identity);
+                    $this->assertSame(1, DB::transactionLevel());
+                    $this->assertDatabaseCount('financial_close_commands', 0);
+                } finally {
+                    // The separate verifier must retain consumption even when
+                    // the caller's financial transaction is rolled back.
+                    $identity[0]->rollBack();
+                }
+                $this->assertSame(0, DB::transactionLevel());
                 $this->assertTrue($verified['bundle_verified'], json_encode($verified));
                 $this->assertTrue($verified['challenge_consumed']);
                 $this->assertFalse($verified['exclusive_entrypoints_verified']);
