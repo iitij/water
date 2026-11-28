@@ -12,16 +12,24 @@ final class FinancialDatabasePreflight extends Command
     protected $signature = 'financial:database-preflight
         {--runtime : Verify grants of the actual runtime write connection}
         {--close-control : Verify that the operational identity cannot write close control tables}
+        {--append-only : Verify that the runtime cannot mutate append-only financial evidence}
         {--guards : Verify database protection directly or through the configured read-only metadata routine}';
     protected $description = 'Read-only prospective financial database deployment checks';
 
     public function handle(RuntimeDatabasePrivileges $privileges): int
     {
-        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control')])) !== 1) {
-            $this->error('Select exactly one of --runtime, --guards or --close-control.');
+        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only')])) !== 1) {
+            $this->error('Select exactly one of --runtime, --guards, --close-control or --append-only.');
             return self::FAILURE;
         }
         try {
+            if ($this->option('append-only')) {
+                $result = $privileges->inspect();
+                foreach ($result['append_only_issues'] ?? ['runtime_grants_unverifiable'] as $issue) $this->error($issue);
+                if (($result['append_only_write_isolated'] ?? false) !== true) return self::FAILURE;
+                $this->info('Append-only evidence mutation privileges isolated. Writer exclusivity is not certified.');
+                return self::SUCCESS;
+            }
             if ($this->option('close-control')) {
                 $result = $privileges->inspect();
                 foreach ($result['close_control_issues'] as $issue) $this->error($issue);
