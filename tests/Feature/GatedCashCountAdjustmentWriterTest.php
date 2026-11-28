@@ -10480,7 +10480,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         unset($manifest['manifest_hash']);
         $this->assertSame(hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR)), $hash);
         $readiness = $report['readiness_inventory'];
-        $this->assertSame(10, $readiness['format_version']);
+        $this->assertSame(11, $readiness['format_version']);
         $carryTermsEvidence = $report['carry_terms_evidence'];
         $this->assertTrue($carryTermsEvidence['recorded_documents_matched'], json_encode($carryTermsEvidence));
         $this->assertTrue($readiness['carry_terms_recorded_matched']);
@@ -15718,5 +15718,48 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertEquals($before, array_map(fn ($table) => DB::table($table)->get()->all(), $tables));
         $this->assertDatabaseCount('financial_period_closures', 0);
         $this->assertDatabaseCount('financial_close_commands', 0);
+
+        $novId = (int) DB::table('financial_periods')->where('month', '2026-11')->value('id');
+        $decId = DB::table('financial_periods')->insertGetId(['scope_key' => 'water', 'month' => '2026-12',
+            'start_on' => '2026-12-01', 'next_on' => '2027-01-01', 'state' => 'OPEN', 'version' => 0]);
+        $read = fn (int $id) => DB::transaction(function () use ($id) {
+            DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
+            return app(\App\Services\FinancialOutstandingPeriodEvidence::class)->inspect($id)['recoverable_document_evidence'];
+        });
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-01T00:00:00+03:00'));
+        $nov = $read($novId);
+        $this->assertTrue($nov['recorded_documents_matched'], json_encode($nov));
+        $this->assertSame(0, $nov['candidate_opening_minor']);
+        $this->assertSame(80, $nov['candidate_movement_minor']);
+        $this->assertSame(80, $nov['candidate_closing_minor']);
+        $this->assertFalse($nov['entitlement_verified']);
+        $this->assertFalse($nov['recoverable_balance_verified']);
+        $this->assertFalse($nov['closure_authorized']);
+
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-02T08:30:00Z'));
+        $later = now()->toDateTimeImmutable();
+        $uuid2 = 'b7ca5803-8840-48df-9cd5-9fc67d47f016';
+        \Laravel\Sanctum\Sanctum::actingAs($proposer);
+        app(\App\Services\CustodyShortageRecoveryProposal::class)->propose($proposer, $sessionId,
+            (int) $cash['id'], 'QA-DEBT-RECOVERY-SECOND', self::EVIDENCE, $uuid2, $later, 30);
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        app(\App\Services\CustodyShortageRecoveryWriter::class)->approve($reviewer, $sessionId, $later, $uuid2);
+        $this->travelTo(\Carbon\Carbon::parse('2026-12-04T08:30:00Z'));
+        $later = now()->toDateTimeImmutable();
+        \Laravel\Sanctum\Sanctum::actingAs($proposer);
+        $loss = app(\App\Services\CustodyShortageLossDecision::class);
+        $loss->propose($proposer, $sessionId, 'Disposable residual loss after recoverable review', self::EVIDENCE, $later);
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        $this->assertSame(50, $loss->approve($reviewer, $sessionId, $later)['confirmed_loss_minor']);
+        $this->travelTo(\Carbon\Carbon::parse('2027-01-01T00:00:00+03:00'));
+        $dec = $read($decId);
+        $this->assertTrue($dec['recorded_documents_matched'], json_encode($dec));
+        $this->assertSame(80, $dec['candidate_opening_minor']);
+        $this->assertSame(-80, $dec['candidate_movement_minor']);
+        $this->assertSame(0, $dec['candidate_closing_minor']);
+        $this->assertSame(30, $dec['rows'][0]['recovered_receivable_minor']);
+        $this->assertSame(50, $dec['rows'][0]['written_off_receivable_minor']);
+        $this->assertSame($nov, $read($novId));
+        $this->assertFalse($dec['closure_authorized']);
     }
 }
