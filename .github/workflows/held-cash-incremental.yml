@@ -43,6 +43,14 @@ jobs:
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss' tests/Feature/GatedCashCountAdjustmentWriterTest.php
       - name: Verify direct registry insert protection
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
+      - name: Verify privilege policies, signed evidence and writer inventory
+        run: |
+          set -euo pipefail
+          for suite in RuntimeDatabasePrivilegesTest FinancialCloseWriterPrivilegesTest FinancialReviewWriterPrivilegesTest FinancialPrivilegeEvidenceBundleTest FinancialDirectWriterInventoryTest FinancialPredecessorOpeningReconciliationTest; do
+            vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "tests/Unit/${suite}.php"
+          done
+      - name: Verify close coordinator, failure rollback and adjacent-period continuity
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseCoordinatorTest.php
   mysql:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
@@ -108,3 +116,5 @@ jobs:
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss' tests/Feature/GatedCashCountAdjustmentWriterTest.php
       - name: Verify direct registry insert protection
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
+      - name: Verify close coordinator on actual MySQL
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_freeze_prepare_approve_persists_exact_snapshot_and_replays_without_new_effects|test_approval_database_failure_rolls_back_journal_snapshot_and_fence_then_retries|test_permanent_close_missing_protection_and_privileged_reopened_projection_fail_closed|test_round144_offsetting_opening_mismatches_and_corrupt_prior_journal_are_detected|test_round145_equal_total_does_not_hide_reassigned_removed_or_new_carries' tests/Feature/FinancialCloseCoordinatorTest.php
