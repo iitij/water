@@ -170,6 +170,41 @@ final class FinancialPostingRegistryTest extends TestCase
         $this->assertDatabaseCount('financial_posting_operations', 1);
     }
 
+    public function test_registry_rejects_malformed_operation_envelopes(): void
+    {
+        $this->assertTrue(app(\App\Services\RegistryOperationEnvelopeProtection::class)->active());
+        $this->gate(fn (array $context) => $this->record($context, self::UUID, [$this->leg('10', 'bank', 10)]));
+        $original = (array) DB::table('financial_posting_operations')->sole();
+        $payload = json_decode($original['canonical_payload'], true, flags: JSON_THROW_ON_ERROR);
+        $payload['operation_uuid'] = self::OTHER;
+        $invalid = [];
+        foreach ([
+            ['operation_uuid' => self::UUID],
+            ['scope' => 'other'],
+            ['period_id' => ((int) $original['period_id']) + 1],
+            ['effective_on' => '2026-11-24'],
+            ['epoch' => 999],
+            ['version' => 999],
+            ['format' => '1'],
+            ['legs' => []],
+            ['legs' => 'invalid'],
+        ] as $change) {
+            $bytes = json_encode(array_replace($payload, $change), JSON_THROW_ON_ERROR);
+            $invalid[] = ['canonical_payload' => $bytes, 'payload_hash' => hash('sha256', $bytes)];
+        }
+        $invalid[] = ['canonical_payload' => '{invalid', 'payload_hash' => hash('sha256', '{invalid')];
+        if (DB::getDriverName() === 'mysql') {
+            $invalid[] = ['canonical_payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'payload_hash' => str_repeat('0', 64)];
+        }
+        foreach ($invalid as $change) {
+            $row = array_replace($original, ['operation_uuid' => self::OTHER], $change);
+            $this->rejectsRegistryMutation(fn () => DB::table('financial_posting_operations')->insert($row));
+            $this->assertDatabaseCount('financial_posting_operations', 1);
+            $this->assertEquals($original, (array) DB::table('financial_posting_operations')->sole());
+            $this->assertDatabaseCount('financial_posting_events', 1);
+        }
+    }
+
     public function test_registry_rejects_events_outside_original_operation_payload(): void
     {
         $this->assertTrue(app(\App\Services\RegistryPayloadMembershipProtection::class)->active());
