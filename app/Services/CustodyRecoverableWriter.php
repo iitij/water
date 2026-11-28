@@ -107,10 +107,13 @@ final class CustodyRecoverableWriter
     {
         CompletedCashRefundRequest::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
+        $boundary = app(FinancialReviewExecutionBoundary::class);
+        $connection = $boundary->enter();
         $now = now()->toDateTimeImmutable();
         $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function (array $context) use ($actor, $sessionId, $action, $now): array {
+            function (array $context) use ($actor, $sessionId, $action, $now, $boundary, $connection): array {
+                $boundary->assertLocked($connection);
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()
                     || ! app(CustodyRecoverableProtection::class)->active()
                     || ! app(CustodyShortageDecisionProtection::class)->active()
@@ -126,7 +129,9 @@ final class CustodyRecoverableWriter
                 $session = CashSession::query()->lockForUpdate()->findOrFail($sessionId);
                 if ((int) $session->user_id === (int) $actor->id) throw new DomainException('recoverable_collector_independence');
                 $source = app(FinancialOutstandingPeriodEvidence::class)->prospectiveRecoverableSource($session, $now);
-                return $action($actor, $source, $context, $now);
+                $result = $action($actor, $source, $context, $now);
+                $boundary->assertLocked($connection);
+                return $result;
             });
     }
 
