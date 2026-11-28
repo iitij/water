@@ -842,6 +842,43 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertFalse($verified['exclusive_entrypoints_verified']);
                 $this->assertFalse($verified['closure_authorized']);
                 $this->assertFalse($journal->consume($envelopes, $context, $identities, $keys, time())['challenge_consumed']);
+                // A second independently signed challenge is used by the
+                // actual coordinator, not the synthetic financial proof.
+                $context['challenge'] = $journal->issue(array_diff_key($context, ['challenge' => true]), time());
+                $keys = $envelopes = [];
+                foreach (['runtime', 'review', 'close'] as $role) {
+                    $use($role);
+                    $pair = sodium_crypto_sign_keypair();
+                    $keys[$role] = sodium_crypto_sign_publickey($pair);
+                    $envelopes[] = $capture->capture($context['deployment'], $revision,
+                        $context['challenge'], sodium_crypto_sign_secretkey($pair), $context['close_intent_hash']);
+                }
+                $use('close');
+                $verification = new \App\Services\FinancialClosePrivilegeVerification(
+                    $intentService, $journal, 'full_schema_qa', $revision, $context['challenge'],
+                    $envelopes, $identities, $keys);
+                $signedCoordinator = new FinancialCloseCoordinator(new FinancialClosePolicy(),
+                    app(\App\Services\FinancialCloseReadinessProofSource::class), $verification);
+                try {
+                    $signedCoordinator->execute('water', '2026-11', 'freeze', (int) $closeActor->id,
+                        array_replace($freeze, ['reason' => 'Different close intent']), $now);
+                    $this->fail('Signed coordinator accepted evidence for another command.');
+                } catch (DomainException $error) {
+                    $this->assertStringStartsWith('close_privilege_verification_rejected:', $error->getMessage());
+                }
+                try {
+                    $signedCoordinator->execute('water', '2026-11', 'freeze', (int) $closeActor->id, $freeze, $now);
+                    $this->fail('Valid signed privileges replaced missing business proof.');
+                } catch (DomainException $error) {
+                    $this->assertStringStartsWith('close_readiness_unverified:', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseCount('financial_close_commands', 0);
+                $this->assertDatabaseCount('financial_period_closures', 0);
+                $this->assertDatabaseHas('financial_periods', ['id' => $periodId, 'state' => 'OPEN', 'version' => 0]);
+                $this->assertContains('privilege_challenge_already_consumed',
+                    $journal->consume($envelopes, $context, $identities, $keys, time())['issues']);
+
             } finally {
                 unset($journal, $store);
                 unlink($path);
