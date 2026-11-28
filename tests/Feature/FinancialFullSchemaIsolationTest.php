@@ -55,6 +55,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'QA-FULL-SCHEMA-METER']);
         $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-11-24',
             'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 1]);
+        $device = \App\Models\Device::create(['device_uuid' => 'qa-full-schema-front',
+            'user_id' => $actor->id, 'last_seen_at' => $postingNow]);
+        $token = $actor->createToken('qa-front-activity')->accessToken;
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
@@ -64,7 +67,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $previous = [];
         foreach ($settings as $key => $value) $previous[$key] = config($key);
         config($settings);
-        foreach (['runtime', 'review', 'close', 'reader'] as $role) {
+        foreach (['runtime', 'review', 'close', 'reader', 'front'] as $role) {
             config(['database.connections.full_'.$role => array_replace(config('database.connections.'.$admin), [
                 'url' => null, 'username' => 'water_full_'.$role, 'password' => 'disposable_full_'.$role,
                 'timezone' => '+00:00',
@@ -112,6 +115,32 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     fn () => $this->fail('Read-only identity reached financial mutation callback.'));
                 $this->fail('Read-only identity entered financial gate.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+            }
+            $this->assertSame(0, DB::transactionLevel());
+            $use('front');
+            $this->assertSame(['accepted' => true, 'issues' => []],
+                $readerPolicy->inspect('water_full_front@%', $writers, true));
+            $this->assertFalse($readerPolicy->inspect('water_full_front@%', $writers)['accepted']);
+            $this->assertSame(1, DB::table('devices')->where('id', $device->id)
+                ->update(['last_seen_at' => '2026-11-25 09:00:00', 'updated_at' => '2026-11-25 09:00:00']));
+            $this->assertSame(1, DB::table('personal_access_tokens')->where('id', $token->id)
+                ->update(['last_used_at' => '2026-11-25 09:00:00', 'updated_at' => '2026-11-25 09:00:00']));
+            $deny('UPDATE devices SET revoked_at = NULL WHERE 1 = 0');
+            $deny('UPDATE devices SET user_id = user_id WHERE 1 = 0');
+            $deny('UPDATE personal_access_tokens SET abilities = abilities WHERE 1 = 0');
+            $deny('UPDATE personal_access_tokens SET token = token WHERE 1 = 0');
+            $deny('DELETE FROM personal_access_tokens WHERE 1 = 0');
+            $deny('DELETE FROM devices WHERE 1 = 0');
+            $deny('UPDATE users SET role = role WHERE 1 = 0');
+            $deny('UPDATE invoices SET total_amount = total_amount WHERE 1 = 0');
+            $deny('INSERT INTO financial_posting_operations (operation_uuid) SELECT operation_uuid FROM financial_posting_operations WHERE 1 = 0');
+            $deny('UPDATE subscribers SET balance = balance WHERE 1 = 0');
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    fn () => $this->fail('Front-read identity reached financial mutation callback.'));
+                $this->fail('Front-read identity entered financial gate.');
             } catch (DomainException $error) {
                 $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
             }
@@ -1181,7 +1210,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 });
         } finally {
             $db->setDefaultConnection($admin);
-            foreach (['runtime', 'review', 'close', 'reader'] as $role) $db->purge('full_'.$role);
+            foreach (['runtime', 'review', 'close', 'reader', 'front'] as $role) $db->purge('full_'.$role);
             config($previous);
         }
     }
