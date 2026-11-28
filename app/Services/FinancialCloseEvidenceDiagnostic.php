@@ -148,10 +148,17 @@ final class FinancialCloseEvidenceDiagnostic
         if ($snapshotComparison !== null && (! $snapshotComparison['snapshot_rows_matched'] || ! $snapshotComparison['manifest_matched'])) {
             $blockers[] = 'stored_snapshot_source_mismatch';
         }
+        $carryComparison = $ended && $journalState !== null
+            ? app(FinancialCloseSnapshotComparison::class)->inspectCarries($journalState, $outstanding['carry_source_inventory']) : null;
+        if ($carryComparison !== null && ! $carryComparison['recorded_amounts_matched']) {
+            $blockers[] = 'stored_carry_source_amount_mismatch';
+        }
         sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
-        $readiness = ['format_version' => 8, 'scope' => 'water', 'period_id' => $periodId,
+        $readiness = ['format_version' => 9, 'scope' => 'water', 'period_id' => $periodId,
+            'carry_source_inventory_hash' => $outstanding === null ? null : hash('sha256', json_encode($outstanding['carry_source_inventory'], JSON_THROW_ON_ERROR)),
+            'stored_carry_comparison_hash' => $carryComparison === null ? null : hash('sha256', json_encode($carryComparison, JSON_THROW_ON_ERROR)),
             'stored_snapshot_comparison_hash' => $snapshotComparison === null ? null : hash('sha256', json_encode($snapshotComparison, JSON_THROW_ON_ERROR)),
             'candidate_snapshot_rows_hash' => $candidateRows === null ? null : hash('sha256', json_encode($candidateRows, JSON_THROW_ON_ERROR)),
             'predecessor_evidence_hash' => $predecessor === null ? null : hash('sha256', json_encode($predecessor, JSON_THROW_ON_ERROR)),
@@ -179,6 +186,7 @@ final class FinancialCloseEvidenceDiagnostic
             'predecessor_opening_reconciliation' => $predecessorOpenings,
             'candidate_snapshot_rows' => $candidateRows,
             'stored_snapshot_comparison' => $snapshotComparison,
+            'stored_carry_comparison' => $carryComparison,
             'cutoff_account_movements' => $accountMovements, 'cutoff_held_movements' => $heldMovements, 'cutoff_physical_movements' => $physicalMovements, 'cutoff_evidence_manifest' => $manifest, 'readiness_inventory' => $readiness, 'blockers' => $blockers, 'source_coverage_verified' => false,
             'period_end_balances_verified' => false, 'closure_authorized' => false];
     }
