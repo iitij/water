@@ -20,6 +20,12 @@ class PaymentAllocationHistory
         if (DB::transactionLevel() < 1) {
             throw new \LogicException('Allocation snapshots require an account transaction.');
         }
+        // A direct caller must not manufacture allocation evidence outside
+        // the same gate that protects the financial source transaction.
+        if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+            $context = FinancialWriteGate::currentContext();
+            if ($context['scope'] !== 'water') throw new \DomainException('allocation_requires_financial_gate');
+        }
         Subscriber::query()->lockForUpdate()->findOrFail($subscriber->id);
         $allocated = 0;
         $unallocated = 0;
