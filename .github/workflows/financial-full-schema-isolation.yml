@@ -93,6 +93,8 @@ jobs:
           GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_review'@'%';
           GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_close'@'%';
           GRANT INSERT, UPDATE ON water_test.subscribers TO 'water_full_runtime'@'%';
+          GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_runtime'@'%';
+          GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_runtime'@'%';
           GRANT UPDATE ON water_test.meters TO 'water_full_runtime'@'%';
           GRANT UPDATE ON water_test.readings TO 'water_full_runtime'@'%';
           GRANT INSERT, UPDATE ON water_test.document_sequences TO 'water_full_runtime'@'%';
