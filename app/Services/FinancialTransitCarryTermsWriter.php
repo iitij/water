@@ -12,7 +12,7 @@ use DateTimeZone;
 use DomainException;
 use Illuminate\Support\Facades\DB;
 
-/** Bounded staging writer for transit and variance-free physical custody terms.
+/** Bounded staging writer for transit, variance-free physical custody and held liabilities.
  * The original class name and transit entry point are retained for compatibility.
  * Document reference/digest is an attestation, not independent validation
  * of an external document. Never grants close authority.
@@ -32,12 +32,19 @@ final class FinancialTransitCarryTermsWriter
         return $this->proposeFor($actor, 'custody', $sessionId, $dueOn, $reference, $documentHash);
     }
 
-    private function proposeFor(User $actor, string $sector, int $sourceId, string $dueOn, string $reference, string $documentHash): array
+    public function proposeLiability(User $actor, string $sourceKey, int $responsibleUserId,
+        string $dueOn, string $reference, string $documentHash): array
+    {
+        return $this->proposeFor($actor, 'liability', $sourceKey, $dueOn, $reference, $documentHash, $responsibleUserId);
+    }
+
+    private function proposeFor(User $actor, string $sector, int|string $sourceId, string $dueOn, string $reference,
+        string $documentHash, ?int $designatedUser = null): array
     {
         return $this->execute($actor, function (User $actor, array $context, DateTimeImmutable $now, object $period)
-            use ($sector, $sourceId, $dueOn, $reference, $documentHash): array {
+            use ($sector, $sourceId, $dueOn, $reference, $documentHash, $designatedUser): array {
             $row = $this->source($sector, $sourceId, $now);
-            $owner = User::query()->lockForUpdate()->findOrFail($this->responsibleUser($row));
+            $owner = $this->lockedResponsible($row, $designatedUser);
             if ($owner->isDisabled()) throw new DomainException('carry_terms_responsible_user_disabled');
             $proposal = $this->policy->proposal($row, (int) $owner->id, $dueOn, $reference,
                 $documentHash, (int) $actor->id, $context['effective_on']);
@@ -71,15 +78,18 @@ final class FinancialTransitCarryTermsWriter
                 throw new DomainException('carry_terms_proposal_missing_or_changed');
             }
             $proposal = $this->decode($stored);
-            if (! preg_match('/\A(transit|custody):([1-9][0-9]*)\z/', $proposal['row'], $match)) {
+            if (str_starts_with($proposal['row'], 'liability:')) {
+                $row = $this->source('liability', $proposal['row'], $now);
+                $owner = $this->lockedResponsible($row, $proposal['responsible_user_id']);
+            } elseif (preg_match('/\A(transit|custody):([1-9][0-9]*)\z/', $proposal['row'], $match)) {
+                $row = $this->source($match[1], SignedMinor::parseUnsigned($match[2]), $now);
+                $owner = $this->lockedResponsible($row, null);
+            } else {
                 throw new DomainException('carry_terms_unsupported_source');
             }
-            $row = $this->source($match[1], SignedMinor::parseUnsigned($match[2]), $now);
-            if ($proposal['responsible_user_id'] !== $this->responsibleUser($row)) {
+            if ($proposal['responsible_user_id'] !== (int) $owner->id) {
                 throw new DomainException('carry_terms_source_changed');
             }
-            $owner = User::query()->lockForUpdate()->findOrFail($proposal['responsible_user_id']);
-            if ($owner->isDisabled()) throw new DomainException('carry_terms_responsible_user_disabled');
             $approval = ['proposal_hash' => $expectedHash, 'approved_by' => (int) $actor->id,
                 'approved_on' => $context['effective_on']];
             $check = $this->policy->inspect($row, $proposal, $approval, $period->next_on);
@@ -101,22 +111,33 @@ final class FinancialTransitCarryTermsWriter
         });
     }
 
-    private function source(string $sector, int $id, DateTimeImmutable $now): array
+    private function source(string $sector, int|string $id, DateTimeImmutable $now): array
     {
         return match ($sector) {
             'transit' => $this->sources->prospectiveTransitCarry($id, $now),
             'custody' => $this->sources->prospectiveCustodyCarry($id, $now),
+            'liability' => $this->sources->prospectiveLiabilityCarry($id, $now),
             default => throw new DomainException('carry_terms_unsupported_source'),
         };
     }
 
-    private function responsibleUser(array $row): int
+    private function lockedResponsible(array $row, ?int $designatedUser): User
     {
-        return match (explode(':', $row['row'], 2)[0]) {
+        $sector = explode(':', $row['row'], 2)[0];
+        $id = match ($sector) {
             'transit' => $row['source_identity']['sender_user_id'],
             'custody' => $row['source_identity']['collector_user_id'],
+            'liability' => $designatedUser ?? 0,
             default => throw new DomainException('carry_terms_unsupported_source'),
         };
+        if ($id <= 0) throw new DomainException('carry_terms_responsible_user_required');
+        $owner = User::query()->lockForUpdate()->find($id);
+        if (! $owner || $owner->isDisabled()) throw new DomainException('carry_terms_responsible_user_disabled');
+        if ($sector === 'liability') {
+            $owner->setRelation('roles', $owner->roles()->lockForUpdate()->get());
+            if (! $owner->hasRole('super_admin')) throw new DomainException('carry_terms_liability_responsible_unauthorized');
+        }
+        return $owner;
     }
 
     private function execute(User $actor, callable $action): array
