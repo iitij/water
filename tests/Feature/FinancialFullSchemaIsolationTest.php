@@ -37,6 +37,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             'timezone' => 'Asia/Aden', 'mode' => 'ACTIVE', 'calendar_version' => 1, 'fence_epoch' => 10]);
         DB::table('financial_periods')->insert(['scope_key' => 'water', 'month' => '2026-11',
             'start_on' => '2026-11-01', 'next_on' => '2026-12-01', 'state' => 'OPEN', 'version' => 0]);
+        $postingNow = new DateTimeImmutable('2026-11-25T08:30:00Z');
+        $this->travelTo(\Carbon\Carbon::instance($postingNow));
+        $actor = \App\Models\User::factory()->create(['role' => 'admin']);
+        $actor->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
+        $subscriber = \App\Models\Subscriber::create(['name' => 'Synthetic full schema subscriber',
+            'square_id' => \App\Models\Square::create(['name' => 'Synthetic full schema square'])->id, 'status' => 'active']);
+        \App\Models\Tariff::create(['name' => 'Synthetic tariff', 'unit_price' => '0.10', 'is_active' => true]);
+        $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'QA-FULL-SCHEMA-METER']);
+        $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-11-24',
+            'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 1]);
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
             'database.financial_close_worker_identity' => 'water_full_close@%',
@@ -122,7 +132,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 new DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context): void {
                     $this->assertSame(10, $context['epoch']);
                 });
+            $invoiceWriter = app(\App\Services\GatedInvoiceTransferWriter::class);
+            $receiptWriter = app(\App\Services\GatedCashReceiptWriter::class);
+            $invoiceUuid = '66666666-6666-4666-8666-666666666666';
+            $receiptUuid = '77777777-7777-4777-8777-777777777777';
+            $invoice = $invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow);
+            $this->assertTrue($invoice['registry_created']);
+            $this->assertSame('0.10', $invoice['invoice']->total_amount);
+            $receipt = $receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow);
+            $this->assertTrue($receipt['registry_created']);
+            $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
+            $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow)['registry_created']);
+            $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
+            $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
+            $this->assertDatabaseCount('financial_posting_operations', 2);
+            $this->assertDatabaseCount('financial_posting_events', 2);
+            $periodId = (int) DB::table('financial_periods')->sole()->id;
             $use('close');
+            $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
+            $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
+            $this->assertSame(2, $coverage['matched_legs']);
+            $this->assertSame(2, $coverage['registry_events']);
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -139,6 +169,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
+            $this->assertDatabaseCount('financial_posting_operations', 2);
+            $this->assertDatabaseCount('financial_posting_events', 2);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
