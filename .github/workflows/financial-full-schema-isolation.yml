@@ -74,7 +74,7 @@ jobs:
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
           php artisan migrate:fresh --force
           php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install();'
-      - name: Provision four disposable restricted identities
+      - name: Provision five disposable restricted identities
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
         run: |
@@ -82,6 +82,10 @@ jobs:
           docker exec -i "$QA_CONTAINER" mysql -uroot -pdisposable_root_password <<'SQL'
           CREATE USER 'water_full_reader'@'%' IDENTIFIED BY 'disposable_full_reader';
           GRANT SELECT ON `water\_test`.* TO 'water_full_reader'@'%';
+          CREATE USER 'water_full_front'@'%' IDENTIFIED BY 'disposable_full_front';
+          GRANT SELECT ON `water\_test`.* TO 'water_full_front'@'%';
+          GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_front'@'%';
+          GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_front'@'%';
           CREATE USER 'water_full_runtime'@'%' IDENTIFIED BY 'disposable_full_runtime';
           CREATE USER 'water_full_review'@'%' IDENTIFIED BY 'disposable_full_review';
           CREATE USER 'water_full_close'@'%' IDENTIFIED BY 'disposable_full_close';
