@@ -286,6 +286,73 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(7725, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
             $this->assertDatabaseCount('financial_posting_operations', 14);
             $this->assertDatabaseCount('financial_posting_events', 14);
+            // Separate cash-count lot, independent from the reserved till surplus.
+            $counts = app(\App\Services\TreasuryCashCountService::class);
+            $count = $counts->record($actor, $toId, '125.25', 'QA-FULL-HELD-COUNT',
+                'Synthetic independent physical treasury count');
+            $countId = (int) $count['count']['id'];
+            $this->assertSame(500, (int) $count['count']['variance_minor']);
+            $counts->review($receiver, $countId, true, 'Synthetic independent review of treasury count');
+            $adjuster = app(\App\Services\GatedCashCountAdjustmentWriter::class);
+            $adjust = fn () => $adjuster->adjust($receiver, $countId, 'QA-FULL-HELD-ADJ',
+                'unattributed_cash_held', 'Synthetic confirmed unexplained physical surplus',
+                'Synthetic physical investigation evidence',
+                '10000006-1111-4111-8111-111111111111', $postingNow);
+            $adjusted = $adjust();
+            $this->assertTrue($adjusted['registry_created']);
+            $lotId = (int) $adjusted['held_liability_id'];
+            $this->assertFalse($adjust()['registry_created']);
+            $held = app(\App\Services\TreasuryHeldCashLiabilityService::class);
+            $date = '2026-11-25';
+            $assignmentUuid = '10000007-1111-4111-8111-111111111111';
+            $payoutUuid = '10000008-1111-4111-8111-111111111111';
+            $creditUuid = '10000009-1111-4111-8111-111111111111';
+            $assign = fn () => $held->assign($collector, $lotId, (int) $subscriber->id, 500,
+                'QA-FULL-HELD-OWNER', 'Synthetic independently documented ownership of funds',
+                $assignmentUuid, $date, $postingNow);
+            $assigned = $assign();
+            $this->assertTrue($assigned['created']);
+            $this->assertSame(500, $assigned['identified_minor']);
+            $this->assertSame(0, $assigned['unidentified_minor']);
+            $this->assertFalse($assign()['created']);
+            $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
+            $pay = fn () => $held->payout($surplusCollector, $assignmentUuid, 200,
+                'QA-FULL-HELD-PAID', 'Synthetic signed receipt of cash by the owner',
+                $payoutUuid, $date, $postingNow);
+            try {
+                $pay();
+                $this->fail('Payout accepted without independent authorization.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_cash_payout_authorization_required', $error->getMessage());
+            }
+            $authorize = fn () => $held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
+                'QA-FULL-HELD-AUTH', 'Synthetic independent prior cash return authorization',
+                $payoutUuid, $date, $postingNow);
+            $this->assertTrue($authorize()['created']);
+            $this->assertFalse($authorize()['created']);
+            $paid = $pay();
+            $this->assertTrue($paid['created']);
+            $this->assertSame(200, $paid['paid_minor']);
+            $this->assertFalse($pay()['created']);
+            $credit = fn () => $held->credit($shortCollector, $assignmentUuid, 300,
+                'QA-FULL-HELD-CREDIT', 'Synthetic owner authorization to settle subscriber account',
+                $creditUuid, $date, $postingNow);
+            $credited = $credit();
+            $this->assertTrue($credited['created']);
+            $this->assertSame(300, $credited['credited_minor']);
+            $this->assertSame(0, $credited['outstanding_minor']);
+            $this->assertFalse($credit()['created']);
+            $this->assertSame(294, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
+            $this->assertSame('0.10', $invoice['invoice']->fresh()->amount_paid);
+            $this->assertSame(12325, $register->inspect($actor, $toId)['provisional_recorded_balance_minor']);
+            $this->assertDatabaseCount('treasury_held_cash_liabilities', 1);
+            $this->assertDatabaseCount('treasury_held_cash_assignments', 1);
+            $this->assertDatabaseCount('treasury_held_cash_payouts', 1);
+            $this->assertDatabaseCount('treasury_held_cash_credits', 1);
+            $this->assertDatabaseCount('payments', 1);
+            $this->assertDatabaseCount('transactions', 3);
+            $this->assertDatabaseCount('financial_posting_operations', 18);
+            $this->assertDatabaseCount('financial_posting_events', 21);
             $periodId = (int) DB::table('financial_periods')->sole()->id;
             $terms = app(\App\Services\FinancialTransitCarryTermsWriter::class);
             $this->actingAs($actor, 'sanctum');
@@ -326,8 +393,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
             $this->assertDatabaseCount('financial_carry_reviews', 1);
-            $this->assertDatabaseCount('financial_posting_operations', 14);
-            $this->assertDatabaseCount('financial_posting_events', 14);
+            $this->assertDatabaseCount('financial_posting_operations', 18);
+            $this->assertDatabaseCount('financial_posting_events', 21);
             $use('close');
             $this->assertDatabaseHas('financial_carry_terms', ['id' => $proposal['proposal_id'],
                 'source_key' => 'transit:'.$pendingId, 'amount_minor' => 500, 'responsible_user_id' => $actor->id,
@@ -350,6 +417,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(1025, $custodyRow['recognized_counted_minor']);
             $this->assertSame(1025, $custodyRow['received_minor']);
             $this->assertSame(0, $custodyRow['closing_minor']);
+            $heldPeriod = DB::transaction(fn () => app(\App\Services\FinancialHeldLiabilityPeriodDiagnostic::class)->inspect($periodId));
+            $this->assertTrue($heldPeriod['registered_held_subledger_rollforward_verified'], json_encode($heldPeriod));
+            foreach (['recognized_minor' => 500, 'assigned_minor' => 500, 'paid_minor' => 200,
+                'credited_minor' => 300, 'recorded_closing_identified_minor' => 0,
+                'recorded_closing_unidentified_minor' => 0, 'recorded_closing_pending_payout_minor' => 0] as $key => $expectedMinor) {
+                $this->assertSame($expectedMinor, $heldPeriod['totals'][$key], $key);
+            }
             $variance = $outstanding['variance_exposure'];
             $this->assertSame(200, $variance['new_shortage_minor']);
             $this->assertSame(200, $variance['recovered_minor']);
@@ -366,8 +440,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($outstanding['closure_authorized']);
             $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
-            $this->assertSame(14, $coverage['matched_legs']);
-            $this->assertSame(14, $coverage['registry_events']);
+            $this->assertSame(21, $coverage['matched_legs']);
+            $this->assertSame(21, $coverage['registry_events']);
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -384,8 +458,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
-            $this->assertDatabaseCount('financial_posting_operations', 14);
-            $this->assertDatabaseCount('financial_posting_events', 14);
+            $this->assertDatabaseCount('financial_posting_operations', 18);
+            $this->assertDatabaseCount('financial_posting_events', 21);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
