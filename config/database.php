@@ -27,6 +27,8 @@ return [
     'financial_review_worker' => env('FINANCIAL_REVIEW_WORKER', false),
     'financial_review_worker_identity' => env('FINANCIAL_REVIEW_WORKER_IDENTITY'),
     'financial_runtime_identity' => env('FINANCIAL_RUNTIME_IDENTITY'),
+    // Separate read-only process; identity only, never another worker's credentials.
+    'financial_reader_identity' => env('FINANCIAL_READER_IDENTITY'),
 
     // Separate staging close process. Do not expose its credentials to the web app.
     'financial_close_worker' => env('FINANCIAL_CLOSE_WORKER', false),
