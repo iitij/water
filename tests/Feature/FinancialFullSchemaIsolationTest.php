@@ -204,6 +204,38 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             }
             $beforeName = DB::table('subscribers')->where('id', $subscriber->id)->value('name');
             try {
+                DB::statement("SET SESSION time_zone = '+03:00'");
+                $utcReport = app(\App\Services\RuntimeDatabasePrivileges::class)->inspect();
+                $this->assertFalse($utcReport['accepted']);
+                $this->assertContains('runtime_utc_session_required', $utcReport['issues']);
+                $this->artisan('financial:database-preflight', ['--append-only' => true])->assertExitCode(1);
+                try {
+                    $probe();
+                    $this->fail('Non-UTC runtime entered the financial gate.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+            } finally {
+                DB::statement("SET SESSION time_zone = '+00:00'");
+            }
+            try {
+                $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($subscriber): void {
+                        DB::table('subscribers')->where('id', $subscriber->id)->update(['name' => 'UTC rollback probe']);
+                        DB::statement("SET SESSION time_zone = '+03:00'");
+                    });
+                $this->fail('Session timezone drift was accepted at commit.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+            } finally {
+                DB::statement("SET SESSION time_zone = '+00:00'");
+            }
+            $this->assertSame($beforeName, DB::table('subscribers')->where('id', $subscriber->id)->value('name'));
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertDatabaseCount('financial_posting_operations', 0);
+
+            try {
                 $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     function () use ($subscriber, $use): void {
                         DB::table('subscribers')->where('id', $subscriber->id)->update(['name' => 'Rollback probe']);
