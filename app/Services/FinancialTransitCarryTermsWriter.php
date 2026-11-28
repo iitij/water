@@ -1,0 +1,132 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\User;
+use App\Support\FinancialCarryTermsPolicy;
+use App\Support\SignedMinor;
+use DateTimeImmutable;
+use DateTimeZone;
+use DomainException;
+use Illuminate\Support\Facades\DB;
+
+/** Bounded staging writer for transit terms only.
+ * Document reference/digest is an attestation, not independent validation
+ * of an external document. Never grants close authority.
+ */
+final class FinancialTransitCarryTermsWriter
+{
+    public function __construct(private FinancialCarryTermsPolicy $policy,
+        private FinancialOutstandingPeriodEvidence $sources) {}
+
+    public function propose(User $actor, int $transferId, string $dueOn, string $reference, string $documentHash): array
+    {
+        return $this->execute($actor, function (User $actor, array $context, DateTimeImmutable $now, object $period)
+            use ($transferId, $dueOn, $reference, $documentHash): array {
+            $row = $this->sources->prospectiveTransitCarry($transferId, $now);
+            $owner = User::query()->lockForUpdate()->findOrFail($row['source_identity']['sender_user_id']);
+            if ($owner->isDisabled()) throw new DomainException('carry_terms_responsible_user_disabled');
+            $proposal = $this->policy->proposal($row, (int) $owner->id, $dueOn, $reference,
+                $documentHash, (int) $actor->id, $context['effective_on']);
+            $hash = $this->policy->proposalHash($proposal);
+            $existing = DB::table('financial_carry_terms')->where('period_id', $period->id)
+                ->where('source_key', $row['row'])->lockForUpdate()->first();
+            if ($existing) {
+                if ($this->decode($existing) !== $proposal) throw new DomainException('carry_terms_proposal_conflict');
+                return ['created' => false, 'proposal_id' => (int) $existing->id,
+                    'proposal_hash' => $hash, 'closure_authorized' => false];
+            }
+            $id = DB::table('financial_carry_terms')->insertGetId([
+                'period_id' => $period->id, 'source_key' => $row['row'], 'amount_minor' => $row['amount_minor'],
+                'proposal_hash' => $hash, 'proposal_json' => json_encode($proposal,
+                    JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+                'responsible_user_id' => $owner->id, 'proposed_by' => $actor->id,
+                'proposed_on' => $context['effective_on'], 'recorded_at_utc' => $this->utc($now),
+            ]);
+            return ['created' => true, 'proposal_id' => (int) $id,
+                'proposal_hash' => $hash, 'closure_authorized' => false];
+        });
+    }
+
+    public function approve(User $actor, int $proposalId, string $expectedHash): array
+    {
+        return $this->execute($actor, function (User $actor, array $context, DateTimeImmutable $now, object $period)
+            use ($proposalId, $expectedHash): array {
+            $stored = DB::table('financial_carry_terms')->where('id', $proposalId)
+                ->where('period_id', $period->id)->lockForUpdate()->first();
+            if (! $stored || ! hash_equals($stored->proposal_hash, $expectedHash)) {
+                throw new DomainException('carry_terms_proposal_missing_or_changed');
+            }
+            $proposal = $this->decode($stored);
+            if (! preg_match('/\Atransit:([1-9][0-9]*)\z/', $proposal['row'], $match)) {
+                throw new DomainException('carry_terms_transit_only');
+            }
+            $row = $this->sources->prospectiveTransitCarry(SignedMinor::parseUnsigned($match[1]), $now);
+            if ($proposal['responsible_user_id'] !== $row['source_identity']['sender_user_id']) {
+                throw new DomainException('carry_terms_source_changed');
+            }
+            $owner = User::query()->lockForUpdate()->findOrFail($proposal['responsible_user_id']);
+            if ($owner->isDisabled()) throw new DomainException('carry_terms_responsible_user_disabled');
+            $approval = ['proposal_hash' => $expectedHash, 'approved_by' => (int) $actor->id,
+                'approved_on' => $context['effective_on']];
+            $check = $this->policy->inspect($row, $proposal, $approval, $period->next_on);
+            if (! $check['document_terms_matched']) throw new DomainException($check['issues'][0]['code']);
+            if ($check['overdue_at_cutoff']) throw new DomainException('carry_terms_overdue_requires_disposition');
+            $existing = DB::table('financial_carry_reviews')->where('proposal_id', $proposalId)->lockForUpdate()->first();
+            if ($existing) {
+                if ((int) $existing->approved_by !== (int) $actor->id || $existing->approved_on !== $approval['approved_on']
+                    || $existing->proposal_hash !== $expectedHash || (int) $existing->period_id !== (int) $period->id) {
+                    throw new DomainException('carry_terms_review_conflict');
+                }
+                return ['created' => false, 'review_id' => (int) $existing->id, 'closure_authorized' => false];
+            }
+            $id = DB::table('financial_carry_reviews')->insertGetId([
+                'period_id' => $period->id, 'proposal_id' => $proposalId, 'proposal_hash' => $expectedHash,
+                'approved_by' => $actor->id, 'approved_on' => $context['effective_on'], 'recorded_at_utc' => $this->utc($now),
+            ]);
+            return ['created' => true, 'review_id' => (int) $id, 'closure_authorized' => false];
+        });
+    }
+
+    private function execute(User $actor, callable $action): array
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        abort_unless(app()->environment(['testing', 'staging']), 503);
+        $now = now()->toDateTimeImmutable();
+        $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
+            function (array $context) use ($actor, $now, $action): array {
+                if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()
+                    || ! app(FinancialCarryTermsProtection::class)->active()) {
+                    throw new DomainException('carry_terms_protection_required');
+                }
+                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                CompletedCashRefundRequest::authenticated($actor);
+                $actor->setRelation('roles', $actor->roles()->lockForUpdate()->get());
+                app(TreasuryRegisterService::class)->authorize($actor);
+                $period = DB::table('financial_periods')->where('id', $context['period_id'])->lockForUpdate()->sole();
+                return $action($actor, $context, $now, $period);
+            });
+    }
+
+    private function decode(object $stored): array
+    {
+        $proposal = json_decode($stored->proposal_json, true, 512, JSON_THROW_ON_ERROR);
+        if (! is_array($proposal) || ! hash_equals($stored->proposal_hash, $this->policy->proposalHash($proposal))
+            || ($proposal['row'] ?? null) !== $stored->source_key
+            || ($proposal['amount_minor'] ?? null) !== SignedMinor::parseUnsigned($stored->amount_minor)
+            || ($proposal['responsible_user_id'] ?? null) !== (int) $stored->responsible_user_id
+            || ($proposal['proposed_by'] ?? null) !== (int) $stored->proposed_by
+            || ($proposal['proposed_on'] ?? null) !== $stored->proposed_on) {
+            throw new DomainException('carry_terms_persisted_proposal_mismatch');
+        }
+        return $proposal;
+    }
+
+    private function utc(DateTimeImmutable $now): string
+    {
+        return $now->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+    }
+}
