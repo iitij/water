@@ -29,7 +29,8 @@ final class FinancialHttpWriteBoundary
         $path = $request->path();
         $allowed = in_array($path, ['api/payments', 'api/invoices/pay'], true)
             || preg_match('/\Aapi\/subscribers\/[1-9][0-9]*\/collect-payment\z/', $path) === 1
-            || preg_match('/\Aapi\/invoices\/[1-9][0-9]*\/pay\z/', $path) === 1;
+            || preg_match('/\Aapi\/invoices\/[1-9][0-9]*\/(?:pay|cancel)\z/', $path) === 1
+            || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/(?:void|void-decision)\z/', $path) === 1;
         abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST' && $allowed, 403);
 
         try {
