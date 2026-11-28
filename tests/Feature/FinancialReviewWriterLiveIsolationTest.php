@@ -68,4 +68,62 @@ final class FinancialReviewWriterLiveIsolationTest extends TestCase
         $this->assertSame(0, (int) $runtime->query('SELECT COUNT(*) FROM financial_carry_terms')->fetchColumn());
         $this->assertSame(0, (int) $runtime->query('SELECT COUNT(*) FROM financial_carry_reviews')->fetchColumn());
     }
+
+    public function test_restricted_default_pdo_is_bound_to_the_actual_financial_gate(): void
+    {
+        if (getenv('FINANCIAL_REVIEW_ISOLATION_QA') !== '1') {
+            $this->markTestSkipped('Requires explicitly provisioned disposable MySQL review isolation fixture.');
+        }
+        $default = \Illuminate\Support\Facades\DB::getDefaultConnection();
+        $base = config('database.connections.mysql');
+        $worker = array_replace($base, ['url' => null, 'host' => '127.0.0.1', 'port' => 3306,
+            'unix_socket' => '', 'database' => 'reviewqa', 'username' => 'water_review',
+            'password' => 'disposable_review_qa', 'timezone' => '+00:00']);
+        $runtime = array_replace($worker, ['username' => 'water_runtime', 'password' => 'disposable_runtime_qa']);
+        config(['database.connections.review_worker_qa' => $worker,
+            'database.connections.review_runtime_qa' => $runtime,
+            'database.financial_review_worker' => true,
+            'database.financial_review_worker_identity' => 'water_review@%',
+            'database.financial_runtime_identity' => 'water_runtime@%',
+            'database.financial_trigger_metadata_routine' => true]);
+        $boundary = app(\App\Services\FinancialReviewExecutionBoundary::class);
+        $db = app('db');
+        try {
+            $db->setDefaultConnection('review_runtime_qa');
+            try {
+                $boundary->enter();
+                $this->fail('Ordinary runtime unexpectedly passed review preflight.');
+            } catch (\DomainException $e) {
+                $this->assertSame('review_worker_privileges_unverified', $e->getMessage());
+            }
+            $db->setDefaultConnection('review_worker_qa');
+            $report = app(FinancialReviewWriterPrivileges::class)->inspect('water_review@%', 'water_runtime@%');
+            $this->assertTrue($report['accepted'], json_encode($report));
+            $pdo = $boundary->enter();
+            try {
+                app(\App\Services\FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25',
+                    new \DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context) use ($boundary, $pdo, $db) {
+                        $boundary->assertLocked($pdo);
+                        $this->assertSame(1, $context['period_id']);
+                        $db->table('financial_carry_terms')->insert(['id' => 2]);
+                        $db->table('financial_carry_reviews')->insert(['id' => 2]);
+                        $boundary->assertLocked($pdo);
+                        throw new \DomainException('qa_review_rollback');
+                    });
+                $this->fail('Expected rollback probe.');
+            } catch (\DomainException $e) {
+                $this->assertSame('qa_review_rollback', $e->getMessage());
+            }
+            $this->assertSame(0, $db->table('financial_carry_terms')->count());
+            $this->assertSame(0, $db->table('financial_carry_reviews')->count());
+            $this->assertSame(0, $db->transactionLevel());
+            $this->assertSame($pdo, $boundary->enter());
+        } finally {
+            $db->setDefaultConnection($default);
+            $db->purge('review_worker_qa');
+            $db->purge('review_runtime_qa');
+            config(['database.financial_review_worker' => false,
+                'database.financial_trigger_metadata_routine' => false]);
+        }
+    }
 }
