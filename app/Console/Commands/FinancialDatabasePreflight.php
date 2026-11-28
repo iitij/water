@@ -24,7 +24,12 @@ final class FinancialDatabasePreflight extends Command
         }
         try {
             if ($this->option('append-only')) {
-                $result = $privileges->inspect();
+                $report = app(\App\Services\FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+                if ($report['observed_role'] !== 'runtime') {
+                    $this->error('runtime_identity_unverified');
+                    return self::FAILURE;
+                }
+                $result = $report['runtime'];
                 foreach ($result['append_only_issues'] ?? ['runtime_grants_unverifiable'] as $issue) $this->error($issue);
                 if (($result['append_only_write_isolated'] ?? false) !== true) return self::FAILURE;
                 $this->info('Append-only evidence mutation privileges isolated. Writer exclusivity is not certified.');
