@@ -10328,6 +10328,31 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertFalse($transitTerms->approve($reviewer, $custodyIssued['proposal_id'], $custodyIssued['proposal_hash'])['created']);
         $this->assertDatabaseCount('financial_carry_terms', 2);
         $this->assertDatabaseCount('financial_carry_reviews', 2);
+        $liabilityKey = 'liability:assignment-'.self::NEXT;
+        $liabilityHash = hash('sha256', 'disposable held liability terms attestation');
+        \Laravel\Sanctum\Sanctum::actingAs($receiver);
+        $this->rejects('carry_liability_not_outstanding', fn () => $transitTerms->proposeLiability($receiver,
+            'liability:lot-'.$lot, (int) $sender->id, '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash));
+        $this->rejects('carry_terms_responsible_user_required', fn () => $transitTerms->proposeLiability($receiver,
+            $liabilityKey, 0, '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash));
+        $liabilityIssued = $transitTerms->proposeLiability($receiver, $liabilityKey, (int) $sender->id,
+            '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash);
+        $this->assertTrue($liabilityIssued['created']);
+        $this->assertFalse($liabilityIssued['closure_authorized']);
+        $this->assertFalse($transitTerms->proposeLiability($receiver, $liabilityKey, (int) $sender->id,
+            '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash)['created']);
+        $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($receiver,
+            $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($sender);
+        $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($sender,
+            $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        $liabilityApproved = $transitTerms->approve($reviewer, $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash']);
+        $this->assertTrue($liabilityApproved['created']);
+        $this->assertFalse($liabilityApproved['closure_authorized']);
+        $this->assertFalse($transitTerms->approve($reviewer, $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash'])['created']);
+        $this->assertDatabaseCount('financial_carry_terms', 3);
+        $this->assertDatabaseCount('financial_carry_reviews', 3);
         $this->travelTo(\Carbon\Carbon::parse('2026-11-30T15:00:00+03:00'));
         $counts = app(TreasuryCashCountService::class);
         $count = $counts->record($counter, $cashId, '97.85', 'QA-FINAL-CYCLE-CASH', self::EVIDENCE)['count'];
@@ -10505,6 +10530,21 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
                 'approved_on' => $custodyReview->approved_on], '2026-12-01');
         $this->assertTrue($custodyCheck['document_terms_matched'], json_encode($custodyCheck));
         $this->assertFalse($custodyCheck['closure_authorized']);
+        $liabilityStored = DB::table('financial_carry_terms')->where('id', $liabilityIssued['proposal_id'])->sole();
+        $liabilityReview = DB::table('financial_carry_reviews')->where('id', $liabilityApproved['review_id'])->sole();
+        $liabilityProposal = json_decode($liabilityStored->proposal_json, true, 512, JSON_THROW_ON_ERROR);
+        $this->assertSame(5, $liabilityProposal['amount_minor']);
+        $this->assertSame((int) $sender->id, $liabilityProposal['responsible_user_id']);
+        $this->assertSame((int) $subscriber->id, $liabilityProposal['source_identity']['subscriber_id']);
+        $liabilitySource = collect($carryInventory['rows'])->firstWhere('row', $liabilityKey);
+        $this->assertNotNull($liabilitySource);
+        $this->assertSame($liabilitySource['source_hash'], $liabilityProposal['source_hash']);
+        $this->assertSame($liabilitySource['source_identity'], $liabilityProposal['source_identity']);
+        $liabilityCheck = app(\App\Support\FinancialCarryTermsPolicy::class)->inspect($liabilitySource, $liabilityProposal,
+            ['proposal_hash' => $liabilityReview->proposal_hash, 'approved_by' => (int) $liabilityReview->approved_by,
+                'approved_on' => $liabilityReview->approved_on], '2026-12-01');
+        $this->assertTrue($liabilityCheck['document_terms_matched'], json_encode($liabilityCheck));
+        $this->assertFalse($liabilityCheck['closure_authorized']);
         $this->assertSame(hash('sha256', json_encode($carryInventory, JSON_THROW_ON_ERROR)), $readiness['carry_source_inventory_hash']);
         $this->assertTrue($carryInventory['recorded_sources_matched']);
         $this->assertFalse($carryInventory['due_dates_verified']);
