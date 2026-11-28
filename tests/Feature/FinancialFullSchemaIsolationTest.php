@@ -222,19 +222,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame('review_worker_privileges_unverified', $e->getMessage());
             }
             $use('review');
+            // Simulate the review process authenticating against its own
+            // default connection, not reusing the migration process's model.
+            $reviewActor = \App\Models\User::query()->findOrFail($actor->id);
+            $this->actingAs($reviewActor, 'sanctum');
+            $this->assertSame('full_review', $reviewActor->getConnectionName());
+            $propose = fn () => $terms->propose($reviewActor, $pendingId, '2026-12-10',
+                'QA-PENDING-TRANSFER-DOC', str_repeat('a', 64));
             $proposal = $propose();
             $this->assertTrue($proposal['created']);
             $this->assertFalse($propose()['created']);
             $this->assertFalse($proposal['closure_authorized']);
             try {
-                $terms->approve($actor, $proposal['proposal_id'], $proposal['proposal_hash']);
+                $terms->approve($reviewActor, $proposal['proposal_id'], $proposal['proposal_hash']);
                 $this->fail('Responsible sender approved own proposal.');
             } catch (DomainException $e) {
                 $this->assertSame('carry_terms_review_independence', $e->getMessage());
             }
             $this->assertDatabaseCount('financial_carry_reviews', 0);
-            $this->actingAs($receiver, 'sanctum');
-            $approveTerms = fn () => $terms->approve($receiver, $proposal['proposal_id'], $proposal['proposal_hash']);
+            $reviewReceiver = \App\Models\User::query()->findOrFail($receiver->id);
+            $this->actingAs($reviewReceiver, 'sanctum');
+            $this->assertSame('full_review', $reviewReceiver->getConnectionName());
+            $approveTerms = fn () => $terms->approve($reviewReceiver, $proposal['proposal_id'], $proposal['proposal_hash']);
             $this->assertTrue($approveTerms()['created']);
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
