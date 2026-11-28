@@ -45,6 +45,13 @@ class PaymentService
         // The optional meter ID is retained for existing callers, but it never
         // scopes money. Only the subscriber is the financial account.
         DB::transaction(function () use ($subscriber): void {
+            // Once the prospective scope exists, allocation replay is a
+            // financial write, not a standalone projection repair. Acquire
+            // the scope before the issuance/account locks.
+            if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                $context = FinancialWriteGate::currentContext();
+                if ($context['scope'] !== 'water') throw new \DomainException('allocation_requires_financial_gate');
+            }
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
             }
