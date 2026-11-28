@@ -10457,6 +10457,56 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertSame(array_keys($expectedCarryRows), array_column($carryInventory['issues'], 'row'));
         $this->assertSame(['carry_due_date_source_missing'], array_values(array_unique(array_column($carryInventory['issues'], 'code'))));
         $this->assertContains('carry_source_evidence_unverified', $report['blockers']);
+        // Terms validation uses disposable documents, not a trusted persistence
+        // adapter. Even a matching approval cannot authorize a close.
+        $terms = app(\App\Support\FinancialCarryTermsPolicy::class);
+        foreach ($carryInventory['rows'] as $carryRow) {
+            $proposal = $terms->proposal($carryRow, (int) $receiver->id, '2026-12-03',
+                'QA-DISPOSABLE-CARRY-DOCUMENT', hash('sha256', 'synthetic carry document'),
+                (int) $sender->id, '2026-11-29');
+            $approval = ['proposal_hash' => $terms->proposalHash($proposal),
+                'approved_by' => (int) $reviewer->id, 'approved_on' => '2026-11-30'];
+            $verified = $terms->inspect($carryRow, $proposal, $approval, '2026-12-01');
+            $this->assertTrue($verified['document_terms_matched'], json_encode($verified));
+            $this->assertFalse($verified['overdue_at_cutoff']);
+            $this->assertFalse($verified['persisted_document_verified']);
+            $this->assertFalse($verified['actor_authority_verified']);
+            $this->assertFalse($verified['carry_evidence_verified']);
+            $this->assertFalse($verified['closure_authorized']);
+            $this->assertSame([], $verified['issues']);
+            $this->assertMatchesRegularExpression('/^[a-f0-9]{64}$/', $verified['terms_hash']);
+            $changed = $carryRow;
+            $changed['amount_minor']++;
+            $this->assertSame([['code' => 'carry_terms_source_changed']],
+                $terms->inspect($changed, $proposal, $approval, '2026-12-01')['issues']);
+            $changed = $carryRow;
+            $changed['source_hash'] = $carryRow['source_hash'] === str_repeat('b', 64) ? str_repeat('c', 64) : str_repeat('b', 64);
+            $this->assertSame([['code' => 'carry_terms_source_changed']],
+                $terms->inspect($changed, $proposal, $approval, '2026-12-01')['issues']);
+            $changed = $carryRow;
+            $identityKey = array_key_first($changed['source_identity']);
+            $changed['source_identity'][$identityKey]++;
+            $this->assertSame([['code' => 'carry_terms_source_changed']],
+                $terms->inspect($changed, $proposal, $approval, '2026-12-01')['issues']);
+            foreach ([(int) $sender->id, (int) $receiver->id] as $forbiddenReviewer) {
+                $this->assertSame([['code' => 'carry_terms_review_independence']],
+                    $terms->inspect($carryRow, $proposal, array_replace($approval, ['approved_by' => $forbiddenReviewer]),
+                        '2026-12-01')['issues']);
+            }
+            $this->assertSame([['code' => 'carry_terms_approval_cutoff']],
+                $terms->inspect($carryRow, $proposal, array_replace($approval, ['approved_on' => '2026-12-01']),
+                    '2026-12-01')['issues']);
+            $changed = array_replace($proposal, ['due_on' => '2026-12-04']);
+            $this->assertSame([['code' => 'carry_terms_approval_changed']],
+                $terms->inspect($carryRow, $changed, $approval, '2026-12-01')['issues']);
+            $overdue = array_replace($proposal, ['due_on' => '2026-11-30']);
+            $checkOverdue = $terms->inspect($carryRow, $overdue,
+                array_replace($approval, ['proposal_hash' => $terms->proposalHash($overdue)]), '2026-12-01');
+            $this->assertTrue($checkOverdue['document_terms_matched']);
+            $this->assertTrue($checkOverdue['overdue_at_cutoff']);
+            $this->assertSame([['code' => 'carry_terms_overdue_requires_disposition']], $checkOverdue['issues']);
+            $this->assertFalse($checkOverdue['closure_authorized']);
+        }
         $bad = $report['subscriber_period_evidence'];
         $bad['rows'][0]['allocated_minor']++;
         $failed = app(\App\Services\FinancialCloseCandidateRows::class)->inspect($report['cutoff_account_movements'],
