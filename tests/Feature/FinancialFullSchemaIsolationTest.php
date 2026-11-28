@@ -263,6 +263,36 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
+            // Direct projection replay and direct evidence insertion must
+            // fail even with the actual restricted operational identity.
+            $allocationSnapshot = static fn (): array => [
+                DB::table('payment_allocation_revisions')->orderBy('id')->get()->all(),
+                DB::table('payment_allocations')->orderBy('id')->get()->all(),
+                DB::table('invoices')->orderBy('id')->get()->all(),
+            ];
+            $allocationBefore = $allocationSnapshot();
+            $paymentService = app(\App\Services\PaymentService::class);
+            foreach ([
+                fn () => $paymentService->recalculateInvoices($subscriber),
+                fn () => DB::transaction(fn () => app(\App\Services\PaymentAllocationHistory::class)
+                    ->append($subscriber, [], [], 0)),
+            ] as $ungatedAllocation) {
+                try {
+                    $ungatedAllocation();
+                    $this->fail('Ungated allocation mutation accepted.');
+                } catch (DomainException $error) {
+                    $this->assertSame('active_held_release_requires_gate', $error->getMessage());
+                }
+                $this->assertEquals($allocationBefore, $allocationSnapshot());
+                $this->assertSame(0, DB::transactionLevel());
+            }
+            $plan = DB::transaction(function () use ($subscriber, $paymentService): array {
+                \App\Models\Subscriber::query()->lockForUpdate()->findOrFail($subscriber->id);
+                return $paymentService->allocationPlanLocked($subscriber);
+            });
+            $this->assertSame(4, $plan['available']);
+            $this->assertEquals($allocationBefore, $allocationSnapshot());
+
             $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
             $this->assertDatabaseCount('financial_posting_operations', 2);
             $this->assertDatabaseCount('financial_posting_events', 2);
