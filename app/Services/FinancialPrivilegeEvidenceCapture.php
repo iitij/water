@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\DB;
 /** Staging/CI observation of one actual account. No raw grants or credentials exported. */
 final class FinancialPrivilegeEvidenceCapture
 {
-    public function capture(string $deployment, string $revision, string $challenge, string $secretKey): array
+    public function capture(string $deployment, string $revision, string $challenge, string $secretKey, ?string $closeIntentHash = null): array
     {
         if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql'
             || DB::transactionLevel() !== 0) {
@@ -61,6 +61,7 @@ final class FinancialPrivilegeEvidenceCapture
         }
         $observation = $before + ['role' => $role, 'deployment' => $deployment,
             'revision' => $revision, 'challenge' => $challenge, 'observed_at' => time(), 'accepted' => $accepted];
+        if ($closeIntentHash !== null) $observation['close_intent_hash'] = $closeIntentHash;
         return app(FinancialPrivilegeEvidenceBundle::class)->sign($observation, $secretKey);
     }
 }

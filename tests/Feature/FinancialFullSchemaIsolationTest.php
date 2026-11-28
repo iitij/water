@@ -485,6 +485,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             // restricted PDOs, bound to this migrated database and CI revision.
             // The verifier store and keys here are disposable test fixtures,
             // not production trust roots.
+            $closeActor = \App\Models\User::query()->findOrFail($actor->id);
+            $this->actingAs($closeActor, 'sanctum');
+            $intentService = app(\App\Services\FinancialClosePrivilegeIntent::class);
             $path = tempnam(sys_get_temp_dir(), 'water_full_privilege_');
             $this->assertNotFalse($path);
             $store = new \PDO('sqlite:'.$path, null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
@@ -492,9 +495,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             try {
                 $revision = (string) getenv('WATER_QA_REVISION');
                 $this->assertMatchesRegularExpression('/\A[0-9a-f]{40}\z/', $revision);
-                $context = ['deployment' => 'full_schema_qa', 'revision' => $revision,
-                    'database' => 'water_test', 'server_uuid' => (string) DB::connection()->getPdo()
-                        ->query('SELECT @@GLOBAL.server_uuid')->fetchColumn()];
+                $context = $intentService->context($closeActor, $periodId, 'freeze', $freeze,
+                    $now, 'full_schema_qa', $revision);
+                $this->assertSame('water_test', $context['database']);
+                $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $context['close_intent_hash']);
                 $context['challenge'] = $journal->issue($context, time());
                 $capture = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
                 $keys = $identities = $envelopes = [];
@@ -505,14 +509,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $keys[$role] = sodium_crypto_sign_publickey($pair);
                     $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
                     $envelope = $capture->capture($context['deployment'], $revision,
-                        $context['challenge'], sodium_crypto_sign_secretkey($pair));
+                        $context['challenge'], sodium_crypto_sign_secretkey($pair), $context['close_intent_hash']);
                     $this->assertSame($identities[$role], $envelope['observation']['identity']);
                     $this->assertTrue($envelope['observation']['accepted']);
                     $envelopes[] = $envelope;
                 }
                 $wrongContext = array_replace($context, ['revision' => str_repeat('0', 40)]);
                 $this->assertFalse($journal->consume($envelopes, $wrongContext, $identities, $keys, time())['bundle_verified']);
-                $verified = $journal->consume($envelopes, $context, $identities, $keys, time());
+                $use('close');
+                $changedCommand = array_replace($freeze, ['reason' => 'Different close intent']);
+                $wrongIntent = $intentService->consume($closeActor, $periodId, 'freeze', $changedCommand,
+                    $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $identities, $keys, $journal);
+                $this->assertFalse($wrongIntent['challenge_consumed']);
+                $this->assertContains('privilege_challenge_unknown_or_context_mismatch', $wrongIntent['issues']);
+                $verified = $intentService->consume($closeActor, $periodId, 'freeze', $freeze,
+                    $now, 'full_schema_qa', $revision, $context['challenge'], $envelopes, $identities, $keys, $journal);
                 $this->assertTrue($verified['bundle_verified'], json_encode($verified));
                 $this->assertTrue($verified['challenge_consumed']);
                 $this->assertFalse($verified['exclusive_entrypoints_verified']);

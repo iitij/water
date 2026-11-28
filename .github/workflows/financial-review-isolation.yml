@@ -9,6 +9,7 @@ on:
       - 'app/Services/FinancialPrivilegeEvidenceBundle.php'
       - 'app/Services/FinancialPrivilegeChallengeJournal.php'
       - 'app/Services/FinancialPrivilegeEvidenceCapture.php'
+      - 'app/Services/FinancialClosePrivilegeIntent.php'
       - 'tests/Unit/FinancialPrivilegeEvidenceBundleTest.php'
       - 'app/Services/FinancialCloseExecutionBoundary.php'
       - 'app/Services/FinancialCloseCoordinator.php'

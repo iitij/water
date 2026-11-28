@@ -86,7 +86,14 @@ final class FinancialPrivilegeChallengeJournal
     private function contextHash(array $context): string
     {
         ksort($context, SORT_STRING);
-        if (array_keys($context) !== ['database', 'deployment', 'revision', 'server_uuid']) {
+        $expected = ['database', 'deployment', 'revision', 'server_uuid'];
+        if (array_key_exists('close_intent_hash', $context)) {
+            if (! is_string($context['close_intent_hash']) || ! preg_match('/\A[0-9a-f]{64}\z/', $context['close_intent_hash'])) {
+                throw new DomainException('privilege_challenge_context_invalid');
+            }
+            array_unshift($expected, 'close_intent_hash');
+        }
+        if (array_keys($context) !== $expected) {
             throw new DomainException('privilege_challenge_context_invalid');
         }
         foreach ($context as $value) {

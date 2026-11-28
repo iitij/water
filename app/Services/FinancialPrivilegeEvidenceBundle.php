@@ -66,6 +66,10 @@ final class FinancialPrivilegeEvidenceBundle
                         throw new DomainException('privilege_evidence_context_mismatch');
                     }
                 }
+                if (array_key_exists('close_intent_hash', $context) !== array_key_exists('close_intent_hash', $o)
+                    || (array_key_exists('close_intent_hash', $context) && $context['close_intent_hash'] !== $o['close_intent_hash'])) {
+                    throw new DomainException('privilege_evidence_context_mismatch');
+                }
                 if ($o['identity'] !== $identities[$role]) {
                     throw new DomainException('privilege_evidence_identity_mismatch');
                 }
@@ -86,6 +90,13 @@ final class FinancialPrivilegeEvidenceBundle
     private function validate(array $o): void
     {
         $keys = ['accepted', 'challenge', 'database', 'deployment', 'identity', 'observed_at', 'revision', 'role', 'server_uuid'];
+        if (array_key_exists('close_intent_hash', $o)) {
+            if (! is_string($o['close_intent_hash']) || ! preg_match('/\A[0-9a-f]{64}\z/', $o['close_intent_hash'])) {
+                throw new DomainException('privilege_evidence_observation_invalid');
+            }
+            $keys[] = 'close_intent_hash';
+            sort($keys, SORT_STRING);
+        }
         $actual = array_keys($o);
         sort($actual, SORT_STRING);
         if ($actual !== $keys || ! is_bool($o['accepted']) || ! is_int($o['observed_at']) || $o['observed_at'] <= 0

@@ -32,6 +32,13 @@ final class FinancialPrivilegeEvidenceBundleTest extends TestCase
         $this->assertFalse($result['closure_authorized']);
         $this->assertFalse($result['exclusive_entrypoints_verified']);
         $this->assertTrue($verify(array_reverse($envelopes))['bundle_verified']);
+        $boundContext = $context + ['close_intent_hash' => str_repeat('e', 64)];
+        $bound = array_map(fn ($e) => $service->sign($e['observation'] + [
+            'close_intent_hash' => $boundContext['close_intent_hash']], $secrets[$e['observation']['role']]), $envelopes);
+        $this->assertTrue($verify($bound, $boundContext)['bundle_verified']);
+        $this->assertFalse($verify($envelopes, $boundContext)['bundle_verified']);
+        $this->assertFalse($verify($bound, $context)['bundle_verified']);
+        $this->assertFalse($verify($bound, array_replace($boundContext, ['close_intent_hash' => str_repeat('f', 64)]))['bundle_verified']);
         foreach (['deployment' => 'other', 'revision' => str_repeat('c', 40),
             'challenge' => str_repeat('d', 64), 'database' => 'other',
             'server_uuid' => 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'] as $field => $value) {
