@@ -101,7 +101,7 @@ jobs:
           GRANT INSERT, UPDATE ON water_test.invoices TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.invoice_items TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.invoice_tariff_lines TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.payments TO 'water_full_runtime'@'%';
+          GRANT INSERT, UPDATE ON water_test.payments TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.transactions TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.payment_allocation_revisions TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.payment_allocations TO 'water_full_runtime'@'%';
