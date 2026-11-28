@@ -30,6 +30,12 @@ final class FinancialWriteGate
         return self::$current['context'];
     }
 
+    public static function hasBoundWriter(): bool
+    {
+        self::currentContext();
+        return self::$current['role'] !== 'unbound';
+    }
+
     public function __construct(private readonly FinancialClosePolicy $policy)
     {
     }
@@ -98,7 +104,7 @@ final class FinancialWriteGate
             $context = ['period_id' => $id, 'scope' => $scope, 'effective_on' => $effectiveOn,
                 'epoch' => $epoch, 'version' => $version];
             if (self::$current !== null) throw new DomainException('financial_gate_context_conflict');
-            self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo];
+            self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
