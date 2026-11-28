@@ -15661,4 +15661,62 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertDatabaseCount('custody_recoverable_approvals', 1);
         $this->assertDatabaseCount('financial_period_closures', 0);
     }
+
+
+    public function test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss_recoverable_writer(): void
+    {
+        [, $reviewer, $cash, , , $subscriber] = $this->held();
+        $collector = $this->actor();
+        $proposer = $this->actor();
+        $sessions = app(CashSessionService::class);
+        $session = $sessions->open($collector);
+        app(GatedCashReceiptWriter::class)->collect($collector, (int) $subscriber->id, '2.00',
+            'b7ca5801-8840-48df-9cd5-9fc67d47f016', $this->nowAt(), (int) $session->id);
+        $session = $sessions->decide($sessions->close($session, '0.00', null, $session->user), true, $reviewer);
+        $sessionId = (int) $session->id;
+        $writer = app(\App\Services\CustodyRecoverableWriter::class);
+        $hash = hash('sha256', 'disposable entitlement attestation');
+        $propose = fn (User $actor) => $writer->propose($actor, $sessionId, '2026-12-03', 'QA-DEBT-DOCUMENT', $hash);
+        \Laravel\Sanctum\Sanctum::actingAs($collector);
+        $this->rejects('recoverable_collector_independence', fn () => $propose($collector));
+        \Laravel\Sanctum\Sanctum::actingAs($proposer);
+        $uuid = 'b7ca5802-8840-48df-9cd5-9fc67d47f016';
+        app(\App\Services\CustodyShortageRecoveryProposal::class)->propose($proposer, $sessionId,
+            (int) $cash['id'], 'QA-DEBT-RECOVERY', self::EVIDENCE, $uuid, $this->nowAt(), 120);
+        $this->rejects('recoverable_pending_recovery', fn () => $propose($proposer));
+        $this->assertDatabaseCount('custody_recoverable_proposals', 0);
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        app(\App\Services\CustodyShortageRecoveryWriter::class)->approve($reviewer, $sessionId, $this->nowAt(), $uuid);
+        $tables = ['treasury_postings', 'transactions', 'financial_posting_operations',
+            'financial_posting_events', 'custody_shortage_recoveries'];
+        $before = array_map(fn ($table) => DB::table($table)->get()->all(), $tables);
+        \Laravel\Sanctum\Sanctum::actingAs($proposer);
+        $this->rejects('recoverable_document_input', fn () => $writer->propose($proposer, $sessionId,
+            '2026-02-30', 'QA-DEBT-DOCUMENT', $hash));
+        $proposal = $propose($proposer);
+        $this->assertTrue($proposal['created']);
+        $this->assertSame(80, $proposal['amount_minor']);
+        $this->assertFalse($proposal['closure_authorized']);
+        $this->assertFalse($propose($proposer)['created']);
+        $this->rejects('recoverable_proposal_conflict', fn () => $writer->propose($proposer, $sessionId,
+            '2026-12-04', 'QA-DEBT-DOCUMENT', $hash));
+        $this->rejects('recoverable_review_independence', fn () => $writer->approve($proposer, $sessionId, $proposal['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($collector);
+        $this->rejects('recoverable_collector_independence', fn () => $writer->approve($collector, $sessionId, $proposal['proposal_hash']));
+        \Laravel\Sanctum\Sanctum::actingAs($reviewer);
+        $this->rejects('recoverable_proposal_missing_or_changed', fn () => $writer->approve($reviewer, $sessionId, str_repeat('f', 64)));
+        $approved = $writer->approve($reviewer, $sessionId, $proposal['proposal_hash']);
+        $this->assertTrue($approved['created']);
+        $this->assertSame(80, $approved['candidate']['closing_minor']);
+        $this->assertSame(80, $approved['candidate']['recognized_minor']);
+        $this->assertSame(0, $approved['candidate']['unrecognized_shortage_minor']);
+        $this->assertFalse($approved['financial_recognition_authorized']);
+        $this->assertFalse($approved['closure_authorized']);
+        $this->assertFalse($writer->approve($reviewer, $sessionId, $proposal['proposal_hash'])['created']);
+        $this->assertDatabaseCount('custody_recoverable_proposals', 1);
+        $this->assertDatabaseCount('custody_recoverable_approvals', 1);
+        $this->assertEquals($before, array_map(fn ($table) => DB::table($table)->get()->all(), $tables));
+        $this->assertDatabaseCount('financial_period_closures', 0);
+        $this->assertDatabaseCount('financial_close_commands', 0);
+    }
 }
