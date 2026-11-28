@@ -77,6 +77,8 @@ final class FinancialWriterCoverageDiagnostic
             'runtime_close_control_issues' => $grantReport['close_control_issues'] ?? ['runtime_grants_unverifiable'],
             'runtime_review_document_write_isolated' => $grantReport['review_document_write_isolated'] ?? false,
             'runtime_review_document_issues' => $grantReport['review_document_issues'] ?? ['runtime_grants_unverifiable'],
+            'runtime_append_only_write_isolated' => ($grantReport['append_only_write_isolated'] ?? false) === true,
+            'runtime_append_only_issues' => $grantReport['append_only_issues'] ?? ['runtime_grants_unverifiable'],
             'exclusive_entrypoints_verified' => false, 'runtime_privileges_verified' => false,
             'complete_writer_coverage_verified' => false, 'closure_authorized' => false];
     }
