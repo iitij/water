@@ -15919,4 +15919,41 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertContains('runtime_review_document_schema_write', $result['issues']);
         $this->assertFalse($grants->evaluateReviewDocumentIsolation('water', [])['accepted']);
     }
+
+
+    public function test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss_review_execution_boundary(): void
+    {
+        $actor = $this->actor();
+        \Laravel\Sanctum\Sanctum::actingAs($actor);
+        $carry = app(\App\Services\FinancialTransitCarryTermsWriter::class);
+        $debt = app(\App\Services\CustodyRecoverableWriter::class);
+        $hash = hash('sha256', 'disposable boundary document');
+        $callCarry = fn () => $carry->propose($actor, 1, '2026-12-03', 'QA-BOUNDARY', $hash);
+        $callDebt = fn () => $debt->propose($actor, 1, '2026-12-03', 'QA-BOUNDARY', $hash);
+        config(['database.financial_review_worker' => true, 'database.financial_review_worker_identity' => null,
+            'database.financial_runtime_identity' => null]);
+        try {
+            $this->rejects('review_worker_identity_missing', $callCarry);
+            $this->rejects('review_worker_identity_missing', $callDebt);
+            config(['database.financial_review_worker_identity' => 'water_review@%',
+                'database.financial_runtime_identity' => 'water_runtime@%']);
+            $this->rejects('review_worker_privileges_unverified', $callCarry);
+            $this->rejects('review_worker_privileges_unverified', $callDebt);
+        } finally {
+            config(['database.financial_review_worker' => false]);
+        }
+        $boundary = app(\App\Services\FinancialReviewExecutionBoundary::class);
+        $pdo = $boundary->enter();
+        $this->gate(function () use ($boundary, $pdo): void {
+            $boundary->assertLocked($pdo);
+            $this->rejects('review_worker_connection_changed', fn () => $boundary->assertLocked($pdo + 1));
+            $this->rejects('review_worker_transaction_must_begin_at_gate', fn () => $boundary->enter());
+        });
+        $this->rejects('review_worker_connection_changed', fn () => $boundary->assertLocked($pdo));
+        $this->assertDatabaseCount('financial_carry_terms', 0);
+        $this->assertDatabaseCount('financial_carry_reviews', 0);
+        $this->assertDatabaseCount('custody_recoverable_proposals', 0);
+        $this->assertDatabaseCount('custody_recoverable_approvals', 0);
+        $this->assertDatabaseCount('financial_period_closures', 0);
+    }
 }
