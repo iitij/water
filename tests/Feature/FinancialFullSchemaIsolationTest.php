@@ -110,19 +110,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             }
 
             $proof = new class implements FinancialCloseProofSource {
+                public ?array $recordedSnapshot = null;
                 public function authorize(string $scope, string $capability, int $actorId): bool
                 { return $scope === 'water' && in_array($actorId, [1, 2, 3], true); }
                 public function evidence(string $action, array $period, int $actorId): array
                 {
                     $h = str_repeat('a', 64);
-                    $m = str_repeat('b', 64);
+                    $m = $this->recordedSnapshot['manifest_hash'] ?? str_repeat('b', 64);
                     return ['facts' => ['predecessor_verified' => true, 'predecessor_hash' => $h,
                         'writers_drained' => true, 'coverage_verified' => true,
                         'no_unexplained_variance' => true, 'carry_evidence_verified' => true,
                         'manifest_hash' => $m, 'snapshot_verified' => true,
                         'snapshot_hash' => $period['attempt']['prepared']['hash'] ?? null,
                         'persisted_effects_verified' => true],
-                        'snapshot' => ['manifest_hash' => $m,
+                        'snapshot' => $this->recordedSnapshot ?? ['manifest_hash' => $m,
                             'coverage' => array_fill_keys(['allocation', 'bank', 'cash', 'custody',
                                 'liability', 'recoverable', 'subscriber', 'transit'], true),
                             'rows' => [
@@ -560,8 +561,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_period_closures', 0);
             $this->assertDatabaseHas('financial_periods', ['id' => $periodId, 'state' => 'OPEN', 'version' => 0]);
             $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'fence_epoch' => 10, 'active_freeze_uuid' => null]);
-            // Below is an isolated synthetic state-machine exercise, not
-            // certification of the actual financial evidence above.
+            // Assemble all eight snapshot sectors from the actual financial
+            // report. Synthetic authority below is still test-only: it does
+            // not certify the missing independent opening or external proof.
+            $builder = app(\App\Services\FinancialCloseSnapshotCandidate::class);
+            $candidate = $builder->inspect($report);
+            $this->assertTrue($candidate['recorded_snapshot_matched'], json_encode($candidate));
+            $this->assertFalse($candidate['closure_authorized']);
+            $this->assertNotEmpty($candidate['snapshot']['rows']);
+            $this->assertCount(1, $candidate['snapshot']['carries']);
+            $this->assertSame(500, $candidate['snapshot']['carries'][0]['amount']);
+            $bad = $report;
+            $bad['combined_carry_evidence']['term_inventory']['candidate_carries'][0]['amount'] = 499;
+            $this->assertSame(['snapshot_candidate_carry_conservation'], $builder->inspect($bad)['issues']);
+            $bad = $report;
+            $bad['candidate_snapshot_rows']['rows'][0]['closing']++;
+            $this->assertSame(['snapshot_candidate_rows_hash_mismatch'], $builder->inspect($bad)['issues']);
+            $proof->recordedSnapshot = $candidate['snapshot'];
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -576,7 +592,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'uuid' => '22222222-2222-4222-8222-222222222222', 'version' => 1, 'attempt_uuid' => $uuid], $now);
             $approve = ['uuid' => '33333333-3333-4333-8333-333333333333', 'version' => 2,
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
-            $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
+            $closed = $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now);
+            $this->assertSame('CLOSED', $closed['current_state']);
+            $comparison = app(\App\Services\FinancialCloseSnapshotComparison::class);
+            $rowsCompared = $comparison->inspect($closed['result'], $report['candidate_snapshot_rows'],
+                $candidate['snapshot']['manifest_hash']);
+            $this->assertTrue($rowsCompared['snapshot_rows_matched'], json_encode($rowsCompared));
+            $this->assertTrue($rowsCompared['manifest_matched']);
+            $this->assertTrue($comparison->inspectCarries($closed['result'],
+                $report['combined_carry_evidence']['amount_inventory'])['recorded_amounts_matched']);
+            $this->assertTrue($comparison->inspectCarryTerms($closed['result'],
+                $report['combined_carry_evidence']['term_inventory'])['recorded_terms_matched']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
             $this->assertDatabaseCount('financial_posting_operations', 19);
             $this->assertDatabaseCount('financial_posting_events', 22);
