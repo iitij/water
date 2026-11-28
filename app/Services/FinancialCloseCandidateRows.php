@@ -8,14 +8,15 @@ use App\Support\SignedMinor;
 use DomainException;
 
 /** Diagnostic snapshot-shaped rows from reconciled recorded evidence.
- * No root certification, recoverable recognition, carry due dates or close authority.
+ * No root certification, enforceable debt certification or close authority.
  */
 final class FinancialCloseCandidateRows
 {
     public function inspect(array $accounts, array $outstanding, array $physical, array $held, array $subscriber): array
     {
         $base = ['covered_sectors' => ['allocation', 'bank', 'cash', 'custody', 'liability', 'subscriber', 'transit'],
-            'uncovered_sectors' => ['recoverable'], 'independent_opening_verified' => false,
+            'uncovered_sectors' => ['recoverable'], 'recoverable_candidate_rows_matched' => false,
+            'independent_opening_verified' => false,
             'carry_evidence_verified' => false, 'closure_authorized' => false];
         if ($accounts['matched'] !== true || $physical['matched'] !== true || $held['matched'] !== true
             || $outstanding['transit']['recorded_rollforward_verified'] !== true
@@ -96,6 +97,23 @@ final class FinancialCloseCandidateRows
                     SignedMinor::subtract($owner['assigned_minor'], SignedMinor::add($owner['paid_minor'], $owner['credited_minor'])),
                     $owner['recorded_closing_minor'], $hash(['liability_id' => $lot['liability_id'], 'account_id' => $lot['account_id'], 'owner' => $owner]));
             }
+        }
+        // Candidate receivables are independently replayed recorded documents,
+        // not certified assets. Keep the production coverage blocker intact.
+        $recoverable = $outstanding['recoverable_document_evidence'] ?? null;
+        if (is_array($recoverable) && $recoverable['recorded_documents_matched'] === true) {
+            $base['recoverable_candidate_rows_matched'] = true;
+            foreach ($recoverable['rows'] as $row) {
+                if (($row['recorded_recognition_document_matched'] ?? false) !== true) {
+                    $issues[] = ['code' => 'candidate_recoverable_document_unverified'];
+                    $base['recoverable_candidate_rows_matched'] = false;
+                    continue;
+                }
+                $add('recoverable', (string) $row['session_id'], $row['opening_minor'], $row['movement_minor'],
+                    $row['closing_minor'], $hash($row));
+            }
+        } elseif ($recoverable !== null) {
+            $issues[] = ['code' => 'candidate_recoverable_documents_unmatched'];
         }
         ksort($rows, SORT_STRING);
         $rows = $issues === [] ? array_values($rows) : [];
