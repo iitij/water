@@ -101,6 +101,16 @@ final class FinancialCloseEvidenceDiagnostic
         if (! $writerCoverage['all_candidate_switches_enabled']) $blockers[] = 'candidate_writer_switches_incomplete';
         if (! $writerCoverage['listed_guards_active']) $blockers[] = 'financial_guard_inventory_unverified';
         if (! $writerCoverage['listed_direct_writer_guards_active']) $blockers[] = 'direct_writer_guard_inventory_unverified';
+        $observedPrivileges = $writerCoverage['connection_privileges'];
+        if ($observedPrivileges['observed_role'] === 'close' && ! $observedPrivileges['close']['accepted']) {
+            $blockers[] = 'close_worker_privileges_unverified';
+        }
+        if ($observedPrivileges['observed_role'] === 'review' && ! $observedPrivileges['review']['accepted']) {
+            $blockers[] = 'review_worker_privileges_unverified';
+        }
+        if ($observedPrivileges['observed_role'] === 'conflicting_worker_configuration') {
+            $blockers[] = 'conflicting_worker_configuration';
+        }
         if (! $writerCoverage['runtime_grant_allowlist_accepted']) $blockers[] = 'runtime_grant_allowlist_unverified';
         if (! $writerCoverage['runtime_close_control_write_isolated']) $blockers[] = 'runtime_close_control_write_isolation_unverified';
         if (! $writerCoverage['runtime_review_document_write_isolated']) $blockers[] = 'runtime_review_document_write_isolation_unverified';
@@ -176,7 +186,7 @@ final class FinancialCloseEvidenceDiagnostic
         sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
-        $readiness = ['format_version' => 12, 'scope' => 'water', 'period_id' => $periodId,
+        $readiness = ['format_version' => 13, 'scope' => 'water', 'period_id' => $periodId,
             'combined_carry_evidence_hash' => $combinedCarry === null ? null : hash('sha256', json_encode($combinedCarry, JSON_THROW_ON_ERROR)),
             'stored_carry_terms_hash' => $storedTerms === null ? null : hash('sha256', json_encode($storedTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_evidence_hash' => $carryTerms === null ? null : hash('sha256', json_encode($carryTerms, JSON_THROW_ON_ERROR)),

@@ -8,6 +8,8 @@ on:
       - 'app/Services/FinancialCloseWriterPrivileges.php'
       - 'app/Services/FinancialCloseExecutionBoundary.php'
       - 'app/Services/FinancialCloseCoordinator.php'
+      - 'app/Services/FinancialWriterCoverageDiagnostic.php'
+      - 'app/Services/FinancialCloseEvidenceDiagnostic.php'
       - 'config/database.php'
       - 'tests/Unit/FinancialCloseWriterPrivilegesTest.php'
       - 'tests/Feature/FinancialCloseWriterLiveIsolationTest.php'

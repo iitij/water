@@ -64,15 +64,13 @@ final class FinancialWriterCoverageDiagnostic
         }
         $guards = app(FinancialGuardInventory::class)->inspect();
         $direct = $this->directWriterInventory($guards);
-        try {
-            $grantReport = app(RuntimeDatabasePrivileges::class)->inspect();
-        } catch (\Throwable) {
-            $grantReport = ['accepted' => false, 'issues' => ['runtime_grants_unverifiable']];
-        }
+        $connectionPrivileges = $this->inspectConnectionPrivileges();
+        $grantReport = $connectionPrivileges['runtime'];
         return ['writers' => $writers, 'direct_writers' => $direct, 'guards' => $guards,
             'listed_direct_writer_guards_active' => ! in_array(false, array_column($direct, 'listed_guards_active'), true),
             'all_candidate_switches_enabled' => ! in_array(false, array_column($writers, 'candidate_enabled'), true),
             'listed_guards_active' => ! in_array(false, $guards, true),
+            'connection_privileges' => $connectionPrivileges,
             'runtime_grant_allowlist_accepted' => $grantReport['accepted'],
             'runtime_grant_issues' => $grantReport['issues'],
             'runtime_close_control_write_isolated' => $grantReport['close_control_write_isolated'] ?? false,
@@ -81,6 +79,59 @@ final class FinancialWriterCoverageDiagnostic
             'runtime_review_document_issues' => $grantReport['review_document_issues'] ?? ['runtime_grants_unverifiable'],
             'exclusive_entrypoints_verified' => false, 'runtime_privileges_verified' => false,
             'complete_writer_coverage_verified' => false, 'closure_authorized' => false];
+    }
+
+    /** Only the current process is inspected. Never attest another identity
+     * using grants belonging to this PDO, or load another worker's credentials. */
+    public function inspectConnectionPrivileges(): array
+    {
+        $unobserved = static fn (string $role): array => [
+            'accepted' => false, 'issues' => [$role.'_account_not_observed'],
+        ];
+        $result = ['observed_role' => null, 'runtime' => $unobserved('runtime'),
+            'review' => $unobserved('review'), 'close' => $unobserved('close')];
+        $close = config('database.financial_close_worker') === true;
+        $review = config('database.financial_review_worker') === true;
+        if ($close && $review) {
+            $result['observed_role'] = 'conflicting_worker_configuration';
+            return $result;
+        }
+        $role = $close ? 'close' : ($review ? 'review' : 'runtime');
+        $result['observed_role'] = $role;
+        $runtimeIdentity = config('database.financial_runtime_identity');
+        $reviewIdentity = config('database.financial_review_worker_identity');
+        $closeIdentity = config('database.financial_close_worker_identity');
+        try {
+            if ($close) {
+                if (! is_string($closeIdentity) || ! is_string($runtimeIdentity) || ! is_string($reviewIdentity)) {
+                    $result['close'] = ['accepted' => false, 'issues' => ['close_worker_identity_missing']];
+                } else {
+                    $result['close'] = app(FinancialCloseWriterPrivileges::class)->inspect($closeIdentity, $runtimeIdentity, $reviewIdentity);
+                }
+            } elseif ($review) {
+                if (! is_string($reviewIdentity) || ! is_string($runtimeIdentity)) {
+                    $result['review'] = ['accepted' => false, 'issues' => ['review_worker_identity_missing']];
+                } else {
+                    $result['review'] = app(FinancialReviewWriterPrivileges::class)->inspect($reviewIdentity, $runtimeIdentity);
+                }
+            } else {
+                // Retain the original unbound diagnostic for disposable fixtures,
+                // but never confuse an explicitly configured runtime with another PDO.
+                if (is_string($runtimeIdentity) && $runtimeIdentity !== '') {
+                    if (! in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)
+                        || DB::connection()->getPdo()->query('SELECT CURRENT_USER()')->fetchColumn() !== $runtimeIdentity) {
+                        $result['runtime'] = ['accepted' => false, 'issues' => ['runtime_identity_mismatch']];
+                        return $result;
+                    }
+                } else {
+                    $result['observed_role'] = 'runtime_unbound';
+                }
+                $result['runtime'] = app(RuntimeDatabasePrivileges::class)->inspect();
+            }
+        } catch (\Throwable) {
+            $result[$role] = ['accepted' => false, 'issues' => [$role.'_grants_unverifiable']];
+        }
+        return $result;
     }
 
     /** Missing or non-boolean guard results fail closed. */

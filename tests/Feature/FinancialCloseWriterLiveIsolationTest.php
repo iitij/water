@@ -147,4 +147,57 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
             config($previous);
         }
     }
+
+    public function test_writer_privilege_diagnostics_do_not_attest_unobserved_accounts(): void
+    {
+        if (getenv('FINANCIAL_REVIEW_ISOLATION_QA') !== '1') {
+            $this->markTestSkipped('Requires disposable MySQL close isolation fixture.');
+        }
+        $db = app('db');
+        $default = $db->getDefaultConnection();
+        $settings = ['database.financial_runtime_identity' => 'water_runtime@%',
+            'database.financial_review_worker_identity' => 'water_review@%',
+            'database.financial_close_worker_identity' => 'water_close@%',
+            'database.financial_trigger_metadata_routine' => true,
+            'database.financial_close_worker' => false,
+            'database.financial_review_worker' => false];
+        $previous = [];
+        foreach ($settings as $key => $value) $previous[$key] = config($key);
+        config($settings);
+        foreach (['close', 'runtime', 'review'] as $role) {
+            config(['database.connections.diagnostic_'.$role => array_replace(config('database.connections.mysql'), [
+                'url' => null, 'host' => '127.0.0.1', 'port' => 3306, 'unix_socket' => '',
+                'database' => 'reviewqa', 'timezone' => '+00:00',
+                'username' => 'water_'.$role, 'password' => 'disposable_'.$role.'_qa',
+            ])]);
+        }
+        $diagnostic = app(\App\Services\FinancialWriterCoverageDiagnostic::class);
+        try {
+            foreach (['close', 'runtime', 'review'] as $role) {
+                config(['database.financial_close_worker' => $role === 'close',
+                    'database.financial_review_worker' => $role === 'review']);
+                $db->setDefaultConnection('diagnostic_'.$role);
+                $report = $diagnostic->inspectConnectionPrivileges();
+                $this->assertSame($role, $report['observed_role']);
+                $this->assertTrue($report[$role]['accepted'], json_encode($report));
+                foreach (array_diff(['close', 'runtime', 'review'], [$role]) as $other) {
+                    $this->assertFalse($report[$other]['accepted']);
+                    $this->assertSame([$other.'_account_not_observed'], $report[$other]['issues']);
+                }
+            }
+            config(['database.financial_close_worker' => false, 'database.financial_review_worker' => false]);
+            $db->setDefaultConnection('diagnostic_close');
+            $report = $diagnostic->inspectConnectionPrivileges();
+            $this->assertFalse($report['runtime']['accepted']);
+            $this->assertSame(['runtime_identity_mismatch'], $report['runtime']['issues']);
+            config(['database.financial_close_worker' => true, 'database.financial_review_worker' => true]);
+            $report = $diagnostic->inspectConnectionPrivileges();
+            $this->assertSame('conflicting_worker_configuration', $report['observed_role']);
+            foreach (['close', 'runtime', 'review'] as $role) $this->assertFalse($report[$role]['accepted']);
+        } finally {
+            $db->setDefaultConnection($default);
+            foreach (['close', 'runtime', 'review'] as $role) $db->purge('diagnostic_'.$role);
+            config($previous);
+        }
+    }
 }
