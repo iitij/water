@@ -11,6 +11,7 @@ final class FinancialDatabasePreflight extends Command
 {
     protected $signature = 'financial:database-preflight
         {--runtime : Verify grants of the actual runtime write connection}
+        {--reader : Verify the independent read-only database identity}
         {--close-control : Verify that the operational identity cannot write close control tables}
         {--append-only : Verify that the runtime cannot mutate append-only financial evidence}
         {--guards : Verify database protection directly or through the configured read-only metadata routine}';
@@ -18,11 +19,28 @@ final class FinancialDatabasePreflight extends Command
 
     public function handle(RuntimeDatabasePrivileges $privileges): int
     {
-        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only')])) !== 1) {
-            $this->error('Select exactly one of --runtime, --guards, --close-control or --append-only.');
+        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('reader')])) !== 1) {
+            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control or --append-only.');
             return self::FAILURE;
         }
         try {
+            if ($this->option('reader')) {
+                $reader = config('database.financial_reader_identity');
+                if (! is_string($reader) || config('database.financial_close_worker') === true
+                    || config('database.financial_review_worker') === true) {
+                    $this->error('nonwriter_identity_unverified');
+                    return self::FAILURE;
+                }
+                $result = app(\App\Services\FinancialNonWriterPrivileges::class)->inspect($reader, [
+                    config('database.financial_runtime_identity'),
+                    config('database.financial_review_worker_identity'),
+                    config('database.financial_close_worker_identity'),
+                ]);
+                foreach ($result['issues'] as $issue) $this->error($issue);
+                if (! $result['accepted']) return self::FAILURE;
+                $this->info('Independent read-only grants accepted. Process and request routing isolation are not certified.');
+                return self::SUCCESS;
+            }
             if ($this->option('append-only')) {
                 $report = app(\App\Services\FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
                 if ($report['observed_role'] !== 'runtime') {
