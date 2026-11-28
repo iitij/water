@@ -40,8 +40,11 @@ final class FinancialWriteGate
      * completeness check, not a capability against arbitrary application code. */
     public static function recordRegistryWrite(array $context, string $uuid, string $hash, int $events): void
     {
-        if (self::currentContext() !== $context || $events < 1
-            || isset(self::$current['registry_writes'][$uuid])) {
+        if (self::currentContext() !== $context || $events < 1) {
+            throw new DomainException('financial_gate_registry_tracking_conflict');
+        }
+        if (self::$current['role'] !== 'runtime') return;
+        if (isset(self::$current['registry_writes'][$uuid])) {
             throw new DomainException('financial_gate_registry_tracking_conflict');
         }
         self::$current['registry_writes'][$uuid] = ['hash' => $hash, 'events' => $events];
