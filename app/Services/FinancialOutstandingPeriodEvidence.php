@@ -59,7 +59,64 @@ final class FinancialOutstandingPeriodEvidence
         return $base + ['transit' => $transit, 'custody' => $custody, 'liability' => $liability,
             'variance_exposure' => $variance,
             'recoverable_recognition' => $this->recoverableRecognition($custody, $variance),
+            'carry_source_inventory' => $this->carrySourceInventory($transit, $custody, $liability),
             'adjacent_carry' => $this->adjacentCarry($period, $transit, $custody, $held, $variance)];
+    }
+
+
+    /**
+     * Enumerate positive outstanding balances from registered cutoff sources.
+     * Source identities are typed: a subscriber or treasury account is not
+     * an actor ID. A cutoff date is not evidence of a contractual due date.
+     */
+    private function carrySourceInventory(array $transit, array $custody, array $liability): array
+    {
+        $base = ['recorded_sources_matched' => false, 'due_dates_verified' => false,
+            'carry_evidence_verified' => false, 'closure_authorized' => false,
+            'uncovered_sectors' => ['recoverable']];
+        foreach (['transit' => $transit, 'custody' => $custody, 'liability' => $liability] as $sector => $section) {
+            if ($section['recorded_rollforward_verified'] !== true) {
+                return $base + ['rows' => [], 'rows_hash' => null,
+                    'issues' => [['code' => 'carry_source_section_unverified', 'sector' => $sector]]];
+            }
+        }
+        $rows = $issues = [];
+        $hash = static fn (array $source): string => hash('sha256', json_encode($source, JSON_THROW_ON_ERROR));
+        $add = static function (string $sector, string $key, int $amount, array $identity, string $sourceHash)
+            use (&$rows, &$issues): void {
+            if ($amount === 0) return;
+            $id = $sector.':'.$key;
+            if ($amount < 0 || isset($rows[$id]) || min($identity) <= 0) {
+                throw new DomainException('carry_source_identity_or_amount_invalid');
+            }
+            $rows[$id] = ['row' => $id, 'amount_minor' => $amount, 'source_identity' => $identity,
+                'source_hash' => $sourceHash, 'due_on' => null, 'due_date_evidence_hash' => null];
+            $issues[] = ['code' => 'carry_due_date_source_missing', 'row' => $id];
+        };
+        foreach ($transit['rows'] as $row) {
+            $add('transit', (string) $row['transfer_id'], $row['closing_minor'],
+                ['sender_user_id' => $row['sender_id'], 'from_account_id' => $row['from_account_id'],
+                    'to_account_id' => $row['to_account_id']], $hash($row));
+        }
+        foreach ($custody['rows'] as $row) {
+            $add('custody', (string) $row['session_id'], $row['closing_minor'],
+                ['collector_user_id' => $row['collector_id']], $hash($row));
+        }
+        foreach ($liability['rows'] as $lot) {
+            $add('liability', 'lot-'.$lot['liability_id'], $lot['recorded_closing_unidentified_minor'],
+                ['treasury_account_id' => $lot['account_id']], $hash($lot));
+            foreach ($lot['owners'] as $owner) {
+                $add('liability', 'assignment-'.$owner['assignment_uuid'], $owner['recorded_closing_minor'],
+                    ['liability_id' => $lot['liability_id'], 'treasury_account_id' => $lot['account_id'],
+                        'subscriber_id' => $owner['subscriber_id']],
+                    $hash(['liability_id' => $lot['liability_id'], 'account_id' => $lot['account_id'], 'owner' => $owner]));
+            }
+        }
+        ksort($rows, SORT_STRING);
+        usort($issues, static fn (array $a, array $b): int => strcmp($a['row'], $b['row']));
+        $rows = array_values($rows);
+        $base['recorded_sources_matched'] = true;
+        return $base + ['rows' => $rows, 'rows_hash' => $hash($rows), 'issues' => $issues];
     }
 
     /** Recovery writers record actual cash and loss decisions only. A proposal,
