@@ -27,6 +27,10 @@ final class RuntimeDatabasePrivileges
             $result['accepted'] = false;
             $result['issues'][] = 'runtime_active_roles_unverified';
         }
+        if ($pdo->query('SELECT @@SESSION.time_zone')->fetchColumn() !== '+00:00') {
+            $result['accepted'] = false;
+            $result['issues'][] = 'runtime_utc_session_required';
+        }
         if (! app(FinancialConnectionIntegrity::class)->active()) {
             $result['accepted'] = false;
             $result['issues'][] = 'runtime_connection_constraints_disabled';
