@@ -72,8 +72,11 @@ final class FinancialReviewWriterPrivileges
             $rights = array_map('trim', explode(',', $parts[1]));
             $scope = $parts[2];
             if ($rights === ['USAGE'] && $scope === '*.*') continue;
-            if ($scope === $schema && $rights === ['SELECT']) { $read = true; continue; }
-            if ($scope === $schema && $rights === ['LOCK TABLES']) { $lock = true; continue; }
+            if ($scope === $schema && array_diff($rights, ['SELECT', 'LOCK TABLES']) === []) {
+                $read = $read || in_array('SELECT', $rights, true);
+                $lock = $lock || in_array('LOCK TABLES', $rights, true);
+                continue;
+            }
             $table = str_starts_with($scope, $prefix) ? trim(substr($scope, strlen($prefix)), chr(96)) : '';
             if ($rights === ['INSERT'] && in_array($table, self::DOCUMENTS, true)) {
                 $insert[$table] = true;
