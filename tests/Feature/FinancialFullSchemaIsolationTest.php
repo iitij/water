@@ -132,6 +132,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 new DateTimeImmutable('2026-11-25T08:30:00Z'), function (array $context): void {
                     $this->assertSame(10, $context['epoch']);
                 });
+            $deny('UPDATE tariff_catalog_locks SET marker = marker WHERE id = 1');
             $invoiceWriter = app(\App\Services\GatedInvoiceTransferWriter::class);
             $receiptWriter = app(\App\Services\GatedCashReceiptWriter::class);
             $invoiceUuid = '66666666-6666-4666-8666-666666666666';

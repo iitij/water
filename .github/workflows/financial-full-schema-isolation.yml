@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - 'app/Services/Financial*'
+      - 'app/Models/Tariff.php'
       - 'app/Services/RuntimeDatabasePrivileges.php'
       - 'database/migrations/**'
       - 'tests/Feature/FinancialFullSchemaIsolationTest.php'
