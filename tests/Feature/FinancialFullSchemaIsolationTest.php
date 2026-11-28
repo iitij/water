@@ -412,6 +412,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($openTo()['registry_created']);
             $fromId = (int) $from['account']['id'];
             $toId = (int) $to['account']['id'];
+            // An otherwise valid new source row without a registered
+            // operation must not survive the runtime gate's commit.
+            $unregistered = (array) DB::table('treasury_accounts')->where('id', $fromId)->sole();
+            unset($unregistered['id']);
+            $unregistered['code'] = 'QA-UNREGISTERED';
+            $unregistered['opening_reference'] = 'QA-UNREGISTERED-OPEN';
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($unregistered): void {
+                        DB::table('treasury_accounts')->insert($unregistered);
+                        $this->assertDatabaseHas('treasury_accounts', ['code' => 'QA-UNREGISTERED']);
+                    });
+                $this->fail('Unregistered treasury source survived gate commit.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-UNREGISTERED']);
+            $this->assertDatabaseCount('treasury_accounts', 2);
+            $this->assertDatabaseCount('financial_posting_operations', 4);
+            $this->assertDatabaseCount('financial_posting_events', 4);
+            $this->assertSame(0, DB::transactionLevel());
+
             $fund = fn () => $treasury->fund($collector, $actor, $fromId, '10.25',
                 'QA-FULL-FUND', 'Independent synthetic physical funding receipt',
                 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', $postingNow);
