@@ -21,6 +21,10 @@ final class ProspectiveCashReceiptEntry
 {
     public function enabled(): bool
     {
+        if (config('database.financial_http_write_worker') === true) {
+            abort_unless(app()->environment(['testing', 'staging']), 503);
+            return true; // A dedicated writer never falls back to legacy collection.
+        }
         if (config('financial_candidate.cash_receipts') !== true
             && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) return false;
         abort_unless(app()->environment(['testing', 'staging']), 503, 'مسار التحصيل التجريبي غير متاح في الإنتاج.');
