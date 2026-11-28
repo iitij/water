@@ -140,6 +140,10 @@ final class FinancialCloseEvidenceDiagnostic
             $accountMovements, $outstanding, $physicalMovements, $heldMovements, $subscriberCutoff) : null;
         if ($candidateRows !== null && ! $candidateRows['matched']) $blockers[] = 'candidate_snapshot_rows_unmatched';
         $recoverable = $ended ? $outstanding['recoverable_recognition'] : null;
+        $recoverableDocuments = $ended ? $outstanding['recoverable_document_evidence'] : null;
+        if ($recoverableDocuments !== null && ! $recoverableDocuments['recorded_documents_matched']) {
+            $blockers[] = 'recoverable_documents_unmatched';
+        }
         if ($recoverable !== null && ! $recoverable['recoverable_balance_verified']) $blockers[] = 'recoverable_recognition_unverified';
         $carryTerms = $ended ? app(FinancialCarryTermsEvidence::class)->inspect($periodId, $outstanding['carry_source_inventory']) : null;
         if ($carryTerms !== null && ! $carryTerms['recorded_documents_matched']) {
@@ -165,7 +169,7 @@ final class FinancialCloseEvidenceDiagnostic
         sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
-        $readiness = ['format_version' => 10, 'scope' => 'water', 'period_id' => $periodId,
+        $readiness = ['format_version' => 11, 'scope' => 'water', 'period_id' => $periodId,
             'stored_carry_terms_hash' => $storedTerms === null ? null : hash('sha256', json_encode($storedTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_evidence_hash' => $carryTerms === null ? null : hash('sha256', json_encode($carryTerms, JSON_THROW_ON_ERROR)),
             'carry_terms_recorded_matched' => $carryTerms['recorded_documents_matched'] ?? false,
@@ -176,6 +180,7 @@ final class FinancialCloseEvidenceDiagnostic
             'predecessor_evidence_hash' => $predecessor === null ? null : hash('sha256', json_encode($predecessor, JSON_THROW_ON_ERROR)),
             'predecessor_journal_verified' => $predecessor['predecessor_journal_verified'] ?? false,
             'predecessor_opening_rows_matched' => $predecessorOpenings['matched'] ?? false,
+            'recoverable_documents_hash' => $recoverableDocuments === null ? null : hash('sha256', json_encode($recoverableDocuments, JSON_THROW_ON_ERROR)),
             'recoverable_recognition_hash' => $recoverable === null ? null : hash('sha256', json_encode($recoverable, JSON_THROW_ON_ERROR)),
             'predecessor_opening_rows_hash' => $predecessorOpenings === null ? null : hash('sha256', json_encode($predecessorOpenings, JSON_THROW_ON_ERROR)),
             'adjacent_carry_evidence_hash' => $outstanding === null ? null : hash('sha256', json_encode($outstanding['adjacent_carry'], JSON_THROW_ON_ERROR)),
