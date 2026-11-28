@@ -13,6 +13,7 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        $middleware->prepend(\App\Http\Middleware\FinancialFrontReadBoundary::class);
         // يسجل جميع طلبات الـ API وزمن الاستجابة وأي أخطاء بين التطبيق والخادم
         $middleware->api(prepend: [
             \App\Http\Middleware\LogApiRequests::class,
