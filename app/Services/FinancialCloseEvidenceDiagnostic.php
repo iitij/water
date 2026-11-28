@@ -103,6 +103,7 @@ final class FinancialCloseEvidenceDiagnostic
         if (! $writerCoverage['listed_direct_writer_guards_active']) $blockers[] = 'direct_writer_guard_inventory_unverified';
         if (! $writerCoverage['runtime_grant_allowlist_accepted']) $blockers[] = 'runtime_grant_allowlist_unverified';
         if (! $writerCoverage['runtime_close_control_write_isolated']) $blockers[] = 'runtime_close_control_write_isolation_unverified';
+        if (! $writerCoverage['runtime_review_document_write_isolated']) $blockers[] = 'runtime_review_document_write_isolation_unverified';
         if (! $ended) $blockers[] = 'period_not_ended';
         if (! $source['scanned_sources_match']) $blockers[] = 'document_registry_mismatch';
         if (! $movement['recorded_movements_verified']) $blockers[] = 'period_movements_unmatched';
