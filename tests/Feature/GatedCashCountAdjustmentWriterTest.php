@@ -10480,7 +10480,9 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         unset($manifest['manifest_hash']);
         $this->assertSame(hash('sha256', json_encode($manifest, JSON_THROW_ON_ERROR)), $hash);
         $readiness = $report['readiness_inventory'];
-        $this->assertSame(11, $readiness['format_version']);
+        $this->assertSame(12, $readiness['format_version']);
+        $this->assertSame(hash('sha256', json_encode($report['combined_carry_evidence'], JSON_THROW_ON_ERROR)),
+            $readiness['combined_carry_evidence_hash']);
         $carryTermsEvidence = $report['carry_terms_evidence'];
         $this->assertTrue($carryTermsEvidence['recorded_documents_matched'], json_encode($carryTermsEvidence));
         $this->assertTrue($readiness['carry_terms_recorded_matched']);
@@ -15819,5 +15821,53 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertFalse($opening['independent_opening_verified']);
         $predecessor['rows'][$key]['closing'] = '81';
         $this->assertFalse($openingCheck->inspect($predecessor, $accounts, $decSource, $physical, $held, $subscriberProof)['matched']);
+
+        $combined = app(\App\Services\FinancialCombinedCarryEvidence::class);
+        // The focused scenario contains only the outstanding debt; other
+        // carry-sector terms are tested in the full seven-sector scenario.
+        $emptyInventory = ['recorded_sources_matched' => true, 'rows' => []];
+        $emptyTerms = ['recorded_documents_matched' => true, 'candidate_carries' => []];
+        $carry = $combined->inspect($emptyInventory, $emptyTerms, $nov);
+        $this->assertTrue($carry['amount_inventory']['recorded_sources_matched']);
+        $this->assertTrue($carry['term_inventory']['recorded_documents_matched']);
+        $this->assertFalse($carry['closure_authorized']);
+        $this->assertFalse($carry['recoverable_entitlement_verified']);
+        $saved = $carry['term_inventory']['candidate_carries'][0];
+        $this->assertSame(80, $saved['amount']);
+        $this->assertSame((int) $collector->id, $saved['owner']);
+        $this->assertSame('2026-12-03', $saved['due_on']);
+        $this->assertSame($novDebt['source_hash'], $saved['evidence_hash']);
+        $this->assertSame($key, $carry['amount_inventory']['rows'][0]['row']);
+        $this->assertSame((int) $collector->id, $carry['amount_inventory']['rows'][0]['source_identity']['debtor_user_id']);
+        $persistedCarry = ['id' => $saved['id'], 'row' => $key, 'amount' => (string) $saved['amount'],
+            'owner' => $saved['owner'], 'due_on' => $saved['due_on'], 'evidence_hash' => $saved['evidence_hash']];
+        $state['closure']['snapshot']['carries'] = [$persistedCarry];
+        $this->assertTrue($comparison->inspectCarries($state, $carry['amount_inventory'])['recorded_amounts_matched']);
+        $this->assertTrue($comparison->inspectCarryTerms($state, $carry['term_inventory'])['recorded_terms_matched']);
+        foreach (['owner' => (int) $reviewer->id, 'due_on' => '2026-12-04', 'evidence_hash' => str_repeat('d', 64)] as $field => $value) {
+            $wrong = $state;
+            $wrong['closure']['snapshot']['carries'][0][$field] = $value;
+            $this->assertFalse($comparison->inspectCarryTerms($wrong, $carry['term_inventory'])['recorded_terms_matched']);
+        }
+        $wrong = $state;
+        $wrong['closure']['snapshot']['carries'][0]['amount'] = '81';
+        $this->assertFalse($comparison->inspectCarries($wrong, $carry['amount_inventory'])['recorded_amounts_matched']);
+        $settled = $combined->inspect($emptyInventory, $emptyTerms, $dec);
+        $this->assertSame([], $settled['amount_inventory']['rows']);
+        $this->assertSame([], $settled['term_inventory']['candidate_carries']);
+        $overdue = $nov;
+        $overdue['rows'][0]['overdue_at_cutoff'] = true;
+        $blocked = $combined->inspect($emptyInventory, $emptyTerms, $overdue);
+        $this->assertTrue($blocked['amount_inventory']['recorded_sources_matched']);
+        $this->assertSame(80, $blocked['amount_inventory']['rows'][0]['amount_minor']);
+        $this->assertFalse($blocked['term_inventory']['recorded_documents_matched']);
+        $this->assertSame([], $blocked['term_inventory']['candidate_carries']);
+        $this->assertSame([['code' => 'recoverable_carry_overdue_requires_disposition', 'row' => $key,
+            'due_on' => '2026-12-03']], $blocked['term_inventory']['issues']);
+        $unverified = $nov;
+        $unverified['recorded_documents_matched'] = false;
+        $blocked = $combined->inspect($emptyInventory, $emptyTerms, $unverified);
+        $this->assertFalse($blocked['amount_inventory']['recorded_sources_matched']);
+        $this->assertFalse($blocked['term_inventory']['recorded_documents_matched']);
     }
 }
