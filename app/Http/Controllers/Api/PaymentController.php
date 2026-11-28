@@ -461,6 +461,10 @@ class PaymentController extends ApiController
     /** Explicitly restricted candidate; never activate in a production environment. */
     private function prospectiveVoidApi(): bool
     {
+        if (config('database.financial_http_write_worker') === true) {
+            abort_unless(app()->environment(['testing', 'staging']), 503);
+            return true;
+        }
         if (config('financial_candidate.void_api') !== true
             && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) return false;
         abort_unless(app()->environment(['testing', 'staging']), 503, 'مسار الاختبار المالي غير متاح في الإنتاج.');
