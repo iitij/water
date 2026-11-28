@@ -94,18 +94,28 @@ final class FinancialClosePrivilegeIntent
                 || ($action === 'approve' && $command['snapshot_hash'] !== ($state['attempt']['prepared']['hash'] ?? null)))) {
                 throw new DomainException('close_privilege_intent_attempt_mismatch');
             }
+            // The manifest covers source inventories; bind the exact assembled
+            // snapshot as well, including balances and carry terms. This remains
+            // diagnostic evidence, not authority to freeze or close.
+            $candidate = app(FinancialCloseSnapshotCandidate::class)->inspect($report);
+            if (($candidate['recorded_snapshot_matched'] ?? false) !== true
+                || ! is_string($candidate['candidate_hash'] ?? null)
+                || ! preg_match('/\\A[0-9a-f]{64}\\z/', $candidate['candidate_hash'])) {
+                throw new DomainException('close_privilege_intent_snapshot_unverified');
+            }
             $intent = ['scope' => 'water', 'period_id' => $periodId, 'month' => $period->month,
                 'action' => $action, 'actor' => (int) $actor->id, 'command' => $command,
                 'period_state' => $inventory['period_state'], 'period_version' => $inventory['period_version'],
                 'fence_epoch' => $inventory['fence_epoch'], 'active_freeze_uuid' => $inventory['active_freeze_uuid'],
                 'journal_hash' => $previousHash, 'manifest_hash' => $inventory['cutoff_manifest_hash'],
                 'readiness_hash' => $inventory['inventory_hash'],
+                'candidate_snapshot_hash' => $candidate['candidate_hash'],
                 'writer_identities' => $this->configuredIdentities()];
             $pdo = $identity[1];
             $context = ['deployment' => $deployment, 'revision' => $revision,
                 'database' => (string) $pdo->query('SELECT DATABASE()')->fetchColumn(),
                 'server_uuid' => (string) $pdo->query('SELECT @@GLOBAL.server_uuid')->fetchColumn(),
-                'close_intent_hash' => hash('sha256', "water.financial.close-intent.v2\n".
+                'close_intent_hash' => hash('sha256', "water.financial.close-intent.v3\n".
                     json_encode($intent, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR))];
             $boundary->assertLocked($identity);
             $result = $callback($context);
