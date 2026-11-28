@@ -10416,6 +10416,44 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         }
         $this->assertSame(['allocation' => 320, 'bank' => 10000, 'cash' => 9785, 'custody' => 60,
             'liability' => 5, 'subscriber' => 310, 'transit' => 400], $totals);
+        $carryInventory = $outstanding['carry_source_inventory'];
+        $this->assertTrue($carryInventory['recorded_sources_matched']);
+        $this->assertFalse($carryInventory['due_dates_verified']);
+        $this->assertFalse($carryInventory['carry_evidence_verified']);
+        $this->assertFalse($carryInventory['closure_authorized']);
+        $this->assertSame(['recoverable'], $carryInventory['uncovered_sectors']);
+        $this->assertSame(hash('sha256', json_encode($carryInventory['rows'], JSON_THROW_ON_ERROR)), $carryInventory['rows_hash']);
+        $carryTotals = [];
+        $expectedCarryRows = [];
+        foreach ($candidate['rows'] as $item) {
+            if (in_array($item['sector'], ['custody', 'liability', 'transit'], true) && $item['closing'] > 0) {
+                $expectedCarryRows[$item['sector'].':'.$item['key']] = [$item['closing'], $item['source_hash']];
+            }
+        }
+        $actualCarryRows = [];
+        foreach ($carryInventory['rows'] as $item) {
+            $sector = explode(':', $item['row'], 2)[0];
+            $carryTotals[$sector] = ($carryTotals[$sector] ?? 0) + $item['amount_minor'];
+            $actualCarryRows[$item['row']] = [$item['amount_minor'], $item['source_hash']];
+            $this->assertNull($item['due_on']);
+            $this->assertNull($item['due_date_evidence_hash']);
+            $this->assertGreaterThan(0, min($item['source_identity']));
+            if ($sector === 'custody') {
+                $this->assertSame(['collector_user_id' => (int) $collector->id], $item['source_identity']);
+            } elseif ($sector === 'transit') {
+                $this->assertSame((int) $sender->id, $item['source_identity']['sender_user_id']);
+                $this->assertArrayHasKey('from_account_id', $item['source_identity']);
+                $this->assertArrayHasKey('to_account_id', $item['source_identity']);
+            } else {
+                $this->assertArrayHasKey('treasury_account_id', $item['source_identity']);
+                $this->assertArrayNotHasKey('sender_user_id', $item['source_identity']);
+            }
+        }
+        $this->assertSame($expectedCarryRows, $actualCarryRows);
+        $this->assertSame(['custody' => 60, 'liability' => 5, 'transit' => 400], $carryTotals);
+        $this->assertSame(array_keys($expectedCarryRows), array_column($carryInventory['issues'], 'row'));
+        $this->assertSame(['carry_due_date_source_missing'], array_values(array_unique(array_column($carryInventory['issues'], 'code'))));
+        $this->assertContains('carry_source_evidence_unverified', $report['blockers']);
         $bad = $report['subscriber_period_evidence'];
         $bad['rows'][0]['allocated_minor']++;
         $failed = app(\App\Services\FinancialCloseCandidateRows::class)->inspect($report['cutoff_account_movements'],
