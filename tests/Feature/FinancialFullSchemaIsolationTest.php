@@ -113,6 +113,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
                     }
                     $deny('DELETE FROM transactions WHERE 1 = 0');
+                    $deny('DELETE FROM treasury_accounts WHERE 1 = 0');
                 }
                 $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
                 if ($role !== 'close') {
