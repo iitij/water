@@ -57,7 +57,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 1]);
         $device = \App\Models\Device::create(['device_uuid' => 'qa-full-schema-front',
             'user_id' => $actor->id, 'last_seen_at' => $postingNow]);
-        $token = $actor->createToken('qa-front-activity')->accessToken;
+        $issued = $actor->createToken('qa-front-activity');
+        $token = $issued->accessToken;
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
@@ -127,6 +128,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ->update(['last_seen_at' => '2026-11-25 09:00:00', 'updated_at' => '2026-11-25 09:00:00']));
             $this->assertSame(1, DB::table('personal_access_tokens')->where('id', $token->id)
                 ->update(['last_used_at' => '2026-11-25 09:00:00', 'updated_at' => '2026-11-25 09:00:00']));
+            // Exercise the actual API middleware and Sanctum, not merely
+            // a hand-written timestamp UPDATE. The reader cannot elevate.
+            $this->getJson('/api/me', ['Authorization' => 'Bearer '.$issued->plainTextToken,
+                'X-Device-Id' => $device->device_uuid])->assertOk()->assertJsonPath('user.id', $actor->id);
+            $this->assertDatabaseHas('devices', ['id' => $device->id,
+                'last_seen_at' => '2026-11-25 08:30:00', 'revoked_at' => null]);
+            $this->assertDatabaseHas('personal_access_tokens', ['id' => $token->id,
+                'last_used_at' => '2026-11-25 08:30:00']);
+            app('auth')->forgetGuards();
             $deny('UPDATE devices SET revoked_at = NULL WHERE 1 = 0');
             $deny('UPDATE devices SET user_id = user_id WHERE 1 = 0');
             $deny('UPDATE personal_access_tokens SET abilities = abilities WHERE 1 = 0');
