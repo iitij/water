@@ -12,7 +12,8 @@ use DateTimeZone;
 use DomainException;
 use Illuminate\Support\Facades\DB;
 
-/** Bounded staging writer for transit terms only.
+/** Bounded staging writer for transit and variance-free physical custody terms.
+ * The original class name and transit entry point are retained for compatibility.
  * Document reference/digest is an attestation, not independent validation
  * of an external document. Never grants close authority.
  */
@@ -23,10 +24,20 @@ final class FinancialTransitCarryTermsWriter
 
     public function propose(User $actor, int $transferId, string $dueOn, string $reference, string $documentHash): array
     {
+        return $this->proposeFor($actor, 'transit', $transferId, $dueOn, $reference, $documentHash);
+    }
+
+    public function proposeCustody(User $actor, int $sessionId, string $dueOn, string $reference, string $documentHash): array
+    {
+        return $this->proposeFor($actor, 'custody', $sessionId, $dueOn, $reference, $documentHash);
+    }
+
+    private function proposeFor(User $actor, string $sector, int $sourceId, string $dueOn, string $reference, string $documentHash): array
+    {
         return $this->execute($actor, function (User $actor, array $context, DateTimeImmutable $now, object $period)
-            use ($transferId, $dueOn, $reference, $documentHash): array {
-            $row = $this->sources->prospectiveTransitCarry($transferId, $now);
-            $owner = User::query()->lockForUpdate()->findOrFail($row['source_identity']['sender_user_id']);
+            use ($sector, $sourceId, $dueOn, $reference, $documentHash): array {
+            $row = $this->source($sector, $sourceId, $now);
+            $owner = User::query()->lockForUpdate()->findOrFail($this->responsibleUser($row));
             if ($owner->isDisabled()) throw new DomainException('carry_terms_responsible_user_disabled');
             $proposal = $this->policy->proposal($row, (int) $owner->id, $dueOn, $reference,
                 $documentHash, (int) $actor->id, $context['effective_on']);
@@ -60,11 +71,11 @@ final class FinancialTransitCarryTermsWriter
                 throw new DomainException('carry_terms_proposal_missing_or_changed');
             }
             $proposal = $this->decode($stored);
-            if (! preg_match('/\Atransit:([1-9][0-9]*)\z/', $proposal['row'], $match)) {
-                throw new DomainException('carry_terms_transit_only');
+            if (! preg_match('/\A(transit|custody):([1-9][0-9]*)\z/', $proposal['row'], $match)) {
+                throw new DomainException('carry_terms_unsupported_source');
             }
-            $row = $this->sources->prospectiveTransitCarry(SignedMinor::parseUnsigned($match[1]), $now);
-            if ($proposal['responsible_user_id'] !== $row['source_identity']['sender_user_id']) {
+            $row = $this->source($match[1], SignedMinor::parseUnsigned($match[2]), $now);
+            if ($proposal['responsible_user_id'] !== $this->responsibleUser($row)) {
                 throw new DomainException('carry_terms_source_changed');
             }
             $owner = User::query()->lockForUpdate()->findOrFail($proposal['responsible_user_id']);
@@ -88,6 +99,24 @@ final class FinancialTransitCarryTermsWriter
             ]);
             return ['created' => true, 'review_id' => (int) $id, 'closure_authorized' => false];
         });
+    }
+
+    private function source(string $sector, int $id, DateTimeImmutable $now): array
+    {
+        return match ($sector) {
+            'transit' => $this->sources->prospectiveTransitCarry($id, $now),
+            'custody' => $this->sources->prospectiveCustodyCarry($id, $now),
+            default => throw new DomainException('carry_terms_unsupported_source'),
+        };
+    }
+
+    private function responsibleUser(array $row): int
+    {
+        return match (explode(':', $row['row'], 2)[0]) {
+            'transit' => $row['source_identity']['sender_user_id'],
+            'custody' => $row['source_identity']['collector_user_id'],
+            default => throw new DomainException('carry_terms_unsupported_source'),
+        };
     }
 
     private function execute(User $actor, callable $action): array
