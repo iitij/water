@@ -201,13 +201,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(12025, $register->inspect($receiver, $toId)['provisional_recorded_balance_minor']);
             $this->assertDatabaseCount('financial_posting_operations', 7);
             $this->assertDatabaseCount('financial_posting_events', 7);
+            $sessions = app(\App\Services\CashSessionService::class);
+            $session = $sessions->close($funded['session'], '10.25', 'Synthetic physical count', $collector);
+            $this->assertSame('10.25', $session->expected_amount);
+            $this->assertSame('0.00', $session->variance_amount);
+            try {
+                $sessions->decide($session, true, $collector);
+                $this->fail('Collector approved own count.');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
+                $this->assertSame(403, $error->getStatusCode());
+            }
+            $session = $sessions->decide($session, true, $receiver);
+            $this->assertTrue($session->isApproved());
+            $this->assertSame((int) $receiver->id, (int) $session->approved_by);
+            $handover = app(\App\Services\GatedCashHandoverWriter::class);
+            $deliver = fn () => $handover->receive($actor, (int) $session->id, $fromId, '10.25',
+                'QA-FULL-HANDOVER', '2026-11-25', 'Independent synthetic custody receipt',
+                '99999999-9999-4999-8999-999999999999', $postingNow);
+            $this->assertTrue($deliver()['registry_created']);
+            $this->assertFalse($deliver()['registry_created']);
+            $this->assertDatabaseCount('cash_handovers', 1);
+            $this->assertDatabaseCount('treasury_postings', 4);
+            $this->assertSame(8025, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
             $pending = $transfer->dispatch($actor, array_replace($out, ['amount' => '5.00',
                 'reference' => 'QA-FULL-PENDING']), 'ffffffff-ffff-4fff-8fff-ffffffffffff', $postingNow);
             $this->assertTrue($pending['registry_created']);
             $pendingId = (int) $pending['transfer']['id'];
-            $this->assertSame(6500, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
-            $this->assertDatabaseCount('financial_posting_operations', 8);
-            $this->assertDatabaseCount('financial_posting_events', 8);
+            $this->assertSame(7525, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $this->assertDatabaseCount('financial_posting_operations', 9);
+            $this->assertDatabaseCount('financial_posting_events', 9);
             $periodId = (int) DB::table('financial_periods')->sole()->id;
             $terms = app(\App\Services\FinancialTransitCarryTermsWriter::class);
             $this->actingAs($actor, 'sanctum');
@@ -248,8 +270,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
             $this->assertDatabaseCount('financial_carry_reviews', 1);
-            $this->assertDatabaseCount('financial_posting_operations', 8);
-            $this->assertDatabaseCount('financial_posting_events', 8);
+            $this->assertDatabaseCount('financial_posting_operations', 9);
+            $this->assertDatabaseCount('financial_posting_events', 9);
             $use('close');
             $this->assertDatabaseHas('financial_carry_terms', ['id' => $proposal['proposal_id'],
                 'source_key' => 'transit:'.$pendingId, 'amount_minor' => 500, 'responsible_user_id' => $actor->id,
@@ -259,17 +281,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->travelTo(\Carbon\Carbon::instance($now));
             $outstanding = DB::transaction(fn () => app(\App\Services\FinancialOutstandingPeriodEvidence::class)->inspect($periodId));
             $this->assertTrue($outstanding['transit']['recorded_rollforward_verified'], json_encode($outstanding['transit']));
-            $this->assertSame(500, $outstanding['transit']['closing_minor']);
+            $this->assertSame(500, $outstanding['transit']['recorded_closing_minor']);
             $row = collect($outstanding['transit']['rows'])->firstWhere('transfer_id', $pendingId);
             $this->assertNotNull($row);
             $doc = DB::table('financial_carry_terms')->where('id', $proposal['proposal_id'])->sole();
             $payload = json_decode($doc->proposal_json, true, 512, JSON_THROW_ON_ERROR);
             $this->assertSame(hash('sha256', json_encode($row, JSON_THROW_ON_ERROR)), $payload['source_hash']);
+            $this->assertTrue($outstanding['custody']['recorded_rollforward_verified'], json_encode($outstanding['custody']));
+            $this->assertSame(0, $outstanding['custody']['recorded_closing_minor']);
+            $custodyRow = collect($outstanding['custody']['rows'])->firstWhere('session_id', (int) $session->id);
+            $this->assertNotNull($custodyRow);
+            $this->assertSame(1025, $custodyRow['recognized_counted_minor']);
+            $this->assertSame(1025, $custodyRow['received_minor']);
+            $this->assertSame(0, $custodyRow['closing_minor']);
+            $this->assertTrue($outstanding['carry_source_inventory']['recorded_sources_matched'], json_encode($outstanding['carry_source_inventory']));
+            $termsEvidence = DB::transaction(fn () => app(\App\Services\FinancialCarryTermsEvidence::class)
+                ->inspect($periodId, $outstanding['carry_source_inventory']));
+            $this->assertTrue($termsEvidence['recorded_documents_matched'], json_encode($termsEvidence));
+            $this->assertCount(1, $termsEvidence['candidate_carries']);
+            $this->assertSame(500, $termsEvidence['candidate_carries'][0]['amount']);
+            $this->assertFalse($termsEvidence['closure_authorized']);
             $this->assertFalse($outstanding['closure_authorized']);
             $coverage = DB::transaction(fn () => app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($periodId));
             $this->assertTrue($coverage['scanned_sources_match'], json_encode($coverage));
-            $this->assertSame(8, $coverage['matched_legs']);
-            $this->assertSame(8, $coverage['registry_events']);
+            $this->assertSame(9, $coverage['matched_legs']);
+            $this->assertSame(9, $coverage['registry_events']);
             $this->assertSame('FROZEN', $coordinator->execute('water', '2026-11', 'freeze', 1, $freeze, $now)['current_state']);
             $use('runtime');
             try {
@@ -286,8 +322,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $uuid, 'snapshot_hash' => $prepared['result']['attempt']['prepared']['hash']];
             $this->assertSame('CLOSED', $coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['current_state']);
             $this->assertTrue($coordinator->execute('water', '2026-11', 'approve', 3, $approve, $now)['replayed']);
-            $this->assertDatabaseCount('financial_posting_operations', 8);
-            $this->assertDatabaseCount('financial_posting_events', 8);
+            $this->assertDatabaseCount('financial_posting_operations', 9);
+            $this->assertDatabaseCount('financial_posting_events', 9);
             $this->assertDatabaseCount('financial_close_commands', 3);
             $this->assertDatabaseCount('financial_period_closures', 1);
             $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'CLOSED', 'version' => 3]);
