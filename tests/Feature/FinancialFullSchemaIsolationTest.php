@@ -79,7 +79,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 DB::unprepared($sql);
                 $this->fail('Prohibited DML accepted: '.$sql);
             } catch (QueryException $error) {
-                $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142, 1143]);
+                $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142, 1143], $sql);
             }
         };
         $now = new DateTimeImmutable('2026-12-01T00:00:00+03:00');
@@ -99,6 +99,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertMatchesRegularExpression('/\A[A-Za-z0-9_]+\z/', $name);
                 $column = DB::selectOne('SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION LIMIT 1', [$name])->COLUMN_NAME;
                 $this->assertMatchesRegularExpression('/\A[A-Za-z0-9_]+\z/', $column);
+                $name = chr(96).$name.chr(96);
+                $column = chr(96).$column.chr(96);
                 $deny("INSERT INTO {$name} ({$column}) SELECT {$column} FROM {$name} WHERE 1 = 0");
                 $deny("UPDATE {$name} SET {$column} = {$column} WHERE 1 = 0");
                 $deny("DELETE FROM {$name} WHERE 1 = 0");
