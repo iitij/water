@@ -141,6 +141,10 @@ final class FinancialCloseEvidenceDiagnostic
         if ($candidateRows !== null && ! $candidateRows['matched']) $blockers[] = 'candidate_snapshot_rows_unmatched';
         $recoverable = $ended ? $outstanding['recoverable_recognition'] : null;
         if ($recoverable !== null && ! $recoverable['recoverable_balance_verified']) $blockers[] = 'recoverable_recognition_unverified';
+        $carryTerms = $ended ? app(FinancialCarryTermsEvidence::class)->inspect($periodId, $outstanding['carry_source_inventory']) : null;
+        if ($carryTerms !== null && ! $carryTerms['recorded_documents_matched']) {
+            $blockers[] = 'carry_terms_documents_unmatched';
+        }
         $manifest = $ended ? $this->cutoffManifest($period, $cashEvidence,
             $settlement['bank_period_evidence'], $subscriberCutoff, $outstanding, $claims, $source, $movement, $accountMovements, $heldMovements, $physicalMovements, $settlement) : null;
         $snapshotComparison = $ended && $journalState !== null
@@ -156,7 +160,9 @@ final class FinancialCloseEvidenceDiagnostic
         sort($blockers, SORT_STRING);
         // Keep operational readiness separate from the financial cutoff fingerprint.
         // This inventory is diagnostic, including when its blockers are nonempty.
-        $readiness = ['format_version' => 9, 'scope' => 'water', 'period_id' => $periodId,
+        $readiness = ['format_version' => 10, 'scope' => 'water', 'period_id' => $periodId,
+            'carry_terms_evidence_hash' => $carryTerms === null ? null : hash('sha256', json_encode($carryTerms, JSON_THROW_ON_ERROR)),
+            'carry_terms_recorded_matched' => $carryTerms['recorded_documents_matched'] ?? false,
             'carry_source_inventory_hash' => $outstanding === null ? null : hash('sha256', json_encode($outstanding['carry_source_inventory'], JSON_THROW_ON_ERROR)),
             'stored_carry_comparison_hash' => $carryComparison === null ? null : hash('sha256', json_encode($carryComparison, JSON_THROW_ON_ERROR)),
             'stored_snapshot_comparison_hash' => $snapshotComparison === null ? null : hash('sha256', json_encode($snapshotComparison, JSON_THROW_ON_ERROR)),
@@ -187,6 +193,7 @@ final class FinancialCloseEvidenceDiagnostic
             'candidate_snapshot_rows' => $candidateRows,
             'stored_snapshot_comparison' => $snapshotComparison,
             'stored_carry_comparison' => $carryComparison,
+            'carry_terms_evidence' => $carryTerms,
             'cutoff_account_movements' => $accountMovements, 'cutoff_held_movements' => $heldMovements, 'cutoff_physical_movements' => $physicalMovements, 'cutoff_evidence_manifest' => $manifest, 'readiness_inventory' => $readiness, 'blockers' => $blockers, 'source_coverage_verified' => false,
             'period_end_balances_verified' => false, 'closure_authorized' => false];
     }
