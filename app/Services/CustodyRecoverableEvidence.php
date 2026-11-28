@@ -109,11 +109,20 @@ final class CustodyRecoverableEvidence
                 'collector_id' => $row['collector_id'], 'proposed_by' => (int) $r->proposed_by,
                 'approved_by' => (int) $r->approved_by, 'evidence_hash' => $item['posting_hash']];
             if ($i < count($priorItems)) {
-                if ($at > $proposedAt) throw new DomainException('recoverable_prior_recovery_changed');
+                // The document stores seconds, but the posting registry stores
+                // microseconds. Its exact, independently reconstructed prefix
+                // binds prior recoveries even within the recorded proposal second.
+                if ($at >= $proposedAt->modify('+1 second')) {
+                    throw new DomainException('recoverable_prior_recovery_changed');
+                }
                 $priorTotal = SignedMinor::add($priorTotal, $item['recovered_minor']);
                 $before[] = $event;
             } else {
-                if ($at <= $approvedAt) throw new DomainException('recoverable_settlement_order_unverified');
+                // A recovery outside the explicit prefix must be strictly
+                // after the entire approval second; do not guess its order.
+                if ($at < $approvedAt->modify('+1 second')) {
+                    throw new DomainException('recoverable_settlement_order_unverified');
+                }
                 $after[] = $event;
             }
         }
@@ -130,7 +139,7 @@ final class CustodyRecoverableEvidence
         if ($loss !== null) {
             $decision = DB::table('audit_events')->where('id', $loss['decision_id'])->lockForUpdate()->sole();
             $data = json_decode($decision->after, true, 512, JSON_THROW_ON_ERROR);
-            if (new DateTimeImmutable($decision->occurred_at, new DateTimeZone('UTC')) <= $approvedAt) {
+            if (new DateTimeImmutable($decision->occurred_at, new DateTimeZone('UTC')) < $approvedAt->modify('+1 second')) {
                 throw new DomainException('recoverable_settlement_order_unverified');
             }
             $events[] = ['source' => 'loss:'.$row['session_id'], 'kind' => 'confirmed_loss',
