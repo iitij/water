@@ -29,6 +29,9 @@ return [
     'financial_runtime_identity' => env('FINANCIAL_RUNTIME_IDENTITY'),
     // Separate read-only process; identity only, never another worker's credentials.
     'financial_reader_identity' => env('FINANCIAL_READER_IDENTITY'),
+    // Dedicated staging HTTP process, disabled unless explicitly provisioned.
+    'financial_front_read_worker' => env('FINANCIAL_FRONT_READ_WORKER', false),
+    'financial_front_read_identity' => env('FINANCIAL_FRONT_READ_IDENTITY'),
 
     // Separate staging close process. Do not expose its credentials to the web app.
     'financial_close_worker' => env('FINANCIAL_CLOSE_WORKER', false),
