@@ -35,16 +35,21 @@ final class FinancialWriterCoverageDiagnostic
 
     // Directly gated families are independent of optional candidate flags.
     // Guard presence is a prerequisite, not exclusive entry-point proof.
+    private const SHORTAGE_SOURCE_GUARDS = [
+        'financial_approval_audit', 'session_transfer_destinations', 'ledger',
+        'registry', 'registry_source_identity', 'custody_shortage_recovery_proposals', 'custody_shortage_recoveries',
+        'custody_shortage_decisions', 'custody_shortage_period',
+    ];
+
     private const DIRECT = [
         'held_cash_assignment' => ['held_documents', 'held_cash_destinations', 'held_registry_links'],
         'held_cash_payout_authorization' => ['held_documents', 'held_cash_destinations', 'held_registry_links'],
         'held_cash_payout_cancellation' => ['held_documents', 'held_cash_destinations', 'held_registry_links'],
         'held_cash_payout' => ['held_documents', 'held_cash_destinations', 'held_registry_links'],
         'held_cash_credit' => ['held_documents', 'held_cash_destinations', 'held_registry_links', 'ledger', 'allocation_history'],
-        'custody_shortage_recovery_proposal' => ['custody_shortage_recovery_proposals', 'custody_shortage_period'],
-        'custody_shortage_recovery_approval' => ['custody_shortage_recovery_proposals', 'custody_shortage_recoveries',
-            'custody_shortage_period', 'source_period', 'dated_source_destinations', 'session_transfer_destinations', 'registry', 'registry_source_identity'],
-        'custody_shortage_loss_proposal_and_approval' => ['custody_shortage_decisions', 'custody_shortage_period'],
+        'custody_shortage_recovery_proposal' => self::SHORTAGE_SOURCE_GUARDS,
+        'custody_shortage_recovery_approval' => [...self::SHORTAGE_SOURCE_GUARDS, 'source_period', 'dated_source_destinations'],
+        'custody_shortage_loss_proposal_and_approval' => self::SHORTAGE_SOURCE_GUARDS,
         'transit_carry_terms_proposal_and_approval' => ['carry_terms_documents', 'registry', 'registry_source_identity', 'session_transfer_destinations'],
         'custody_carry_terms_proposal_and_approval' => ['carry_terms_documents', 'registry', 'registry_source_identity', 'session_transfer_destinations', 'financial_approval_audit'],
         'held_carry_terms_proposal_and_approval' => ['carry_terms_documents', 'held_documents', 'held_cash_destinations', 'held_registry_links'],

@@ -1134,6 +1134,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($report['cash_period_evidence']['all_accounts_matched'], json_encode($report['cash_period_evidence']));
             $this->assertTrue($report['writer_coverage']['connection_privileges']['close']['accepted']);
             $this->assertNotContains('custody_count_variances_unresolved', $report['blockers']);
+            $guards = $report['writer_coverage']['guards'];
+            unset($guards['financial_approval_audit']);
+            $guards['custody_shortage_recoveries'] = false;
+            $families = array_column(app(\App\Services\FinancialWriterCoverageDiagnostic::class)
+                ->directWriterInventory($guards), null, 'family');
+            foreach (['custody_shortage_recovery_proposal', 'custody_shortage_recovery_approval',
+                'custody_shortage_loss_proposal_and_approval'] as $family) {
+                $this->assertFalse($families[$family]['listed_guards_active']);
+                $this->assertContains('financial_approval_audit', $families[$family]['missing_guards']);
+                $this->assertContains('custody_shortage_recoveries', $families[$family]['missing_guards']);
+            }
             $this->assertContains('complete_writer_coverage_unverified', $report['blockers']);
             $this->assertContains('runtime_append_only_write_isolation_unverified', $report['blockers']);
             $this->assertFalse($report['writer_coverage']['runtime_append_only_write_isolated']);
