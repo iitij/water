@@ -26,6 +26,13 @@ final class CompletedCashRefundRequest
     public const SOURCE_ATTESTED = 'financial.completed_cash_refund_source_attested';
     public const RESOLUTION_APPROVED = 'financial.completed_cash_refund_resolution_approved';
 
+    private function recordDocument(string $event, array $context): AuditEvent
+    {
+        $row = app(AuditLogger::class)->recordRequired($event, $context);
+        FinancialWriteGate::recordRefundDocument($row);
+        return $row;
+    }
+
     /** Unsigned historical algorithms remain exercisable only in isolated synthetic QA.
      * Neither deployment configuration nor a caller may enable them in staging.
      */
@@ -101,7 +108,7 @@ final class CompletedCashRefundRequest
                 || DB::table('financial_posting_operations')->where('operation_uuid', $intent['operation_uuid'])->exists()) {
                 throw new DomainException('completed_cash_refund_request_conflict');
             }
-            app(AuditLogger::class)->recordRequired(self::EVENT, [
+            $this->recordDocument(self::EVENT, [
                 'entity_type' => 'completed_cash_refund_request', 'entity_id' => $intent['operation_uuid'],
                 'actor_user_id' => $actor->id, 'after' => $intent, 'source' => 'internal']);
             return ['operation_uuid' => $intent['operation_uuid'], 'created' => true,
@@ -182,7 +189,7 @@ final class CompletedCashRefundRequest
                     }
                     return ['created' => false] + $status;
                 }
-                app(AuditLogger::class)->recordRequired(self::CLOSED, [
+                $this->recordDocument(self::CLOSED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
                     'actor_user_id' => $actor->id, 'source' => 'internal',
                     'after' => ['request_id' => (int) $row->id, 'operation_uuid' => $uuid,
@@ -319,7 +326,7 @@ final class CompletedCashRefundRequest
                 if ($variance !== $expected || app(HeldCashRecordedLiquidityEvidence::class)->balance($p['account_id'], $date) !== $recorded) {
                     throw new DomainException('completed_refund_resolution_stale_count');
                 }
-                $revision = app(AuditLogger::class)->recordRequired(self::RESOLUTION_REVISED, [
+                $revision = $this->recordDocument(self::RESOLUTION_REVISED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid.':'.$countId,
                     'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 $this->proposalChain($row, $decision);
@@ -342,7 +349,7 @@ final class CompletedCashRefundRequest
             }
             return ['created' => false, 'proposal_id' => (int) $old->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
         }
-        $created = app(AuditLogger::class)->recordRequired(self::RESOLUTION_PROPOSED, [
+        $created = $this->recordDocument(self::RESOLUTION_PROPOSED, [
             'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
             'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
         return ['created' => true, 'proposal_id' => (int) $created->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
@@ -514,7 +521,7 @@ final class CompletedCashRefundRequest
                 }
                 self::requireSignedNewSettlement();
                 $proof = $sources['identity'] + ['approved_on' => $date, 'confirmation' => $confirmation];
-                app(AuditLogger::class)->recordRequired(self::RESOLUTION_APPROVED, [
+                $this->recordDocument(self::RESOLUTION_APPROVED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
                     'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 if ($this->verifiedResolution($request, $closed) === null) {
@@ -1037,7 +1044,7 @@ final class CompletedCashRefundRequest
             'source_hashes_json' => json_encode($hashes, JSON_THROW_ON_ERROR),
             'approved_on' => $context['effective_on'], 'confirmation' => $confirmation,
             'financial_posting_created' => true];
-        $group = app(AuditLogger::class)->recordRequired(self::BATCH_APPROVED, [
+        $group = $this->recordDocument(self::BATCH_APPROVED, [
             'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
             'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
         foreach (array_keys($ids) as $uuid) {
@@ -1130,7 +1137,7 @@ final class CompletedCashRefundRequest
             'source_binding_sha256' => $plan['source_binding_sha256'],
             'approved_on' => $context['effective_on'], 'confirmation' => $confirmation,
             'financial_posting_created' => $plan['posting_required_minor'] > 0];
-        $group = app(AuditLogger::class)->recordRequired(self::BATCH_APPROVED, [
+        $group = $this->recordDocument(self::BATCH_APPROVED, [
             'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
             'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
         foreach (array_keys($ids) as $uuid) {
@@ -1336,7 +1343,7 @@ final class CompletedCashRefundRequest
         $proof = $sources['identity'] + [
             'approved_on' => $plan['approved_on'], 'confirmation' => $plan['confirmation'],
         ];
-        app(AuditLogger::class)->recordRequired(self::RESOLUTION_APPROVED, [
+        $this->recordDocument(self::RESOLUTION_APPROVED, [
             'entity_type' => 'completed_cash_refund_request', 'entity_id' => $request->entity_id,
             'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
         if ($this->verifiedResolution($request, $closed) === null) {
@@ -1393,7 +1400,7 @@ final class CompletedCashRefundRequest
                     }
                     return $this->documentResult($row, false, false);
                 }
-                $row = app(AuditLogger::class)->recordRequired(self::DOCUMENT_RECORDED, [
+                $row = $this->recordDocument(self::DOCUMENT_RECORDED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
                     'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 return $this->documentResult($row, true, false);
@@ -1445,7 +1452,7 @@ final class CompletedCashRefundRequest
                     }
                     return $this->documentResult($document, false, true);
                 }
-                app(AuditLogger::class)->recordRequired(self::DOCUMENT_REVIEWED, [
+                $this->recordDocument(self::DOCUMENT_REVIEWED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
                     'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 return $this->documentResult($document, true, true);
@@ -1498,7 +1505,7 @@ final class CompletedCashRefundRequest
                     return ['created' => false, 'attestation_id' => (int) $old->id, 'attestation' => $proof,
                         'incident_unresolved' => true, 'financial_posting_created' => false, 'spending_authorized' => false];
                 }
-                $row = app(AuditLogger::class)->recordRequired(self::SOURCE_ATTESTED, [
+                $row = $this->recordDocument(self::SOURCE_ATTESTED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $p['sha256'],
                     'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 return ['created' => true, 'attestation_id' => (int) $row->id, 'attestation' => $proof,

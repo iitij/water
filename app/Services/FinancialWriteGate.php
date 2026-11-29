@@ -442,6 +442,59 @@ final class FinancialWriteGate
         }
     }
 
+    private const REFUND_DOCUMENT_EVENTS = [
+        CompletedCashRefundRequest::EVENT, CompletedCashRefundRequest::CLOSED,
+        CompletedCashRefundRequest::RESOLUTION_PROPOSED, CompletedCashRefundRequest::RESOLUTION_REVISED,
+        CompletedCashRefundRequest::BATCH_APPROVED, CompletedCashRefundRequest::DOCUMENT_RECORDED,
+        CompletedCashRefundRequest::DOCUMENT_REVIEWED, CompletedCashRefundRequest::SOURCE_ATTESTED,
+        CompletedCashRefundRequest::RESOLUTION_APPROVED,
+    ];
+
+    /** A refund incident document must originate from its reviewed service,
+     * not from an incidental audit insert. Source verification remains
+     * with the incident service; this is an outer transaction invariant. */
+    public static function recordRefundDocument(\App\Models\AuditEvent $audit): void
+    {
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        $id = (int) $audit->id;
+        if ($id <= 0 || ! in_array($audit->event, self::REFUND_DOCUMENT_EVENTS, true)
+            || isset(self::$current['refund_documents'][$id])) {
+            throw new DomainException('financial_gate_refund_document_mismatch');
+        }
+        $row = DB::table('audit_events')->where('id', $id)->lockForUpdate()->sole();
+        self::$current['refund_documents'][$id] = (array) $row;
+    }
+
+    private function refundDocumentWatermark(): array
+    {
+        $row = DB::table('audit_events')->whereIn('event', self::REFUND_DOCUMENT_EVENTS)
+            ->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+        return ['count' => $this->counter($row->row_count),
+            'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+    }
+
+    private function assertRefundDocuments(array $context, array $before): void
+    {
+        $after = $this->refundDocumentWatermark();
+        $documents = self::$current['refund_documents'];
+        $fail = static fn () => throw new DomainException('financial_gate_refund_document_mismatch');
+        if ($after['count'] !== $before['count'] + count($documents)) $fail();
+        foreach ($documents as $id => $expected) {
+            $row = DB::table('audit_events')->where('id', $id)->lockForUpdate()->first();
+            if ($id <= $before['max'] || ! $row || (array) $row !== $expected
+                || $row->entity_type !== 'completed_cash_refund_request' || $row->source !== 'internal'
+                || (int) $row->actor_user_id <= 0 || trim((string) $row->entity_id) === '') $fail();
+            $audit = \App\Models\AuditEvent::query()->findOrFail($id);
+            $data = $audit->after;
+            if (! is_array($data)) $fail();
+            if ($row->event === CompletedCashRefundRequest::EVENT
+                && (($data['operation_uuid'] ?? null) !== $row->entity_id
+                    || ($data['date'] ?? null) !== $context['effective_on']
+                    || ($data['requested_by'] ?? null) !== (int) $row->actor_user_id)) $fail();
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -835,8 +888,9 @@ final class FinancialWriteGate
             $collectionBefore = $role === 'runtime' ? $this->collectionEvidenceState() : null;
             $sessionBefore = $role === 'runtime' ? $this->cashSessionState() : null;
             $shortageBefore = $role === 'runtime' ? $this->shortageDocumentWatermark() : null;
+            $refundBefore = $role === 'runtime' ? $this->refundDocumentWatermark() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -851,6 +905,7 @@ final class FinancialWriteGate
                     $this->assertCollectionWrites($collectionBefore);
                     $this->assertCashSessionWrites($sessionBefore);
                     $this->assertShortageDocuments($context, $shortageBefore);
+                    $this->assertRefundDocuments($context, $refundBefore);
                 }
                 return $result;
             } finally {

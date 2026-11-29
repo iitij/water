@@ -924,6 +924,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseMissing('audit_events', ['event' => $proposalEvent,
                 'entity_id' => $forgedProposal['entity_id']]);
             $this->assertDatabaseCount('custody_shortage_recoveries', 0);
+            // The request itself is an audit-backed business document.
+            // A raw insert must not create an unresolved refund incident.
+            $untrackedRefundUuid = '10000059-1111-4111-8111-111111111111';
+            $untrackedRefund = \App\Services\CompletedCashRefundRequest::intent(
+                (int) DB::table('payments')->orderBy('id')->value('id'), $fromId, '0.01',
+                'QA-UNTRACKED-CASH-REFUND', '2026-11-25',
+                'Synthetic untracked refund request', 'Synthetic unsupported disbursement evidence',
+                $untrackedRefundUuid, (int) $runtimeActor->id);
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    fn () => DB::table('audit_events')->insert([
+                        'event' => \App\Services\CompletedCashRefundRequest::EVENT,
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $untrackedRefundUuid,
+                        'actor_user_id' => $runtimeActor->id, 'source' => 'internal',
+                        'after' => json_encode($untrackedRefund, JSON_THROW_ON_ERROR), 'occurred_at' => now(),
+                    ]));
+                $this->fail('Untracked completed refund incident committed.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_refund_document_mismatch', $error->getMessage());
+            }
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertDatabaseMissing('audit_events', ['entity_id' => $untrackedRefundUuid]);
             $approvalPayload = ['operation_uuid' => $recoveryUuid];
             $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload + ['amount' => '1.00'],
                 $treasuryReceiverToken)->assertUnprocessable();
