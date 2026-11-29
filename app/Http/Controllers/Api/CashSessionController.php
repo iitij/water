@@ -236,7 +236,7 @@ class CashSessionController extends ApiController
         $data = $request->validate([
             'amount' => ['required', 'numeric', 'min:0.01', 'max:999999999999.99'],
             'reference' => ['required', 'string', 'max:150'],
-            'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'treasury_account_id' => ['nullable', 'integer', 'min:1'],
             'operation_uuid' => ['nullable', 'uuid'],

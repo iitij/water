@@ -23,7 +23,7 @@ final class TreasuryController extends ApiController
             'code' => ['required', 'string', 'max:50'],
             'name' => ['required', 'string', 'max:150'],
             'channel' => ['required', 'in:cash,bank'],
-            'opening_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'opening_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'opening_amount' => ['required', 'regex:/^\d{1,12}(?:\.\d{1,2})?$/D'],
             'opening_reference' => ['required', 'string', 'max:150'],
             'opening_evidence' => ['required', 'string', 'min:10', 'max:2000'],
@@ -92,7 +92,7 @@ final class TreasuryController extends ApiController
             'to_account_id' => ['required', 'integer', 'min:1', 'different:from_account_id'],
             'amount' => ['required', 'regex:/^\d{1,12}(?:\.\d{1,2})?$/D'],
             'reference' => ['required', 'string', 'max:150'],
-            'dispatched_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'dispatched_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['nullable', 'uuid'],
         ]);
@@ -107,7 +107,7 @@ final class TreasuryController extends ApiController
         $data = $request->validate([
             'amount' => ['required', 'regex:/^\d{1,12}(?:\.\d{1,2})?$/D'],
             'reference' => ['required', 'string', 'max:150'],
-            'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['nullable', 'uuid'],
         ]);

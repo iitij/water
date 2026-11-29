@@ -57,7 +57,7 @@ final class TreasuryRegisterService
     {
         if (! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             $this->reject('date', 'تاريخ المستند غير صالح أو مستقبلي.');
         }
     }

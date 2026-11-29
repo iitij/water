@@ -1613,6 +1613,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'name' => 'Synthetic January loss cash account', 'channel' => 'cash',
                     'opening_amount' => '10.00', 'opening_reference' => 'QA-JAN-LOSS-OPEN',
                     'operation_uuid' => '71000000-0000-4000-8000-000000000001']);
+                $this->postJson('/api/treasury/accounts', array_replace($lossAccount, ['opening_on' => '2027-02-01']), $requestHeaders)
+                    ->assertUnprocessable()->assertJsonValidationErrors('opening_on');
                 $lossAccountId = $this->postJson('/api/treasury/accounts', $lossAccount, $requestHeaders)
                     ->assertOk()->json('account.id');
                 $lossFunding = ['collector_id' => $collector->id, 'amount' => '1.00',
