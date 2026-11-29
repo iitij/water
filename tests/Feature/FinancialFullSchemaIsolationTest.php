@@ -2293,6 +2293,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson('/api/noncash-claims/'.$rejectedClaimId.'/clear', $clear, $reviewHeaders)->assertStatus(409);
                 $this->postJson('/api/late-receipt-reviews/'.$rejectedLateId.'/clear-cash', $lateClear, $reviewHeaders)->assertStatus(409);
                 $this->assertEquals($beforeRejections, $rejectionSnapshot());
+                // Independently reconstruct every January source from the
+                // persisted documents, not the successful API responses.
+                $januaryId = (int) DB::table('financial_periods')->where('scope_key', 'water')
+                    ->where('month', '2027-01')->sole()->id;
+                $januaryCoverage = DB::transaction(fn () =>
+                    app(\App\Services\FinancialSourceCoverageDiagnostic::class)->inspect($januaryId));
+                $this->assertTrue($januaryCoverage['scanned_sources_match'], json_encode($januaryCoverage));
+                $this->assertSame([], $januaryCoverage['issues']);
+                $this->assertSame(0, $januaryCoverage['unverified_registry_legs']);
+                $this->assertGreaterThan(0, $januaryCoverage['documents_checked']);
+                $this->assertSame($januaryCoverage['expected_legs'], $januaryCoverage['matched_legs']);
+                $this->assertSame($januaryCoverage['registry_events'], $januaryCoverage['matched_legs']);
+                $this->assertFalse($januaryCoverage['closure_authorized']);
+                $this->assertEquals($beforeRejections, $rejectionSnapshot());
                 $this->assertSame($rejectionBalance, $ledger->accountBalanceMinor($autoSubscriber));
                 $this->assertSame(5040, $register->inspect($actor, (int) $collectionBankId)['provisional_recorded_balance_minor']);
                 $this->assertSame(980, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
