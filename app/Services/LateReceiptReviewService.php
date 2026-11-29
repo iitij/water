@@ -83,6 +83,7 @@ final class LateReceiptReviewService
                 'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'after' => $claim,
                 'actor_user_id' => $collector->id,
             ]);
+            FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', (int) $id, 'submitted');
             return (array) DB::table('late_receipt_reviews')->find($id);
         });
     }
@@ -227,6 +228,7 @@ final class LateReceiptReviewService
                 'after' => $decision + ['new_cash_movement' => false,
                     'counted_cash_allocation' => $approve && $method === 'already_counted'], 'actor_user_id' => $actor->id,
             ]);
+            FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', $id, $status);
             return (array) DB::table('late_receipt_reviews')->find($id);
         };
         if (! $approve) {

@@ -833,6 +833,7 @@ class PaymentService
                 'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
                 'after' => $decision + ['bank_collection_id' => $result['collection']['id']],
             ]);
+            FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', $id, 'cleared');
             return ['claim' => (array) DB::table('noncash_collection_claims')->find($id), 'payment_id' => $payment->id, 'bank' => $result];
         }, 3);
     }
@@ -916,6 +917,7 @@ class PaymentService
                     'new_cash_movement' => false, 'bank_collection_id' => $result['collection']['id'],
                 ],
             ]);
+            FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', $id, 'approved');
             return ['review' => (array) DB::table('late_receipt_reviews')->find($id), 'bank' => $result];
         }, 3);
     }

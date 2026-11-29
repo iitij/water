@@ -72,6 +72,7 @@ final class NonCashClaimService
                 'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
                 'after' => $record,
             ]);
+            FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', (int) $id, 'submitted');
             return (array) DB::table('noncash_collection_claims')->find($id);
         });
     }
@@ -107,6 +108,7 @@ final class NonCashClaimService
             app(AuditLogger::class)->recordRequired('noncash_claim.rejected', [
                 'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $decision,
             ]);
+            FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', $id, 'rejected');
             return (array) DB::table('noncash_collection_claims')->find($id);
         });
     }

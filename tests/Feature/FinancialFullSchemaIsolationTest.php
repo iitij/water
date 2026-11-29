@@ -2476,6 +2476,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
                 $rejectedLateId = $this->postJson('/api/late-receipt-reviews', $rejectedLate, $lossCollectorHeaders)
                     ->assertOk()->json('review.id');
+                // Open-period SQL must not silently rewrite a submitted
+                // document even when no accounting leg is affected.
+                foreach (['noncash_collection_claims' => $rejectedClaimId,
+                    'late_receipt_reviews' => $rejectedLateId] as $evidenceTable => $evidenceId) {
+                    $beforeEvidence = DB::table($evidenceTable)->where('id', $evidenceId)->sole();
+                    try {
+                        app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
+                            now()->toDateTimeImmutable(), fn () => DB::table($evidenceTable)->where('id', $evidenceId)
+                                ->update(['notes' => 'Untracked synthetic evidence modification']));
+                        $this->fail('Untracked collection evidence update committed.');
+                    } catch (DomainException $error) {
+                        $this->assertSame('financial_gate_collection_evidence_mismatch', $error->getMessage());
+                    }
+                    $this->assertSame(0, DB::transactionLevel());
+                    $this->assertEquals($beforeEvidence, DB::table($evidenceTable)->where('id', $evidenceId)->sole());
+                }
                 $rejectLatePath = '/api/late-receipt-reviews/'.$rejectedLateId.'/decide';
                 $rejectDecision = $rejectEvidence + ['approve' => false];
                 $this->postJson($rejectLatePath, $rejectDecision, $lossCollectorHeaders)->assertForbidden();

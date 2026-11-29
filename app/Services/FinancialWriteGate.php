@@ -229,6 +229,94 @@ final class FinancialWriteGate
         }
     }
 
+    /** Mutable evidence is not a monetary leg. Track its exact final row
+     * separately, including evidence-only submissions and rejections.
+     * Legacy, unconfigured callers retain their existing behavior. */
+    public static function recordCollectionWrite(string $table, int $id, string $action): void
+    {
+        if (self::$current === null) return;
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        if (! in_array($table, ['noncash_collection_claims', 'late_receipt_reviews'], true)
+            || $id <= 0 || ! in_array($action, ['submitted', 'rejected', 'cleared', 'approved'], true)
+            || isset(self::$current['collection_writes'][$table][$id])) {
+            throw new DomainException('financial_gate_collection_evidence_mismatch');
+        }
+        $row = DB::table($table)->where('id', $id)->lockForUpdate()->sole();
+        self::$current['collection_writes'][$table][$id] = ['action' => $action, 'row' => (array) $row];
+    }
+
+    private function collectionEvidenceState(): array
+    {
+        $state = [];
+        foreach (['noncash_collection_claims', 'late_receipt_reviews'] as $table) {
+            $state[$table] = [];
+            foreach (DB::table($table)->orderBy('id')->get() as $row) {
+                $state[$table][(int) $row->id] = (array) $row;
+            }
+        }
+        return $state;
+    }
+
+    private function assertCollectionWrites(array $before): void
+    {
+        $after = $this->collectionEvidenceState();
+        $fail = static fn () => throw new DomainException('financial_gate_collection_evidence_mismatch');
+        foreach ($before as $table => $rows) {
+            $writes = self::$current['collection_writes'][$table] ?? [];
+            $remaining = $after[$table];
+            $late = $table === 'late_receipt_reviews';
+            $prefix = $late ? 'late_receipt' : 'noncash_claim';
+            $type = $late ? 'late_receipt_review' : 'noncash_collection_claim';
+            $owner = $late ? 'collector_id' : 'submitted_by';
+            $approved = $late ? 'approved' : 'cleared';
+            $mutable = ['status', 'payment_id', 'decided_by', 'decided_at', 'updated_at',
+                ...($late ? ['settlement_method', 'evidence_reference', 'bank_clearance_reference', 'evidence'] : ['decision_evidence'])];
+            foreach ($writes as $id => $write) {
+                $row = $remaining[$id] ?? null;
+                $action = $write['action'];
+                if ($row === null || $row !== $write['row']) $fail();
+                $old = $rows[$id] ?? null;
+                if ($action === 'submitted') {
+                    if ($old !== null || $row['status'] !== 'pending' || $row['payment_id'] !== null
+                        || $row['decided_by'] !== null || $row['decided_at'] !== null) $fail();
+                    $actor = (int) $row[$owner];
+                } else {
+                    if ($old === null || $old['status'] !== 'pending' || $old['decided_at'] !== null
+                        || ! in_array($action, ['rejected', $approved], true) || $row['status'] !== $action
+                        || $row['decided_at'] === null || $row['decided_by'] === null
+                        || (int) $row['decided_by'] === (int) $row[$owner]
+                        || ($action === $approved) !== ($row['payment_id'] !== null)
+                        || array_diff_key($old, array_flip($mutable)) !== array_diff_key($row, array_flip($mutable))) $fail();
+                    $actor = (int) $row['decided_by'];
+                    if ($action === $approved && ! isset(self::$current['registry_writes'][$row['sync_uuid']])) $fail();
+                }
+                $audits = \App\Models\AuditEvent::query()->where('entity_type', $type)
+                    ->where('entity_id', (string) $id)->where('event', $prefix.'.'.$action)->lockForUpdate()->get();
+                if ($audits->count() !== 1 || (int) $audits->first()->actor_user_id !== $actor
+                    || ! is_array($audits->first()->after)) $fail();
+                $data = $audits->first()->after;
+                $fields = $action === 'submitted'
+                    ? ['sync_uuid', 'subscriber_id', 'invoice_id', 'payment_method', 'notes', $owner,
+                        ...($late ? ['cash_session_id', 'submitted_meter_id', 'amount', 'payment_date', 'reference_number', 'reason']
+                            : ['amount_minor', 'instrument_reference', 'instrument_on'])]
+                    : array_values(array_diff($mutable, ['updated_at', 'decided_at']));
+                foreach ($fields as $field) {
+                    $value = $data[$field] ?? null;
+                    $stored = $row[$field];
+                    if ($field === 'amount') {
+                        if (\App\Support\CashCustodyAmounts::positiveStored($stored, DB::getDriverName(), \App\Support\DecimalDomain::D12)
+                            !== \App\Support\MoneyBoundary::numericInput($value, \App\Support\DecimalDomain::D12, false, 1)) $fail();
+                    } elseif ($stored === null || $value === null ? $stored !== $value : (string) $stored !== (string) $value) {
+                        $fail();
+                    }
+                }
+                unset($rows[$id], $remaining[$id]);
+            }
+            if ($rows !== $remaining) $fail();
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -619,8 +707,9 @@ final class FinancialWriteGate
             $authorityBefore = $role === 'runtime' ? $this->heldAuthorityCounts() : null;
             $cashBefore = $role === 'runtime' ? $this->cashObservationWatermarks() : null;
             $bankBefore = $role === 'runtime' ? $this->bankEvidenceWatermarks() : null;
+            $collectionBefore = $role === 'runtime' ? $this->collectionEvidenceState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -632,6 +721,7 @@ final class FinancialWriteGate
                     $this->assertHeldAuthorityWrites($context, $authorityBefore);
                     $this->assertCashObservationWrites($context, $cashBefore);
                     $this->assertBankEvidenceWrites($context, $bankBefore);
+                    $this->assertCollectionWrites($collectionBefore);
                 }
                 return $result;
             } finally {
