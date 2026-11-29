@@ -235,7 +235,7 @@ final class FinancialSettlementCoverageDiagnostic
                 $minor = \App\Support\SignedMinor::parse($posting->amount_minor);
                 // Only actual supported bank sources can participate. In
                 // particular, no cash-only held payout alias is accepted.
-                $event = in_array($posting->kind, ['internal_transfer_out', 'internal_transfer_in', 'bank_fee', 'bank_collection'], true)
+                $event = in_array($posting->kind, ['internal_transfer_out', 'internal_transfer_in', 'bank_fee', 'bank_collection', 'payment_refund'], true)
                     ? $registered('treasury_posting', (string) $posting->id, 'treasury', $posting->effective_on, $minor) : null;
                 if ($event === null) {
                     $valid = false;

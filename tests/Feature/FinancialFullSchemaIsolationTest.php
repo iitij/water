@@ -1836,9 +1836,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertOk()->json('account.id');
                 $statementPath = '/api/treasury/accounts/'.$bankId.'/bank-statements';
                 $statementPayload = ['reference' => 'QA-JAN-BANK-STMT', 'from_date' => '2027-01-31',
-                    'to_date' => '2027-01-31', 'opening_amount' => '50.00', 'closing_amount' => '49.50',
+                    'to_date' => '2027-01-31', 'opening_amount' => '50.00', 'closing_amount' => '49.40',
                     'evidence' => 'Synthetic independent statement evidence', 'lines' => [
                         ['bank_reference' => 'QA-JAN-FEE-LINE', 'booked_on' => '2027-01-31', 'amount' => '-0.50'],
+                        ['bank_reference' => 'QA-JAN-REFUND-LINE', 'booked_on' => '2027-01-31', 'amount' => '-0.10'],
                     ]];
                 $this->postJson($statementPath, array_replace($statementPayload, ['closing_amount' => '49.00']), $requestHeaders)
                     ->assertUnprocessable();
@@ -1846,7 +1847,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertOk()->assertJsonPath('statement_integrity_matches', true)
                     ->assertJsonPath('fully_matched', false)->json();
                 $statementId = $statement['statement']['id'];
-                $lineId = $statement['unmatched_bank_lines'][0]['id'];
+                $lineId = DB::table('bank_statement_lines')->where('bank_statement_id', $statementId)
+                    ->where('bank_reference', 'QA-JAN-FEE-LINE')->sole()->id;
                 $this->postJson($statementPath, $statementPayload, $requestHeaders)->assertOk()
                     ->assertJsonPath('statement.id', $statementId);
                 $feePath = '/api/treasury/bank-statements/'.$statementId.'/fees';
@@ -1858,13 +1860,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($feePath, $fee + ['amount' => '1.00'], $reviewHeaders)->assertUnprocessable();
                 $this->postJson($feePath, array_diff_key($fee, ['operation_uuid' => true]), $reviewHeaders)->assertUnprocessable();
                 $feeResult = $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()
-                    ->assertJsonPath('reconciliation.fully_matched', true)
-                    ->assertJsonPath('reconciliation.closing_difference_minor', 0)->json();
+                    ->assertJsonPath('reconciliation.fully_matched', false)->json();
                 $this->assertSame(50, (int) $feeResult['fee']['amount_minor']);
                 $this->assertSame(-50, (int) $feeResult['posting']['amount_minor']);
                 $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()->assertJsonPath('fee.id', $feeResult['fee']['id']);
                 $this->assertDatabaseCount('bank_statements', 1);
-                $this->assertDatabaseCount('bank_statement_lines', 1);
+                $this->assertDatabaseCount('bank_statement_lines', 2);
                 $this->assertDatabaseCount('treasury_bank_fees', 1);
                 $this->assertDatabaseCount('bank_statement_matches', 1);
                 $this->assertDatabaseCount('financial_posting_operations', 27);
@@ -1907,6 +1908,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->travelTo(\Carbon\Carbon::instance($reversalNow));
                 $this->assertDatabaseCount('payment_refunds', 1);
                 $this->assertSame(20, $ledger->accountBalanceMinor($autoSubscriber));
+                $refundLineId = DB::table('bank_statement_lines')->where('bank_statement_id', $statementId)
+                    ->where('bank_reference', 'QA-JAN-REFUND-LINE')->sole()->id;
+                $refundMatch = ['line_id' => $refundLineId, 'posting_id' => $refundResult['posting']['id'],
+                    'evidence' => 'Synthetic independent bank refund statement match'];
+                $this->postJson('/api/treasury/bank-statements/'.$statementId.'/matches',
+                    $refundMatch, $reviewHeaders)->assertOk()->assertJsonPath('fully_matched', true)
+                    ->assertJsonPath('closing_difference_minor', 0);
                 $this->assertSame(4940, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
 
                 app('auth')->forgetGuards();
@@ -2315,6 +2323,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
                 $pendingAtCutoffId = $this->postJson('/api/noncash-claims', $pendingAtCutoff, $requestHeaders)
                     ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
+                // Actual independent final cash observations for all three
+                // accounts, including the two carried from December.
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-31T15:00:00Z'));
+                foreach ([$fromId => '77.25', $toId => '128.25', $lossAccountId => '9.80'] as $accountId => $amount) {
+                    app('auth')->forgetGuards();
+                    $finalCount = $this->postJson('/api/treasury/accounts/'.$accountId.'/cash-counts', [
+                        'counted_amount' => $amount, 'reference' => 'QA-JAN-FINAL-'.$accountId,
+                        'evidence' => 'Synthetic independently observed January final cash count',
+                    ], $requestHeaders)->assertOk()->json('count');
+                    $this->assertSame(0, (int) $finalCount['variance_minor']);
+                    app('auth')->forgetGuards();
+                    $this->postJson('/api/treasury/cash-counts/'.$finalCount['id'].'/review', [
+                        'accept' => true, 'evidence' => 'Synthetic independently reviewed January final cash count',
+                    ], $reviewHeaders)->assertOk();
+                }
                 $this->travelTo(\Carbon\Carbon::parse('2027-02-01T00:00:00+03:00'));
                 $cutoffEvidence = DB::transaction(fn () =>
                     app(\App\Services\FinancialCollectionPeriodEvidence::class)->inspect($januaryId));
@@ -2354,6 +2377,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame($net, $row['net_movement_minor']);
                 }
                 $this->assertFalse($movementEvidence['closure_authorized']);
+                $use('close');
+                try {
+                    $closeActor = \App\Models\User::findOrFail($actor->id);
+                    $this->actingAs($closeActor, 'sanctum');
+                    $januaryReport = $diagnostic->inspect($closeActor, $januaryId,
+                        new DateTimeImmutable('2027-02-01T00:00:00+03:00'));
+                    $bankEvidence = $januaryReport['settlement']['bank_period_evidence'];
+                    $this->assertTrue($bankEvidence['all_accounts_matched'], json_encode($bankEvidence));
+                    $this->assertSame(4940, collect($bankEvidence['rows'])->firstWhere('account_id', $bankId)['closing_minor']);
+                    $this->assertSame(5040, collect($bankEvidence['rows'])->firstWhere('account_id', $collectionBankId)['closing_minor']);
+                    $cashEvidence = $januaryReport['cash_period_evidence'];
+                    $this->assertTrue($cashEvidence['all_accounts_matched'], json_encode($cashEvidence));
+                    foreach ([$fromId => 7725, $toId => 12825] as $accountId => $amount) {
+                        $row = collect($cashEvidence['rows'])->firstWhere('account_id', $accountId);
+                        $this->assertTrue($row['prior_observation_verified']);
+                        $this->assertSame($amount, $row['opening_minor']);
+                        $this->assertSame($amount, $row['closing_minor']);
+                    }
+                    $this->assertSame(980, collect($cashEvidence['rows'])->firstWhere('account_id', $lossAccountId)['closing_minor']);
+                    $this->assertTrue($januaryReport['predecessor_evidence']['predecessor_journal_verified']);
+                    $this->assertFalse($januaryReport['closure_authorized']);
+                } finally {
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                }
                 $this->assertDatabaseMissing('payments', ['sync_uuid' => $pendingAtCutoff['sync_uuid']]);
                 $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $pendingAtCutoff['sync_uuid']]);
                 $this->assertEquals($beforeRejections, $rejectionSnapshot());
