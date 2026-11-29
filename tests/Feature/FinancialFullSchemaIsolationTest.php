@@ -61,6 +61,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $token = $issued->accessToken;
         $treasuryReceiverToken = $receiver->createToken('qa-treasury-receiver')->plainTextToken;
         $collectorToken = $collector->createToken('qa-custody-collector')->plainTextToken;
+        $surplusToken = $surplusCollector->createToken('qa-surplus-collector')->plainTextToken;
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
@@ -685,19 +686,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $recovery = app(\App\Services\CustodyShortageRecoveryWriter::class);
             $requestRecovery = fn () => $recoveryProposal->propose($runtimeActor, (int) $shortSession->id,
                 $fromId, 'QA-SHORT-RECOVERY', 'Synthetic physical recovery evidence', $recoveryUuid, $postingNow, 200);
-            $this->assertTrue($requestRecovery()['created']);
-            $this->assertFalse($requestRecovery()['created']);
+            $shortagePath = '/api/cash-sessions/'.$shortSession->id.'/shortage';
+            $recoveryPayload = ['account_id' => $fromId, 'amount' => '2.00', 'reference' => 'QA-SHORT-RECOVERY',
+                'evidence' => 'Synthetic physical recovery evidence', 'operation_uuid' => $recoveryUuid];
+            $treasuryHttp($shortagePath.'/recovery-proposals', $recoveryPayload, $issued->plainTextToken)
+                ->assertOk()->assertJsonPath('created', true);
+            $treasuryHttp($shortagePath.'/recovery-proposals', $recoveryPayload, $issued->plainTextToken)
+                ->assertOk()->assertJsonPath('created', false);
             $this->assertDatabaseCount('custody_shortage_recoveries', 0);
-            try {
-                $recovery->approve($runtimeActor, (int) $shortSession->id, $postingNow, $recoveryUuid);
-                $this->fail('Proposer approved own recovery.');
-            } catch (DomainException $e) {
-                $this->assertSame('shortage_recovery_independence', $e->getMessage());
-            }
+            $approvalPayload = ['operation_uuid' => $recoveryUuid];
+            $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload + ['amount' => '1.00'],
+                $treasuryReceiverToken)->assertUnprocessable();
+            $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload, $issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseCount('custody_shortage_recoveries', 0);
+            $recovered = $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload,
+                $treasuryReceiverToken)->assertOk()->assertJsonPath('registry_created', true)->json();
+            $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload,
+                $treasuryReceiverToken)->assertOk()->assertJsonPath('registry_created', false);
             $this->actingAs($runtimeReceiver, 'sanctum');
             $recover = fn () => $recovery->approve($runtimeReceiver, (int) $shortSession->id, $postingNow, $recoveryUuid);
-            $recovered = $recover();
-            $this->assertTrue($recovered['registry_created']);
             $this->assertSame(200, $recovered['recovered_minor']);
             $this->assertFalse($recover()['registry_created']);
             $this->assertDatabaseCount('custody_shortage_recoveries', 1);
@@ -819,16 +826,29 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'subscriber_id' => (int) $subscriber->id, 'amount' => '2.00',
                 'payment_date' => $date, 'payment_method' => 'cash',
                 'reference_number' => 'QA-COUNTED-RECEIPT', 'reason' => 'Synthetic late receipt evidence'];
-            $submitted = $late->submit($surplusCollector, $claim);
-            $this->assertSame('pending', $submitted['status']);
-            $this->assertSame((int) $submitted['id'], (int) $late->submit($surplusCollector, $claim)['id']);
+            $submitted = $treasuryHttp('/api/late-receipt-reviews', $claim, $surplusToken)
+                ->assertOk()->assertJsonPath('review.status', 'pending')->json('review');
+            $treasuryHttp('/api/late-receipt-reviews', $claim, $surplusToken)
+                ->assertOk()->assertJsonPath('review.id', $submitted['id']);
+            $treasuryHttp('/api/late-receipt-reviews', array_replace($claim, ['amount' => '1.00']), $surplusToken)
+                ->assertStatus(409);
             $this->assertSame(294, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
             $countedWriter = app(\App\Services\GatedCountedCashWriter::class);
             $postCounted = fn () => $countedWriter->allocate($receiver, (int) $submitted['id'],
                 $date, 'QA-COUNTED-SETTLEMENT', 'Synthetic independently verified counted receipt evidence',
                 $lateUuid, $postingNow);
+            $decisionPath = '/api/late-receipt-reviews/'.$submitted['id'].'/decide';
+            $decisionPayload = ['approve' => true, 'settlement_method' => 'already_counted',
+                'evidence_reference' => 'QA-COUNTED-SETTLEMENT',
+                'evidence' => 'Synthetic independently verified counted receipt evidence'];
+            $treasuryHttp($decisionPath, $decisionPayload, $surplusToken)->assertForbidden();
+            $this->assertDatabaseCount('payments', 1);
+            $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken)
+                ->assertOk()->assertJsonPath('review.status', 'approved');
+            $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken)
+                ->assertOk()->assertJsonPath('review.status', 'approved');
             $counted = $postCounted();
-            $this->assertTrue($counted['registry_created']);
+            $this->assertFalse($counted['registry_created']);
             $this->assertSame(200, $counted['allocation']['allocated_minor']);
             $this->assertSame(0, $counted['allocation']['available_minor']);
             $this->assertFalse($postCounted()['registry_created']);
