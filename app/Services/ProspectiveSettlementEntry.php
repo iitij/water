@@ -14,6 +14,10 @@ final class ProspectiveSettlementEntry
 {
     private function enabled(string $flag): bool
     {
+        if (config('database.financial_http_write_worker') === true) {
+            abort_unless(app()->environment(['testing', 'staging']), 503);
+            return true;
+        }
         if (config('financial_candidate.'.$flag) !== true
             && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) return false;
         abort_unless(app()->environment(['testing', 'staging']), 503);
