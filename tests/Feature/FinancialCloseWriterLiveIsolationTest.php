@@ -216,7 +216,7 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
         }
     }
 
-    public function test_actual_mysql_observations_are_signed_and_challenge_is_consumed_once(): void
+    public function test_partial_mysql_fixture_signs_rejection_without_consuming_challenge(): void
     {
         if (getenv('FINANCIAL_REVIEW_ISOLATION_QA') !== '1') {
             $this->markTestSkipped('Requires disposable MySQL close isolation fixture.');
@@ -262,7 +262,12 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
                 $e = $capture->capture($context['deployment'], $context['revision'], $context['challenge'],
                     sodium_crypto_sign_secretkey($pair));
                 $this->assertSame($identities[$role], $e['observation']['identity']);
-                $this->assertTrue($e['observation']['accepted'], json_encode($e));
+                // This fixture proves real account isolation, not the full
+                // financial schema. It must never attest operational readiness.
+                $policy = app(\App\Services\FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+                $this->assertTrue($policy[$role]['accepted'], json_encode($policy));
+                $this->assertContains(false, app(\App\Services\FinancialGuardInventory::class)->inspect());
+                $this->assertFalse($e['observation']['accepted'], json_encode($e));
                 $envelopes[] = $e;
             }
             $db->setDefaultConnection('evidence_runtime');
@@ -282,19 +287,24 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
             } finally {
                 $db->connection()->getPdo()->exec("SET SESSION time_zone = '+00:00'");
             }
-            $this->assertTrue($negative()['observation']['accepted']);
+            $this->assertFalse($negative()['observation']['accepted']);
             $db->setDefaultConnection('evidence_close');
             config(['database.financial_close_worker' => true]);
             $wrong = $envelopes;
-            $wrong[0]['observation']['accepted'] = false;
-            $this->assertFalse($journal->consume($wrong, $context, $identities, $keys, time())['challenge_consumed']);
-            $result = $second->consume($envelopes, $context, $identities, $keys, time());
-            $this->assertTrue($result['bundle_verified'], json_encode($result));
-            $this->assertTrue($result['challenge_consumed']);
-            $this->assertFalse($result['closure_authorized']);
-            $this->assertSame(['privilege_challenge_already_consumed'],
-                $journal->consume($envelopes, $context, $identities, $keys, time())['issues']);
-            $this->assertSame(1, (int) $store->query('SELECT COUNT(*) FROM privilege_challenges WHERE consumed_at IS NOT NULL')->fetchColumn());
+            $wrong[0]['observation']['accepted'] = true;
+            $tampered = $journal->consume($wrong, $context, $identities, $keys, time());
+            $this->assertFalse($tampered['challenge_consumed']);
+            $this->assertContains('privilege_evidence_signature_invalid', $tampered['issues']);
+            foreach ([$journal, $second] as $verifier) {
+                $result = $verifier->consume($envelopes, $context, $identities, $keys, time());
+                $this->assertFalse($result['bundle_verified'], json_encode($result));
+                $this->assertFalse($result['challenge_consumed']);
+                $this->assertFalse($result['closure_authorized']);
+                $this->assertContains('privilege_evidence_policy_rejected', $result['issues']);
+            }
+            // Successful capture and one-time consumption are covered with
+            // real migrated tables and guards in FinancialFullSchemaIsolationTest.
+            $this->assertSame(0, (int) $store->query('SELECT COUNT(*) FROM privilege_challenges WHERE consumed_at IS NOT NULL')->fetchColumn());
             $this->assertSame(0, (int) $db->table('financial_close_commands')->count());
             $this->assertSame(0, (int) $db->table('financial_period_closures')->count());
         } finally {
