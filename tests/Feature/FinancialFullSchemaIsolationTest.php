@@ -2427,7 +2427,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame(7, $tillRow['recognized_counted_minor']);
                     $this->assertSame(7, $tillRow['received_minor']);
                     $this->assertSame(0, $tillRow['closing_minor']);
-                    $this->assertSame(7, $tillRow['source_evidence']['gross_collections_minor']);
+                    $this->assertSame(10, $tillRow['source_evidence']['gross_collections_minor']);
+                    $this->assertSame(3, $tillRow['source_evidence']['voided_minor']);
+                    $this->assertSame(7, $tillRow['source_evidence']['expected_minor']);
                     $this->assertSame(0, $tillRow['source_evidence']['variance_minor']);
                     $this->assertTrue($tillRow['source_evidence']['variance_disposition_verified']);
                     $this->assertTrue($januaryReport['collection_period_evidence']['recorded_evidence_matched']);
