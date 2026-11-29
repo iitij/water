@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace App\Console\Commands;
 
-use App\Services\RuntimeDatabasePrivileges;
+use App\Services\FinancialWriterCoverageDiagnostic;
 use Illuminate\Console\Command;
 
 final class FinancialDatabasePreflight extends Command
@@ -17,7 +17,7 @@ final class FinancialDatabasePreflight extends Command
         {--guards : Verify database protection directly or through the configured read-only metadata routine}';
     protected $description = 'Read-only prospective financial database deployment checks';
 
-    public function handle(RuntimeDatabasePrivileges $privileges): int
+    public function handle(FinancialWriterCoverageDiagnostic $coverage): int
     {
         if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('reader')])) !== 1) {
             $this->error('Select exactly one of --runtime, --reader, --guards, --close-control or --append-only.');
@@ -41,27 +41,27 @@ final class FinancialDatabasePreflight extends Command
                 $this->info('Independent read-only grants accepted. Process and request routing isolation are not certified.');
                 return self::SUCCESS;
             }
-            if ($this->option('append-only')) {
-                $report = app(\App\Services\FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control')) {
+                $report = $coverage->inspectConnectionPrivileges();
                 if ($report['observed_role'] !== 'runtime') {
                     $this->error('runtime_identity_unverified');
                     return self::FAILURE;
                 }
                 $result = $report['runtime'];
+            }
+            if ($this->option('append-only')) {
                 foreach ($result['append_only_issues'] ?? ['runtime_grants_unverifiable'] as $issue) $this->error($issue);
                 if (($result['append_only_write_isolated'] ?? false) !== true) return self::FAILURE;
                 $this->info('Append-only evidence mutation privileges isolated. Writer exclusivity is not certified.');
                 return self::SUCCESS;
             }
             if ($this->option('close-control')) {
-                $result = $privileges->inspect();
-                foreach ($result['close_control_issues'] as $issue) $this->error($issue);
-                if (! $result['close_control_write_isolated']) return self::FAILURE;
+                foreach ($result['close_control_issues'] ?? ['runtime_grants_unverifiable'] as $issue) $this->error($issue);
+                if (($result['close_control_write_isolated'] ?? false) !== true) return self::FAILURE;
                 $this->info('Close control table writes isolated from operational identity. Writer exclusivity is not certified.');
                 return self::SUCCESS;
             }
             if ($this->option('runtime')) {
-                $result = $privileges->inspect();
                 foreach ($result['issues'] as $issue) $this->error($issue);
                 if (! $result['accepted']) return self::FAILURE;
                 $this->info('Runtime grant allowlist accepted. DML coverage and application authorization are not certified.');

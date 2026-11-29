@@ -187,6 +187,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->artisan('financial:database-preflight', ['--reader' => true])->assertExitCode(1);
                 $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
                 $this->assertSame($role, $report['observed_role']);
+                foreach (['--runtime', '--close-control'] as $option) {
+                    $this->artisan('financial:database-preflight', [$option => true])
+                        ->assertExitCode($role === 'runtime' ? 0 : 1);
+                }
+                if ($role === 'runtime') {
+                    $identity = config('database.financial_runtime_identity');
+                    try {
+                        foreach ([null, 'different_runtime@%'] as $invalidIdentity) {
+                            config(['database.financial_runtime_identity' => $invalidIdentity]);
+                            foreach (['--runtime', '--close-control'] as $option) {
+                                $this->artisan('financial:database-preflight', [$option => true])->assertExitCode(1);
+                            }
+                        }
+                    } finally {
+                        config(['database.financial_runtime_identity' => $identity]);
+                    }
+                }
                 $this->assertTrue($report[$role]['accepted'], json_encode($report));
                 $this->artisan('financial:database-preflight', ['--append-only' => true])
                     ->assertExitCode($role === 'runtime' ? 0 : 1);
