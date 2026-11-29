@@ -1709,6 +1709,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(960, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
                 $this->assertDatabaseCount('financial_posting_operations', 35);
                 $this->assertDatabaseCount('financial_posting_events', 40);
+                $tillReceipt = array_replace($creditReceipt, ['cash_session_id' => $newSessionId,
+                    'sync_uuid' => '71000000-0000-4000-8000-000000000006', 'amount' => '0.07']);
+                unset($tillReceipt['payment_date']);
+                $beforeCollection = $ledger->accountBalanceMinor($autoSubscriber);
+                $receiptId = $this->postJson('/api/payments', $tillReceipt, $lossCollectorHeaders)
+                    ->assertCreated()->json('payment.id');
+                $this->postJson('/api/payments', $tillReceipt, $lossCollectorHeaders)
+                    ->assertSuccessful()->assertJsonPath('payment.id', $receiptId);
+                $this->assertDatabaseHas('payments', ['id' => $receiptId, 'cash_session_id' => $newSessionId,
+                    'user_id' => $collector->id, 'payment_date' => '2027-01-31']);
+                $this->assertSame($beforeCollection + 7, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertDatabaseCount('transactions', $ledgerBeforeLoss + 1);
+                $this->assertDatabaseCount('financial_posting_operations', 36);
+                $this->assertDatabaseCount('financial_posting_events', 41);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
