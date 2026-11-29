@@ -2435,6 +2435,40 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertTrue($januaryReport['collection_period_evidence']['recorded_evidence_matched']);
                     $this->assertTrue($januaryReport['cutoff_physical_movements']['matched'],
                         json_encode($januaryReport['cutoff_physical_movements']['issues']));
+                    // Reconstruct subscriber and allocation balances without
+                    // treating the live ledger balance as cutoff evidence.
+                    $subscriberEvidence = $januaryReport['subscriber_period_evidence'];
+                    $this->assertTrue($subscriberEvidence['all_cutoff_accounts_match'], json_encode($subscriberEvidence['issues']));
+                    $this->assertTrue($subscriberEvidence['allocation_policy_verified']);
+                    $this->assertSame([], $subscriberEvidence['prior_accounts']);
+                    $autoCutoff = collect($subscriberEvidence['rows'])->firstWhere('subscriber_id', (int) $autoSubscriber->id);
+                    $this->assertSame(0, $autoCutoff['opening_minor']);
+                    $this->assertSame(85, $autoCutoff['recorded_balance_minor']);
+                    $this->assertSame(85, $autoCutoff['closing_minor']);
+                    $this->assertSame($autoCutoff['available_minor'],
+                        $autoCutoff['allocated_minor'] + $autoCutoff['unallocated_minor']);
+                    $this->assertTrue($custodyJanuary['all_count_variances_resolved']);
+                    $lossRow = collect($outstandingJanuary['variance_exposure']['rows'])->firstWhere('session_id', (int) $lossSessionId);
+                    $this->assertSame(60, $lossRow['new_shortage_minor']);
+                    $this->assertSame(20, $lossRow['recovered_minor']);
+                    $this->assertSame(40, $lossRow['confirmed_loss_minor']);
+                    $this->assertSame(0, $lossRow['unresolved_shortage_minor']);
+                    $this->assertTrue($outstandingJanuary['adjacent_carry']['recorded_adjacent_rollforward_verified'],
+                        json_encode($outstandingJanuary['adjacent_carry']));
+                    foreach (['cutoff_account_movements', 'cutoff_held_movements', 'predecessor_opening_reconciliation',
+                        'candidate_snapshot_rows'] as $section) {
+                        $this->assertTrue($januaryReport[$section]['matched'], json_encode($januaryReport[$section]));
+                    }
+                    $this->assertTrue($januaryReport['candidate_snapshot_rows']['recoverable_candidate_rows_matched']);
+                    $this->assertTrue($januaryReport['cutoff_evidence_manifest']['all_listed_sectors_matched']);
+                    $januaryCandidate = $builder->inspect($januaryReport);
+                    $this->assertTrue($januaryCandidate['recorded_snapshot_matched'], json_encode($januaryCandidate['issues']));
+                    $this->assertMatchesRegularExpression('/\\A[0-9a-f]{64}\\z/', $januaryCandidate['candidate_hash']);
+                    $this->assertCount(8, $januaryCandidate['snapshot']['coverage']);
+                    $this->assertSame([], $januaryCandidate['snapshot']['carries']);
+                    $this->assertFalse($januaryCandidate['closure_authorized']);
+                    $this->assertFalse($januaryCandidate['independent_opening_verified']);
+                    $this->assertContains('trusted_close_proof_not_bound', $januaryReport['blockers']);
                     $this->assertFalse($januaryReport['closure_authorized']);
                 } finally {
                     $use('runtime');
