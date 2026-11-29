@@ -502,6 +502,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_operations', 2);
             $this->assertDatabaseCount('financial_posting_events', 2);
             $this->assertSame(0, DB::transactionLevel());
+            // No extra invoice item or observation-link rewrite can be
+            // committed without a corresponding tracked issuance/cancellation.
+            $invoiceDetailId = (int) $invoice['invoice']->id;
+            $rawItem = (array) DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->first();
+            unset($rawItem['id']);
+            $detailBefore = DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all();
+            $readingLinksBefore = DB::table('readings')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all();
+            foreach ([
+                fn () => DB::table('invoice_items')->insert($rawItem),
+                fn () => DB::table('readings')->where('invoice_id', $invoiceDetailId)->update(['invoice_id' => null, 'is_invoiced' => false]),
+            ] as $rawDetail) {
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow, fn () => $rawDetail());
+                    $this->fail('Untracked invoice detail committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_invoice_detail_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertEquals($detailBefore, DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
+                $this->assertEquals($readingLinksBefore, DB::table('readings')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
+            }
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);

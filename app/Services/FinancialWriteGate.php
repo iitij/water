@@ -649,6 +649,113 @@ final class FinancialWriteGate
         if ($expected !== $after['rows']) $fail();
     }
 
+    /** Invoice detail rows and observation links are financial evidence,
+     * not additional ledger movements. Track both with issuance/cancellation. */
+    public static function recordInvoiceDetails(int $id, string $action, array $readingIds): void
+    {
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        if ($id <= 0 || ! in_array($action, ['issue', 'cancel'], true)
+            || isset(self::$current['invoice_details'][$id])) {
+            throw new DomainException('financial_gate_invoice_detail_mismatch');
+        }
+        self::$current['invoice_details'][$id] = ['action' => $action, 'readings' => array_map('intval', $readingIds)];
+    }
+
+    private function invoiceDetailState(): array
+    {
+        $state = [];
+        foreach (['invoice_items', 'invoice_tariff_lines'] as $table) {
+            $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+            $state[$table] = ['count' => $this->counter($row->row_count),
+                'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+        }
+        $state['links'] = [];
+        foreach (DB::table('readings')->where(fn ($q) => $q->whereNotNull('invoice_id')->orWhere('is_invoiced', true))
+            ->orderBy('id')->get(['id', 'invoice_id', 'is_invoiced']) as $row) {
+            $state['links'][(int) $row->id] = [$row->invoice_id === null ? null : (int) $row->invoice_id, (bool) $row->is_invoiced];
+        }
+        return $state;
+    }
+
+    private function assertInvoiceDetails(array $before): void
+    {
+        $after = $this->invoiceDetailState();
+        $links = $before['links'];
+        $counts = ['invoice_items' => 0, 'invoice_tariff_lines' => 0];
+        $fail = static fn () => throw new DomainException('financial_gate_invoice_detail_mismatch');
+        foreach (self::$current['invoice_details'] as $id => $write) {
+            $invoice = \App\Models\Invoice::query()->lockForUpdate()->findOrFail($id);
+            $ids = $write['readings'];
+            if ($ids === [] || count($ids) !== count(array_unique($ids))) $fail();
+            $cancel = $write['action'] === 'cancel';
+            $entry = DB::table('transactions')->where('reference_type', \App\Models\Invoice::class)
+                ->where('reference_id', $id)->where('type', $cancel ? 'invoice_reversal' : 'invoice')->lockForUpdate()->sole();
+            $event = DB::table('financial_posting_events')->where('source_type', 'ledger_transaction')
+                ->where('source_id', (string) $entry->id)->where('leg', 'subscriber')->lockForUpdate()->sole();
+            if (! isset(self::$current['registry_writes'][$event->operation_uuid])) $fail();
+            if ($cancel) {
+                if ($invoice->status !== 'cancelled' || $invoice->readings()->exists()) $fail();
+                foreach ($ids as $readingId) {
+                    if (($links[$readingId] ?? null) !== [$id, true]) $fail();
+                    unset($links[$readingId]);
+                }
+                $audit = \App\Models\AuditEvent::query()->where('event', 'invoice.cancelled')
+                    ->where('entity_type', \App\Models\Invoice::class)->where('entity_id', (string) $id)->lockForUpdate()->sole();
+                $recorded = array_map('intval', $audit->before['reading_ids'] ?? []);
+                sort($recorded);
+                sort($ids);
+                if ($ids !== $recorded || (int) $audit->actor_user_id !== (int) $invoice->voided_by
+                    || ($audit->after['reason'] ?? null) !== $invoice->void_reason) $fail();
+                continue;
+            }
+            $readings = $invoice->readings()->orderBy('period_start')->orderBy('period_end')->orderBy('id')->lockForUpdate()->get();
+            $actualIds = array_map('intval', $readings->modelKeys());
+            sort($actualIds);
+            sort($ids);
+            if ($ids !== $actualIds || $invoice->status === 'cancelled') $fail();
+            foreach ($readings as $reading) {
+                $readingId = (int) $reading->id;
+                if (isset($links[$readingId]) || (int) $reading->meter_id !== (int) $invoice->meter_id
+                    || ! $reading->is_invoiced) $fail();
+                $links[$readingId] = [$id, true];
+            }
+            $quote = app(HistoricalTariffService::class)->quote($readings);
+            $minor = static fn ($value): int => \App\Support\FinancialAmount::parse((string) $value)->minor;
+            if ($minor($quote['total']) !== $minor($invoice->total_amount)
+                || $minor($quote['total']) !== $minor($invoice->consumption_fee)) $fail();
+            $lines = DB::table('invoice_tariff_lines')->where('invoice_id', $id)->orderBy('id')->lockForUpdate()->get();
+            if ($lines->count() !== count($quote['lines'])) $fail();
+            foreach ($lines as $i => $line) {
+                if ((int) $line->id <= $before['invoice_tariff_lines']['max']) $fail();
+                foreach ($quote['lines'][$i] as $key => $value) {
+                    if (in_array($key, ['units', 'unit_price', 'amount'], true)
+                        ? $minor($line->$key) !== $minor($value)
+                        : (string) $line->$key !== (string) $value) $fail();
+                }
+            }
+            $counts['invoice_tariff_lines'] += $lines->count();
+            $expectedItems = [];
+            foreach (['consumption' => $invoice->consumption_fee, 'previous_balance' => $invoice->previous_balance] as $kind => $amount) {
+                if ($minor($amount) > 0) $expectedItems[$kind] = $minor($amount);
+            }
+            $items = DB::table('invoice_items')->where('invoice_id', $id)->lockForUpdate()->get();
+            if ($items->count() !== count($expectedItems)) $fail();
+            foreach ($items as $item) {
+                if ((int) $item->id <= $before['invoice_items']['max'] || $item->deleted_at !== null
+                    || ($expectedItems[$item->type] ?? null) !== $minor($item->amount)) $fail();
+                unset($expectedItems[$item->type]);
+            }
+            if ($expectedItems !== []) $fail();
+            $counts['invoice_items'] += $items->count();
+        }
+        ksort($links);
+        if ($links !== $after['links']) $fail();
+        foreach ($counts as $table => $count) {
+            if ($after[$table]['count'] !== $before[$table]['count'] + $count) $fail();
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -1045,8 +1152,9 @@ final class FinancialWriteGate
             $refundBefore = $role === 'runtime' ? $this->refundDocumentWatermark() : null;
             $allocationBefore = $role === 'runtime' ? $this->allocationWatermarks() : null;
             $voidBefore = $role === 'runtime' ? $this->receiptVoidState() : null;
+            $invoiceDetailBefore = $role === 'runtime' ? $this->invoiceDetailState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => [], 'invoice_details' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -1064,6 +1172,7 @@ final class FinancialWriteGate
                     $this->assertRefundDocuments($context, $refundBefore);
                     $this->assertAllocationWrites($allocationBefore);
                     $this->assertReceiptVoidWrites($voidBefore);
+                    $this->assertInvoiceDetails($invoiceDetailBefore);
                 }
                 return $result;
             } finally {
