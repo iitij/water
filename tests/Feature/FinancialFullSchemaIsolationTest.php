@@ -1463,6 +1463,53 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(-20, app(\App\Services\TransactionService::class)->accountBalanceMinor($autoSubscriber));
                 $this->assertDatabaseCount('financial_posting_operations', 25);
                 $this->assertDatabaseCount('financial_posting_events', 28);
+
+                // A separate January bank account and independently recorded
+                // fee: no manual amount and no mutation of prior closed periods.
+                app('auth')->forgetGuards();
+                $bank = ['code' => 'QA-JAN-BANK', 'name' => 'Synthetic January bank', 'channel' => 'bank',
+                    'opening_on' => '2027-01-31', 'opening_amount' => '50.00',
+                    'opening_reference' => 'QA-JAN-BANK-OPEN', 'opening_evidence' => 'Synthetic independent bank opening evidence',
+                    'operation_uuid' => '67777777-7777-4777-8777-777777777777'];
+                $bankId = $this->postJson('/api/treasury/accounts', $bank, $requestHeaders)
+                    ->assertOk()->json('account.id');
+                $statementPath = '/api/treasury/accounts/'.$bankId.'/bank-statements';
+                $statementPayload = ['reference' => 'QA-JAN-BANK-STMT', 'from_date' => '2027-01-31',
+                    'to_date' => '2027-01-31', 'opening_amount' => '50.00', 'closing_amount' => '49.50',
+                    'evidence' => 'Synthetic independent statement evidence', 'lines' => [
+                        ['bank_reference' => 'QA-JAN-FEE-LINE', 'booked_on' => '2027-01-31', 'amount' => '-0.50'],
+                    ]];
+                $this->postJson($statementPath, array_replace($statementPayload, ['closing_amount' => '49.00']), $requestHeaders)
+                    ->assertUnprocessable();
+                $statement = $this->postJson($statementPath, $statementPayload, $requestHeaders)
+                    ->assertOk()->assertJsonPath('statement_integrity_matches', true)
+                    ->assertJsonPath('fully_matched', false)->json();
+                $statementId = $statement['statement']['id'];
+                $lineId = $statement['unmatched_bank_lines'][0]['id'];
+                $this->postJson($statementPath, $statementPayload, $requestHeaders)->assertOk()
+                    ->assertJsonPath('statement.id', $statementId);
+                $feePath = '/api/treasury/bank-statements/'.$statementId.'/fees';
+                $fee = ['line_id' => $lineId, 'reference' => 'QA-JAN-BANK-FEE',
+                    'reason' => 'Synthetic documented bank service fee', 'evidence' => 'Synthetic independent bank fee evidence',
+                    'operation_uuid' => '68888888-8888-4888-8888-888888888888'];
+                $this->postJson($feePath, $fee, $requestHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                $this->postJson($feePath, $fee + ['amount' => '1.00'], $reviewHeaders)->assertUnprocessable();
+                $this->postJson($feePath, array_diff_key($fee, ['operation_uuid' => true]), $reviewHeaders)->assertUnprocessable();
+                $feeResult = $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('reconciliation.fully_matched', true)
+                    ->assertJsonPath('reconciliation.closing_difference_minor', 0)->json();
+                $this->assertSame(50, (int) $feeResult['fee']['amount_minor']);
+                $this->assertSame(-50, (int) $feeResult['posting']['amount_minor']);
+                $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()->assertJsonPath('fee.id', $feeResult['fee']['id']);
+                $this->assertDatabaseCount('bank_statements', 1);
+                $this->assertDatabaseCount('bank_statement_lines', 1);
+                $this->assertDatabaseCount('treasury_bank_fees', 1);
+                $this->assertDatabaseCount('bank_statement_matches', 1);
+                $this->assertDatabaseCount('financial_posting_operations', 27);
+                $this->assertDatabaseCount('financial_posting_events', 30);
+                $this->assertSame(4950, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
+                $this->assertSame(-20, app(\App\Services\TransactionService::class)->accountBalanceMinor($autoSubscriber));
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
