@@ -2064,17 +2064,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'operation_uuid' => $foreignTillReceipt['sync_uuid'],
                 ]);
                 app('auth')->forgetGuards();
-                $cancelledReceipt = array_replace($tillReceipt, ['amount' => '0.03',
-                    'sync_uuid' => '74000000-0000-4000-8000-000000000001']);
+                $cancelledReceipt = array_replace($tillReceipt, ['amount' => '0.04',
+                    'sync_uuid' => '76000000-0000-4000-8000-000000000001']);
                 $cancelledId = $this->postJson('/api/payments', $cancelledReceipt, $lossCollectorHeaders)
                     ->assertCreated()->json('payment.id');
                 $voidId = $this->postJson('/api/payments/'.$cancelledId.'/void', [
                     'reason' => 'Synthetic pre-count receipt reversal',
-                    'intent_uuid' => '74000000-0000-4000-8000-000000000002',
+                    'intent_uuid' => '76000000-0000-4000-8000-000000000002',
                 ], $lossCollectorHeaders)->assertStatus(202)->json('request_id');
                 app('auth')->forgetGuards();
                 $this->postJson('/api/payments/'.$cancelledId.'/void-decision', ['approve' => true,
-                    'request_id' => $voidId, 'operation_uuid' => '74000000-0000-4000-8000-000000000003',
+                    'request_id' => $voidId, 'operation_uuid' => '76000000-0000-4000-8000-000000000003',
                     'notes' => 'Independent pre-count decision'], $reviewHeaders)->assertOk();
                 app('auth')->forgetGuards();
                 $this->postJson('/api/cash-sessions/'.$newSessionId.'/close', ['counted_amount' => '0.07'],
@@ -2427,8 +2427,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame(7, $tillRow['recognized_counted_minor']);
                     $this->assertSame(7, $tillRow['received_minor']);
                     $this->assertSame(0, $tillRow['closing_minor']);
-                    $this->assertSame(10, $tillRow['source_evidence']['gross_collections_minor']);
-                    $this->assertSame(3, $tillRow['source_evidence']['voided_minor']);
+                    $this->assertSame(11, $tillRow['source_evidence']['gross_collections_minor']);
+                    $this->assertSame(4, $tillRow['source_evidence']['voided_minor']);
                     $this->assertSame(7, $tillRow['source_evidence']['expected_minor']);
                     $this->assertSame(0, $tillRow['source_evidence']['variance_minor']);
                     $this->assertTrue($tillRow['source_evidence']['variance_disposition_verified']);
