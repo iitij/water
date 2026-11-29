@@ -235,6 +235,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $deny("UPDATE {$table} SET {$column} = {$column} WHERE 1 = 0");
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
                     }
+                    $this->assertTrue($report[$role]['authority_write_isolated'], json_encode($report));
+                    foreach (['users' => 'id', 'roles' => 'id', 'permissions' => 'id',
+                        'model_has_roles' => 'role_id', 'model_has_permissions' => 'permission_id',
+                        'role_has_permissions' => 'role_id', 'personal_access_tokens' => 'id',
+                        'devices' => 'id'] as $table => $column) {
+                        $deny("INSERT INTO {$table} ({$column}) SELECT {$column} FROM {$table} WHERE 1 = 0");
+                        $deny("UPDATE {$table} SET {$column} = {$column} WHERE 1 = 0");
+                        $deny("DELETE FROM {$table} WHERE 1 = 0");
+                    }
                     $deny('DELETE FROM transactions WHERE 1 = 0');
                     $deny('DELETE FROM treasury_accounts WHERE 1 = 0');
                 }

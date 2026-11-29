@@ -119,6 +119,30 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         }
     }
 
+    public function test_posting_worker_cannot_mutate_authority_or_credentials(): void
+    {
+        $service = new RuntimeDatabasePrivileges();
+        $safe = [self::USAGE,
+            "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
+            "GRANT INSERT ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE (\x60last_seen_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60devices\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
+        self::assertTrue($service->evaluateAuthorityIsolation('water_test', $safe)['accepted']);
+        foreach (['users', 'roles', 'permissions', 'model_has_roles', 'model_has_permissions',
+            'role_has_permissions', 'personal_access_tokens', 'devices'] as $table) {
+            foreach (['INSERT', 'UPDATE', 'DELETE'] as $privilege) {
+                $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+                self::assertTrue($service->evaluate('water_test', [...$safe, $grant], true)['accepted']);
+                $result = $service->evaluateAuthorityIsolation('water_test', [...$safe, $grant]);
+                self::assertFalse($result['accepted']);
+                self::assertContains('runtime_authority_table_write:'.$table, $result['issues']);
+            }
+        }
+        $broad = "GRANT INSERT ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
+        self::assertContains('runtime_authority_schema_write',
+            $service->evaluateAuthorityIsolation('water_test', [...$safe, $broad])['issues']);
+    }
+
     public function test_runtime_activity_grants_are_narrow_and_not_allowed_for_privileged_workers(): void
     {
         $service = new RuntimeDatabasePrivileges();

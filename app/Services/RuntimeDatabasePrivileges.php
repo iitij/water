@@ -35,6 +35,12 @@ final class RuntimeDatabasePrivileges
             $result['accepted'] = false;
             $result['issues'][] = 'runtime_connection_constraints_disabled';
         }
+        $authority = $this->evaluateAuthorityIsolation((string) $database, $grants);
+        $result['authority_write_isolated'] = $result['accepted'] && $authority['accepted'];
+        if (! $authority['accepted']) {
+            $result['accepted'] = false;
+            $result['issues'] = array_values(array_unique(array_merge($result['issues'], $authority['issues'])));
+        }
         $isolation = $this->evaluateCloseControlIsolation((string) $database, $grants, true);
         $result['close_control_write_isolated'] = $result['accepted'] && $isolation['accepted'];
         $result['close_control_issues'] = array_values(array_unique(array_merge($result['issues'], $isolation['issues'])));
@@ -45,6 +51,31 @@ final class RuntimeDatabasePrivileges
         $result['append_only_write_isolated'] = $result['accepted'] && $appendOnly['accepted'];
         $result['append_only_issues'] = array_values(array_unique(array_merge($result['issues'], $appendOnly['issues'])));
         return $result;
+    }
+
+    /** A posting worker must not be able to manufacture its own business
+     * actor, permissions, device or API credential. Narrow activity-column
+     * grants remain permitted by the base policy; ordinary table DML does not. */
+    public function evaluateAuthorityIsolation(string $database, array $grants): array
+    {
+        $issues = $this->evaluate($database, $grants, true)['issues'];
+        $protected = ['users', 'roles', 'permissions', 'model_has_roles',
+            'model_has_permissions', 'role_has_permissions', 'personal_access_tokens', 'devices'];
+        foreach ($grants as $grant) {
+            if (! is_string($grant) || ! preg_match('/\\AGRANT ([A-Z ,]+) ON (\\S+) TO /', trim($grant), $parts)) continue;
+            $rights = array_map('trim', explode(',', $parts[1]));
+            if (array_intersect($rights, ['INSERT', 'UPDATE', 'DELETE']) === []) continue;
+            $scope = $parts[2];
+            if (str_ends_with($scope, '.*')) {
+                $issues[] = 'runtime_authority_schema_write';
+                continue;
+            }
+            $table = strtolower(trim(substr($scope, strrpos($scope, '.') + 1), chr(96)));
+            if (in_array($table, $protected, true)) $issues[] = 'runtime_authority_table_write:'.$table;
+        }
+        $issues = array_values(array_unique($issues));
+        sort($issues, SORT_STRING);
+        return ['accepted' => $issues === [], 'issues' => $issues];
     }
 
     /** Defense in depth for immutable registry and ledger evidence. Ledger
