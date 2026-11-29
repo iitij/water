@@ -283,6 +283,10 @@ class TransactionService
             'subscriber_balance'
         );
         
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            app(FinancialSubscriberBalanceRoutine::class)->refresh($subscriber, $totalBalance);
+            return;
+        }
         if (! $subscriber->updateQuietly(['balance' => $totalBalance])) {
             throw new \RuntimeException('Subscriber balance cache was not persisted.');
         }

@@ -223,7 +223,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at', 'balance', 'updated_at'] as $column) {
                         $deny("UPDATE meters SET {$column} = {$column} WHERE 1 = 0");
                     }
-                    foreach (['id', 'name', 'square_id', 'subscription_start_date'] as $column) {
+                    foreach (['id', 'name', 'square_id', 'subscription_start_date', 'balance', 'updated_at'] as $column) {
                         $deny("UPDATE subscribers SET {$column} = {$column} WHERE 1 = 0");
                     }
                     $deny('UPDATE document_sequences SET period = period WHERE 1 = 0');
@@ -410,7 +410,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 config($identityConfig);
                 app()->instance('env', $originalEnvironment);
             }
-            $beforeProbeBalance = DB::table('subscribers')->where('id', $subscriber->id)->value('balance');
+            $beforeProbeBalance = DB::table('subscribers')->where('id', $subscriber->id)->sole();
             try {
                 DB::statement("SET SESSION time_zone = '+03:00'");
                 $utcReport = app(\App\Services\RuntimeDatabasePrivileges::class)->inspect();
@@ -430,7 +430,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             try {
                 $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     function () use ($subscriber): void {
-                        DB::table('subscribers')->where('id', $subscriber->id)->update(['balance' => '123.45']);
+                        app(\App\Services\TransactionService::class)->updateSubscriberBalance($subscriber);
                         DB::statement("SET SESSION time_zone = '+03:00'");
                     });
                 $this->fail('Session timezone drift was accepted at commit.');
@@ -439,14 +439,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } finally {
                 DB::statement("SET SESSION time_zone = '+00:00'");
             }
-            $this->assertSame($beforeProbeBalance, DB::table('subscribers')->where('id', $subscriber->id)->value('balance'));
+            $this->assertEquals($beforeProbeBalance, DB::table('subscribers')->where('id', $subscriber->id)->sole());
             $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseCount('financial_posting_operations', 0);
 
             try {
                 $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     function () use ($subscriber, $use): void {
-                        DB::table('subscribers')->where('id', $subscriber->id)->update(['balance' => '234.56']);
+                        app(\App\Services\TransactionService::class)->updateSubscriberBalance($subscriber);
                         $use('close');
                     });
                 $this->fail('Connection substitution accepted.');
@@ -455,7 +455,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } finally {
                 $use('runtime');
             }
-            $this->assertSame($beforeProbeBalance, DB::table('subscribers')->where('id', $subscriber->id)->value('balance'));
+            $this->assertEquals($beforeProbeBalance, DB::table('subscribers')->where('id', $subscriber->id)->sole());
             $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseCount('financial_posting_operations', 0);
             $deny('UPDATE tariff_catalog_locks SET marker = marker WHERE id = 1');
@@ -581,6 +581,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame([], $surface['issues']);
             $this->assertContains(['table' => 'document_sequences', 'right' => 'UPDATE', 'columns' => ['kind', 'last_number']], $surface['writes']);
             $this->assertNotContains('meters', array_column($surface['writes'], 'table'));
+            $this->assertNotContains(['table' => 'subscribers', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
             $this->assertContains(['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']], $surface['writes']);
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
@@ -599,8 +600,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
             }
-            // Subscriber cache still has direct grants; the meter projection
-            // now has no direct UPDATE grant. Both must remain unchanged.
+            // Neither ledger projection accepts direct UPDATE from the posting identity.
             $cacheSubscriberId = (int) $subscriber->id;
             $cacheMeterId = (int) $invoice['invoice']->meter_id;
             foreach (['subscribers' => $cacheSubscriberId, 'meters' => $cacheMeterId] as $cacheTable => $cacheId) {
@@ -609,11 +609,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                         fn () => DB::table($cacheTable)->where('id', $cacheId)->update(['balance' => '999.99']));
                     $this->fail('Unsupported balance projection committed.');
-                } catch (DomainException $error) {
-                    $this->assertSame('subscribers', $cacheTable);
-                    $this->assertSame('financial_gate_balance_projection_mismatch', $error->getMessage());
                 } catch (QueryException $error) {
-                    $this->assertSame('meters', $cacheTable);
                     $this->assertContains((int) $error->errorInfo[1], [1142, 1143]);
                 }
                 $this->assertSame(0, DB::transactionLevel());
@@ -628,6 +624,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertStringContainsString('Meter projection period is not open', $error->getMessage());
             }
             $this->assertEquals($beforeRoutine, DB::table('meters')->where('id', $cacheMeterId)->sole());
+            $beforeSubscriberRoutine = DB::table('subscribers')->where('id', $cacheSubscriberId)->sole();
+            try {
+                DB::statement('CALL financial_refresh_subscriber_balance(?, ?)', [$cacheSubscriberId, 0]);
+                $this->fail('Subscriber refresh accepted a missing accounting period.');
+            } catch (QueryException $error) {
+                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                $this->assertStringContainsString('Subscriber projection period is not open', $error->getMessage());
+            }
+            $this->assertEquals($beforeSubscriberRoutine, DB::table('subscribers')->where('id', $cacheSubscriberId)->sole());
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);

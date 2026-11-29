@@ -73,7 +73,7 @@ jobs:
           test -n "$QA_CONTAINER"
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
           php artisan migrate:fresh --force
-          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install();'
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install();'
       - name: Provision restricted identities and negative grant fixture
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
@@ -97,7 +97,8 @@ jobs:
           GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_runtime'@'%';
           GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_review'@'%';
           GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_close'@'%';
-          GRANT INSERT, UPDATE (balance, updated_at) ON water_test.subscribers TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.subscribers TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_refresh_subscriber_balance TO 'water_full_runtime'@'%';
           GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_runtime'@'%';
           GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_refresh_meter_balance TO 'water_full_runtime'@'%';
