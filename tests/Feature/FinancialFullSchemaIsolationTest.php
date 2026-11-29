@@ -243,7 +243,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     foreach (['users' => 'id', 'roles' => 'id', 'permissions' => 'id',
                         'model_has_roles' => 'role_id', 'model_has_permissions' => 'permission_id',
                         'role_has_permissions' => 'role_id', 'personal_access_tokens' => 'id',
-                        'devices' => 'id'] as $table => $column) {
+                        'devices' => 'id', 'settings' => 'id', 'tariffs' => 'id'] as $table => $column) {
                         $deny("INSERT INTO {$table} ({$column}) SELECT {$column} FROM {$table} WHERE 1 = 0");
                         $deny("UPDATE {$table} SET {$column} = {$column} WHERE 1 = 0");
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
@@ -1303,7 +1303,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $heldPeriod = DB::transaction(fn () => app(\App\Services\FinancialHeldLiabilityPeriodDiagnostic::class)->inspect($periodId));
             $this->assertTrue($heldPeriod['registered_held_subledger_rollforward_verified'], json_encode($heldPeriod));
             foreach (['recognized_minor' => 500, 'assigned_minor' => 500, 'paid_minor' => 200,
-                'credited_minor' => 300, 'recorded_closing_identified_minor' => 0,
+                'credited_minor' => 300, 'authorized_minor' => 400, 'cancelled_authorization_minor' => 200,
+                'recorded_closing_identified_minor' => 0,
                 'recorded_closing_unidentified_minor' => 0, 'recorded_closing_pending_payout_minor' => 0] as $key => $expectedMinor) {
                 $this->assertSame($expectedMinor, $heldPeriod['totals'][$key], $key);
             }

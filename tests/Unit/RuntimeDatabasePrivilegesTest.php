@@ -139,7 +139,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluateAuthorityIsolation('water_test', $safe)['accepted']);
         foreach (['users', 'roles', 'permissions', 'model_has_roles', 'model_has_permissions',
-            'role_has_permissions', 'personal_access_tokens', 'devices'] as $table) {
+            'role_has_permissions', 'personal_access_tokens', 'devices', 'settings', 'tariffs'] as $table) {
             foreach (['INSERT', 'UPDATE', 'DELETE'] as $privilege) {
                 $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
                 self::assertTrue($service->evaluate('water_test', [...$safe, $grant], true)['accepted']);

@@ -54,14 +54,16 @@ final class RuntimeDatabasePrivileges
         return $result;
     }
 
-    /** A posting worker must not be able to manufacture its own business
-     * actor, permissions, device or API credential. Narrow activity-column
-     * grants remain permitted by the base policy; ordinary table DML does not. */
+    /** A posting worker must not manufacture its own business actor,
+     * permissions, device, API credential, or alter the financial policies
+     * and tariff catalog used to authorize and price prospective documents.
+     * Narrow activity-column grants remain permitted by the base policy. */
     public function evaluateAuthorityIsolation(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
         $protected = ['users', 'roles', 'permissions', 'model_has_roles',
-            'model_has_permissions', 'role_has_permissions', 'personal_access_tokens', 'devices'];
+            'model_has_permissions', 'role_has_permissions', 'personal_access_tokens', 'devices',
+            'settings', 'tariffs'];
         foreach ($grants as $grant) {
             if (! is_string($grant) || ! preg_match('/\\AGRANT ([A-Z ,]+) ON (\\S+) TO /', trim($grant), $parts)) continue;
             $rights = array_map('trim', explode(',', $parts[1]));
