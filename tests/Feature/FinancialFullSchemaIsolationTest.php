@@ -1118,14 +1118,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             // must never discharge the actual identified liability.
             $cancelUuid = '10000029-1111-4111-8111-111111111111';
             $cancelEvidence = 'Synthetic independent withdrawal of unused payout authorization';
-            $beforeCancel = $held->inspect($lotId);
+            $inspectHeld = fn () => DB::transaction(fn () => $held->inspect($lotId));
+            $beforeCancel = $inspectHeld();
             $cancelTreasury = DB::table('treasury_postings')->count();
             $cancelOps = DB::table('financial_posting_operations')->count();
             $cancelEvents = DB::table('financial_posting_events')->count();
             $this->assertTrue($held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
                 'QA-FULL-HELD-CANCEL-AUTH', 'Synthetic prior authorization to be withdrawn independently',
                 $cancelUuid, $date, $postingNow)['created']);
-            $this->assertSame(200, $held->inspect($lotId)['pending_authorized_minor']);
+            $this->assertSame(200, $inspectHeld()['pending_authorized_minor']);
             try {
                 $held->cancelPayoutAuthorization($surplusCollector, $cancelUuid, $cancelEvidence, $date, $postingNow);
                 $this->fail('Payout executor cancelled own authorization.');
@@ -1149,8 +1150,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_cash_payout_authorization_mismatch', $error->getMessage());
             }
-            $this->assertSame(0, $held->inspect($lotId)['pending_authorized_minor']);
-            $this->assertSame($beforeCancel['outstanding_minor'], $held->inspect($lotId)['outstanding_minor']);
+            $this->assertSame(0, $inspectHeld()['pending_authorized_minor']);
+            $this->assertSame($beforeCancel['outstanding_minor'], $inspectHeld()['outstanding_minor']);
             $this->assertDatabaseCount('treasury_postings', $cancelTreasury);
             $this->assertDatabaseCount('financial_posting_operations', $cancelOps);
             $this->assertDatabaseCount('financial_posting_events', $cancelEvents);
