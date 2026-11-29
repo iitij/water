@@ -34,14 +34,15 @@ final class FinancialLedgerInsertRoutine
         ] as [$type, $class, $table, $owner, $amount, $meter]) {
             $hex = strtoupper(bin2hex($class));
             $provenance = $meter ? 'd.meter_id, d.retired_meter_id, d.retired_meter_code' : 'NULL, NULL, NULL';
+            // Read and lock the source in a separate statement. An INSERT
+            // SELECT would make the source unavailable to the ledger trigger's
+            // locking read (MySQL error 1442).
             $branches[] = "WHEN BINARY p_type = BINARY '{$type}' THEN
-                INSERT INTO transactions (subscriber_id, meter_id, retired_meter_id, retired_meter_code,
-                    type, amount, description, reference_id, reference_type, created_at, updated_at)
-                SELECT d.{$owner}, {$provenance}, '{$type}', {$amount}, p_description, d.id,
-                    CONVERT(UNHEX('{$hex}') USING utf8mb4), p_recorded_at, p_recorded_at
-                FROM {$table} d WHERE d.id = p_source
-                    AND NOT EXISTS (SELECT 1 FROM transactions t WHERE HEX(t.reference_type) = '{$hex}'
-                        AND t.reference_id = p_source AND BINARY t.type = BINARY '{$type}');";
+                SELECT d.{$owner}, {$provenance}, {$amount},
+                    CONVERT(UNHEX('{$hex}') USING utf8mb4)
+                    INTO source_owner, source_meter, source_retired_meter, source_retired_code,
+                        source_amount, source_class
+                FROM {$table} d WHERE d.id = p_source FOR UPDATE;";
         }
         DB::unprepared('CREATE PROCEDURE '.self::NAME."(IN p_type VARCHAR(32), IN p_source BIGINT UNSIGNED,
             IN p_description TEXT, IN p_recorded_at DATETIME, IN p_period BIGINT UNSIGNED)
@@ -49,6 +50,13 @@ final class FinancialLedgerInsertRoutine
             BEGIN
                 DECLARE active_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE open_period BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE source_owner BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE source_meter BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE source_retired_meter BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE source_retired_code TEXT DEFAULT NULL;
+                DECLARE source_amount DECIMAL(65,2) DEFAULT NULL;
+                DECLARE source_class VARCHAR(255) DEFAULT NULL;
+                DECLARE existing_id BIGINT UNSIGNED DEFAULT NULL;
                 SELECT scope_key INTO active_scope FROM financial_scopes WHERE scope_key = 'water'
                     AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
                     AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
@@ -66,8 +74,21 @@ final class FinancialLedgerInsertRoutine
                 CASE ".implode(' ', $branches)."
                     ELSE SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append type unsupported';
                 END CASE;
-                IF ROW_COUNT() <> 1 THEN
+                IF source_owner IS NULL OR source_amount IS NULL OR source_class IS NULL THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append source missing or already posted';
+                END IF;
+                SELECT id INTO existing_id FROM transactions
+                    WHERE BINARY reference_type = BINARY source_class AND reference_id = p_source
+                    AND BINARY type = BINARY p_type LIMIT 1 FOR UPDATE;
+                IF existing_id IS NOT NULL THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append source missing or already posted';
+                END IF;
+                INSERT INTO transactions (subscriber_id, meter_id, retired_meter_id, retired_meter_code,
+                    type, amount, description, reference_id, reference_type, created_at, updated_at)
+                    VALUES (source_owner, source_meter, source_retired_meter, source_retired_code,
+                        p_type, source_amount, p_description, p_source, source_class, p_recorded_at, p_recorded_at);
+                IF ROW_COUNT() <> 1 THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append did not insert exactly one row';
                 END IF;
                 SELECT LAST_INSERT_ID() AS ledger_id;
             END");
