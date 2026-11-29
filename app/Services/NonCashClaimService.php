@@ -34,7 +34,7 @@ final class NonCashClaimService
             || mb_strlen($reference) < 3 || mb_strlen($reference) > 150
             || ! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > today()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             throw ValidationException::withMessages(['claim' => 'بيانات طلب التحصيل غير صالحة.']);
         }
         $minor = (int) $parts[1] * 100 + (int) str_pad($parts[2] ?? '', 2, '0');
