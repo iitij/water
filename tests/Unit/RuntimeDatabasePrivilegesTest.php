@@ -16,11 +16,11 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         $service = new RuntimeDatabasePrivileges();
         $read = "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
         $insert = "GRANT INSERT ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'";
-        $narrow = "GRANT INSERT, UPDATE (\x60last_number\x60, \x60kind\x60) ON \x60water_test\x60.\x60document_sequences\x60 TO 'runtime'@'localhost'";
+        $narrow = "GRANT INSERT, UPDATE (\x60invoice_id\x60, \x60is_invoiced\x60) ON \x60water_test\x60.\x60readings\x60 TO 'runtime'@'localhost'";
         $surface = $service->directDmlSurface('water_test', [self::USAGE, $read, $insert, $narrow]);
         self::assertSame(['observed' => true, 'writes' => [
-            ['table' => 'document_sequences', 'right' => 'INSERT', 'columns' => ['*']],
-            ['table' => 'document_sequences', 'right' => 'UPDATE', 'columns' => ['kind', 'last_number']],
+            ['table' => 'readings', 'right' => 'INSERT', 'columns' => ['*']],
+            ['table' => 'readings', 'right' => 'UPDATE', 'columns' => ['invoice_id', 'is_invoiced']],
             ['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']],
         ], 'issues' => []], $surface);
         self::assertSame(['observed' => true, 'writes' => [], 'issues' => []],
@@ -160,7 +160,6 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_meter_balance\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_subscriber_balance\x60 TO 'runtime'@'localhost'",
-            "GRANT INSERT, UPDATE (\x60kind\x60, \x60last_number\x60) ON \x60water_test\x60.\x60document_sequences\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60settlement_basis\x60, \x60expected_amount\x60, \x60counted_amount\x60, \x60variance_amount\x60, \x60state\x60, \x60closed_at\x60, \x60closing_notes\x60, \x60approved_at\x60, \x60approved_by\x60, \x60approval_notes\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60cash_sessions\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60, \x60decided_by\x60, \x60decision_evidence\x60, \x60decided_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60noncash_collection_claims\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60, \x60decided_by\x60, \x60decided_at\x60, \x60settlement_method\x60, \x60evidence_reference\x60, \x60bank_clearance_reference\x60, \x60evidence\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60late_receipt_reviews\x60 TO 'runtime'@'localhost'",
@@ -168,7 +167,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
         foreach (['squares' => 'UPDATE', 'historical_invoice_corrections' => 'INSERT',
             'held_cash_release_journal' => 'INSERT', 'settings' => 'UPDATE',
-            'transactions' => 'UPDATE', 'meters' => 'INSERT', 'payments' => 'DELETE',
+            'transactions' => 'UPDATE', 'meters' => 'INSERT', 'payments' => 'DELETE', 'document_sequences' => 'INSERT',
             'treasury_held_cash_payout_cancellations' => 'UPDATE'] as $table => $right) {
             $grant = "GRANT {$right} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             self::assertTrue($service->evaluate('water_test', [...$safe, $grant], true)['accepted']);

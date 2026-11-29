@@ -123,7 +123,7 @@ final class RuntimeDatabasePrivileges
     public function evaluatePostingWriteManifest(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
-        $insertOnly = ['readings', 'subscribers', 'document_sequences', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines', 'transactions',
+        $insertOnly = ['readings', 'subscribers', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines', 'transactions',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events',
             'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
             'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
@@ -294,7 +294,6 @@ final class RuntimeDatabasePrivileges
                 trim($grant), $activity)) {
                 $allowed = ['devices' => ['last_seen_at', 'updated_at'],
                     'personal_access_tokens' => ['last_used_at', 'updated_at'],
-                    'document_sequences' => ['kind', 'last_number'],
                     'cash_sessions' => ['settlement_basis', 'expected_amount', 'counted_amount',
                         'variance_amount', 'state', 'closed_at', 'closing_notes', 'approved_at',
                         'approved_by', 'approval_notes', 'updated_at'],
@@ -310,7 +309,7 @@ final class RuntimeDatabasePrivileges
                 $table = $activity[3];
                 $insert = $activity[1] !== '';
                 if (isset($allowed[$table]) && array_diff($columns, $allowed[$table]) === []
-                    && (! $insert || in_array($table, ['document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews', 'invoices', 'payments', 'readings'], true))) {
+                    && (! $insert || in_array($table, ['cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews', 'invoices', 'payments', 'readings'], true))) {
                     $hasDml = true;
                     continue;
                 }

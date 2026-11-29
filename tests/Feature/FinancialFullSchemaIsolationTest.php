@@ -226,7 +226,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     foreach (['id', 'name', 'square_id', 'subscription_start_date', 'balance', 'updated_at'] as $column) {
                         $deny("UPDATE subscribers SET {$column} = {$column} WHERE 1 = 0");
                     }
-                    $deny('UPDATE document_sequences SET period = period WHERE 1 = 0');
+                    foreach (['period', 'kind', 'last_number'] as $column) {
+                        $deny("UPDATE document_sequences SET {$column} = {$column} WHERE 1 = 0");
+                    }
+                    $deny('INSERT INTO document_sequences (kind, period, last_number) SELECT kind, period, last_number FROM document_sequences WHERE 1 = 0');
                     foreach (['id', 'user_id', 'square_id', 'session_date', 'opening_amount', 'opened_at', 'opening_notes', 'created_at'] as $column) {
                         $deny("UPDATE cash_sessions SET {$column} = {$column} WHERE 1 = 0");
                     }
@@ -579,7 +582,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $surface = $writerInventory['runtime_direct_dml_surface'];
             $this->assertTrue($surface['observed']);
             $this->assertSame([], $surface['issues']);
-            $this->assertContains(['table' => 'document_sequences', 'right' => 'UPDATE', 'columns' => ['kind', 'last_number']], $surface['writes']);
+            $this->assertNotContains('document_sequences', array_column($surface['writes'], 'table'));
             $this->assertNotContains('meters', array_column($surface['writes'], 'table'));
             $this->assertNotContains(['table' => 'subscribers', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
             $this->assertContains(['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']], $surface['writes']);
@@ -587,8 +590,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
             $this->assertFalse($writerInventory['complete_writer_coverage_verified']);
             $this->assertFalse($writerInventory['closure_authorized']);
+            $deny("UPDATE document_sequences SET last_number = last_number + 1 WHERE kind = 'INV' AND period = '202611'");
+            $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+            $this->assertTrue(app(\App\Services\FinancialDocumentSequenceProtection::class)->active());
             foreach ([
-                fn () => DB::table('document_sequences')->where('kind', 'INV')->where('period', '202611')->increment('last_number'),
                 fn () => app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', '202611'),
             ] as $untrackedSequence) {
                 try {
@@ -658,6 +663,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid,
                 $postingNow, invoiceId: (int) $invoice['invoice']->id)['registry_created']);
+            $jump = (array) DB::table('invoices')->where('id', $invoice['invoice']->id)->sole();
+            unset($jump['id']);
+            $jump['bill_number'] = 'INV-202611-999999';
+            try {
+                DB::table('invoices')->insert($jump);
+                $this->fail('Nonsequential document number accepted.');
+            } catch (QueryException $error) {
+                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                $this->assertStringContainsString('Document sequence does not match next number', $error->getMessage());
+            }
+            $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+            $this->assertDatabaseMissing('invoices', ['bill_number' => $jump['bill_number']]);
             // A source document without its own new registered ledger entry
             // must be rejected even inside the real runtime's open-period gate.
             foreach ([
