@@ -100,6 +100,87 @@ final class FinancialWriteGate
         }
     }
 
+    /** Cash observations and their decisions are evidence, not postings. */
+    public static function recordCashObservationWrite(string $kind, int $id): void
+    {
+        self::currentContext();
+        if ($id <= 0 || ! in_array($kind, ['count', 'review'], true)) {
+            throw new DomainException('financial_gate_cash_observation_mismatch');
+        }
+        if (self::$current['role'] !== 'runtime') return;
+        if (isset(self::$current['cash_observation_writes'][$kind][$id])) {
+            throw new DomainException('financial_gate_cash_observation_mismatch');
+        }
+        self::$current['cash_observation_writes'][$kind][$id] = true;
+    }
+
+    private function cashObservationWatermarks(): array
+    {
+        $result = [];
+        foreach (['count' => 'treasury_cash_counts', 'review' => 'treasury_cash_count_reviews'] as $kind => $table) {
+            $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+            $result[$kind] = ['count' => $this->counter($row->row_count),
+                'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+        }
+        return $result;
+    }
+
+    private function assertCashObservationWrites(array $context, array $before): void
+    {
+        $after = $this->cashObservationWatermarks();
+        foreach (['count' => 'treasury_cash_counts', 'review' => 'treasury_cash_count_reviews'] as $kind => $table) {
+            $writes = self::$current['cash_observation_writes'][$kind] ?? [];
+            if ($after[$kind]['count'] !== $before[$kind]['count'] + count($writes)) {
+                throw new DomainException('financial_gate_cash_observation_mismatch');
+            }
+            foreach (array_keys($writes) as $id) {
+                $doc = DB::table($table)->where('id', $id)->lockForUpdate()->first();
+                $audit = \App\Models\AuditEvent::query()
+                    ->where('event', $kind === 'count' ? 'treasury.cash_count_recorded' : 'treasury.cash_count_reviewed')
+                    ->where('entity_type', $kind === 'count' ? 'treasury_cash_count' : 'treasury_cash_count_review')
+                    ->where('entity_id', (string) $id)->lockForUpdate()->get();
+                if ($id <= $before[$kind]['max'] || ! $doc || $audit->count() !== 1) {
+                    throw new DomainException('financial_gate_cash_observation_mismatch');
+                }
+                $proof = $audit->first();
+                $data = $proof->after;
+                $day = static fn (string $value): string => (new DateTimeImmutable($value, new DateTimeZone('UTC')))
+                    ->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
+                if (! is_array($data) || $day($doc->created_at) !== $context['effective_on']
+                    || $day($proof->getRawOriginal('occurred_at')) !== $context['effective_on']) {
+                    throw new DomainException('financial_gate_cash_observation_mismatch');
+                }
+                if ($kind === 'count') {
+                    $expected = ['treasury_account_id' => (int) $doc->treasury_account_id,
+                        'counted_by' => (int) $doc->counted_by, 'reference' => $doc->reference,
+                        'counted_minor' => (int) $doc->counted_minor, 'recorded_minor' => (int) $doc->recorded_minor,
+                        'variance_minor' => (int) $doc->variance_minor, 'evidence' => $doc->evidence,
+                        'ledger_hash' => $doc->ledger_hash];
+                    if ((int) $proof->actor_user_id !== (int) $doc->counted_by
+                        || $day($doc->observed_at) !== $context['effective_on']) {
+                        throw new DomainException('financial_gate_cash_observation_mismatch');
+                    }
+                } else {
+                    $count = DB::table('treasury_cash_counts')->where('id', $doc->treasury_cash_count_id)
+                        ->lockForUpdate()->first();
+                    $expected = ['treasury_cash_count_id' => (int) $doc->treasury_cash_count_id,
+                        'reviewed_by' => (int) $doc->reviewed_by, 'accepted' => (bool) $doc->accepted,
+                        'evidence' => $doc->evidence, 'financial_adjustment_created' => false];
+                    if (! $count || (int) $count->counted_by === (int) $doc->reviewed_by
+                        || (int) $proof->actor_user_id !== (int) $doc->reviewed_by
+                        || $doc->created_at < $count->observed_at) {
+                        throw new DomainException('financial_gate_cash_observation_mismatch');
+                    }
+                }
+                foreach ($expected as $key => $value) {
+                    if (! array_key_exists($key, $data) || $data[$key] !== $value) {
+                        throw new DomainException('financial_gate_cash_observation_mismatch');
+                    }
+                }
+            }
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -488,8 +569,9 @@ final class FinancialWriteGate
             $registryBefore = $role === 'runtime' ? $this->registryCounts($scope) : null;
             $sourcesBefore = $role === 'runtime' ? $this->sourceWatermarks() : null;
             $authorityBefore = $role === 'runtime' ? $this->heldAuthorityCounts() : null;
+            $cashBefore = $role === 'runtime' ? $this->cashObservationWatermarks() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -499,6 +581,7 @@ final class FinancialWriteGate
                     $this->assertRegistryWrites($context, $registryBefore);
                     $this->assertSourceWrites($sourcesBefore);
                     $this->assertHeldAuthorityWrites($context, $authorityBefore);
+                    $this->assertCashObservationWrites($context, $cashBefore);
                 }
                 return $result;
             } finally {

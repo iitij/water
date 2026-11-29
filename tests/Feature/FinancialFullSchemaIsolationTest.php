@@ -971,6 +971,29 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('count.id', $countId);
             $this->assertSame(500, (int) $count['count']['variance_minor']);
+            // Raw count and review documents inside a gate are still
+            // rejected unless the reviewed service tracked their creation.
+            $rawCount = (array) DB::table('treasury_cash_counts')->where('id', $countId)->sole();
+            unset($rawCount['id']);
+            $rawCount['reference'] = 'QA-UNTRACKED-CASH-COUNT';
+            foreach ([
+                fn () => DB::table('treasury_cash_counts')->insert($rawCount),
+                fn () => DB::table('treasury_cash_count_reviews')->insert([
+                    'treasury_cash_count_id' => $countId, 'reviewed_by' => $receiver->id,
+                    'accepted' => true, 'evidence' => 'Synthetic untracked review evidence',
+                    'created_at' => now(), 'updated_at' => now()]),
+            ] as $rawObservation) {
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
+                        fn () => $rawObservation());
+                    $this->fail('Untracked cash observation committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_cash_observation_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseMissing('treasury_cash_counts', ['reference' => $rawCount['reference']]);
+                $this->assertDatabaseMissing('treasury_cash_count_reviews', ['treasury_cash_count_id' => $countId]);
+            }
             $reviewPath = '/api/treasury/cash-counts/'.$countId.'/review';
             $reviewPayload = ['accept' => true, 'evidence' => 'Synthetic independent review of treasury count'];
             $treasuryHttp($reviewPath, $reviewPayload, $issued->plainTextToken)->assertForbidden();

@@ -26,7 +26,7 @@ final class TreasuryCashCountService
                 if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                     throw new \DomainException('financial_scope_configured_retry');
                 }
-                return $work($actor);
+                return $work($actor, false);
             }, 3);
         }
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -46,7 +46,7 @@ final class TreasuryCashCountService
                 abort_if($current->isDisabled(), 403);
                 $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($current);
-                return $work($current);
+                return $work($current, true);
             });
     }
 
@@ -206,7 +206,7 @@ final class TreasuryCashCountService
             throw ValidationException::withMessages(['count' => 'مبلغ الجرد أو مرجع الإثبات غير صالح.']);
         }
         $minor = Cash::input($amount, 'count', DecimalDomain::D14, digitsOnly: true);
-        return $this->observationTransaction($actor, function (User $actor) use ($id, $minor, $reference, $evidence): array {
+        return $this->observationTransaction($actor, function (User $actor, bool $gated) use ($id, $minor, $reference, $evidence): array {
             $this->lock();
             $account = $this->account($id);
             $existing = DB::table('treasury_cash_counts')->where('reference', $reference)->lockForUpdate()->first();
@@ -228,6 +228,7 @@ final class TreasuryCashCountService
                 'entity_type' => 'treasury_cash_count', 'entity_id' => $countId,
                 'actor_user_id' => $actor->id, 'after' => $record,
             ]);
+            if ($gated) FinancialWriteGate::recordCashObservationWrite('count', (int) $countId);
             return $this->report(DB::table('treasury_cash_counts')->find($countId), $account);
         });
     }
@@ -262,7 +263,7 @@ final class TreasuryCashCountService
     {
         app(TreasuryRegisterService::class)->authorize($actor);
         $evidence = $this->evidence($evidence);
-        return $this->observationTransaction($actor, function (User $actor) use ($id, $accept, $evidence): array {
+        return $this->observationTransaction($actor, function (User $actor, bool $gated) use ($id, $accept, $evidence): array {
             $this->lock();
             $count = DB::table('treasury_cash_counts')->where('id', $id)->lockForUpdate()->first();
             abort_unless($count, 404);
@@ -287,6 +288,7 @@ final class TreasuryCashCountService
                 'entity_type' => 'treasury_cash_count_review', 'entity_id' => $reviewId,
                 'actor_user_id' => $actor->id, 'after' => $record + ['financial_adjustment_created' => false],
             ]);
+            if ($gated) FinancialWriteGate::recordCashObservationWrite('review', (int) $reviewId);
             return $this->report($count, $account);
         });
     }
