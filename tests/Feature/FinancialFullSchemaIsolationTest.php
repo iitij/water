@@ -2068,6 +2068,65 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('transactions', $ledgerBeforeLoss + 1);
                 $this->assertDatabaseCount('financial_posting_operations', 36);
                 $this->assertDatabaseCount('financial_posting_events', 41);
+
+                // A new bank collection under the real restricted runtime:
+                // the pending claim does not move funds; clearance posts both
+                // the subscriber and bank effects exactly once.
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-31T10:00:00Z'));
+                app('auth')->forgetGuards();
+                $collectionBank = array_replace($bank, ['code' => 'QA-JAN-COLLECTION-BANK',
+                    'name' => 'Synthetic January collection bank',
+                    'opening_reference' => 'QA-JAN-COLLECTION-OPEN',
+                    'operation_uuid' => '72000000-0000-4000-8000-000000000001']);
+                $collectionBankId = $this->postJson('/api/treasury/accounts', $collectionBank, $requestHeaders)
+                    ->assertOk()->json('account.id');
+                $collectionStatement = array_replace($statementPayload, [
+                    'reference' => 'QA-JAN-COLLECTION-STMT', 'closing_amount' => '50.40',
+                    'lines' => [
+                        ['bank_reference' => 'QA-JAN-COLLECTION-WRONG', 'booked_on' => '2027-01-31', 'amount' => '0.10'],
+                        ['bank_reference' => 'QA-JAN-COLLECTION-LINE', 'booked_on' => '2027-01-31', 'amount' => '0.30'],
+                    ],
+                ]);
+                $collectionStatementId = $this->postJson('/api/treasury/accounts/'.$collectionBankId.'/bank-statements',
+                    $collectionStatement, $requestHeaders)->assertOk()->json('statement.id');
+                $claim = ['sync_uuid' => '72000000-0000-4000-8000-000000000002',
+                    'subscriber_id' => $autoSubscriber->id, 'amount' => '0.30', 'payment_method' => 'bank_transfer',
+                    'instrument_reference' => 'QA-JAN-CLAIM-INSTRUMENT', 'instrument_on' => '2027-01-31'];
+                $beforeBankCredit = $ledger->accountBalanceMinor($autoSubscriber);
+                $beforeBankPostings = DB::table('treasury_postings')->count();
+                $beforeBankLedger = DB::table('transactions')->count();
+                $claimId = $this->postJson('/api/noncash-claims', $claim, $requestHeaders)
+                    ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
+                $this->postJson('/api/noncash-claims', $claim, $requestHeaders)->assertCreated()->assertJsonPath('claim.id', $claimId);
+                $this->assertDatabaseMissing('payments', ['sync_uuid' => $claim['sync_uuid']]);
+                $lineFor = static fn (string $ref) => DB::table('bank_statement_lines')
+                    ->where('bank_statement_id', $collectionStatementId)->where('bank_reference', $ref)->sole()->id;
+                $clear = ['statement_id' => $collectionStatementId, 'line_id' => $lineFor('QA-JAN-COLLECTION-LINE'),
+                    'reference' => 'QA-JAN-CLAIM-CLEAR', 'evidence' => 'Synthetic independent bank credit evidence'];
+                $clearPath = '/api/noncash-claims/'.$claimId.'/clear';
+                $this->postJson($clearPath, $clear, $requestHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                $this->postJson($clearPath, array_replace($clear, ['line_id' => $lineFor('QA-JAN-COLLECTION-WRONG')]),
+                    $reviewHeaders)->assertUnprocessable();
+                $this->assertDatabaseHas('noncash_collection_claims', ['id' => $claimId, 'status' => 'pending', 'payment_id' => null]);
+                $this->assertDatabaseCount('transactions', $beforeBankLedger);
+                $this->assertDatabaseCount('treasury_postings', $beforeBankPostings);
+                $this->assertSame($beforeBankCredit, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $claim['sync_uuid']]);
+                $cleared = $this->postJson($clearPath, $clear, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('claim.status', 'cleared')->json();
+                $this->postJson($clearPath, $clear, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('payment_id', $cleared['payment_id']);
+                $this->assertDatabaseHas('payments', ['id' => $cleared['payment_id'], 'sync_uuid' => $claim['sync_uuid'],
+                    'amount' => '0.30', 'cash_session_id' => null, 'payment_date' => '2027-01-31']);
+                $this->assertSame($beforeBankCredit + 30, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertSame(5030, $register->inspect($actor, (int) $collectionBankId)['provisional_recorded_balance_minor']);
+                $this->assertDatabaseCount('transactions', $beforeBankLedger + 1);
+                $this->assertDatabaseCount('treasury_postings', $beforeBankPostings + 1);
+                $this->assertDatabaseCount('treasury_bank_collections', 1);
+                $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $claim['sync_uuid'])->count());
+                $this->assertDatabaseCount('financial_posting_operations', 38);
+                $this->assertDatabaseCount('financial_posting_events', 44);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {

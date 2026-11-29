@@ -129,6 +129,8 @@ jobs:
           GRANT INSERT ON water_test.bank_statement_lines TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.bank_statement_matches TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.treasury_bank_fees TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.treasury_bank_collections TO 'water_full_runtime'@'%';
+          GRANT INSERT, UPDATE ON water_test.noncash_collection_claims TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.payment_refunds TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.payment_account_transfers TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.financial_carry_terms TO 'water_full_review'@'%';
