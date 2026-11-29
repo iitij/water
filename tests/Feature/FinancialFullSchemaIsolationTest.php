@@ -1782,6 +1782,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertSuccessful()->assertJsonPath('payment.id', $receiptId);
                 $this->assertDatabaseHas('payments', ['id' => $receiptId, 'cash_session_id' => $newSessionId,
                     'user_id' => $collector->id, 'payment_date' => '2027-01-31']);
+                app('auth')->forgetGuards();
+                $this->postJson('/api/payments', $tillReceipt, $requestHeaders)->assertStatus(409);
+                $foreignTillReceipt = array_replace($tillReceipt, [
+                    'sync_uuid' => '71000000-0000-4000-8000-000000000007',
+                ]);
+                $this->postJson('/api/payments', $foreignTillReceipt, $requestHeaders)->assertStatus(409);
+                $this->assertDatabaseMissing('payments', ['sync_uuid' => $foreignTillReceipt['sync_uuid']]);
+                $this->assertDatabaseMissing('financial_posting_operations', [
+                    'operation_uuid' => $foreignTillReceipt['sync_uuid'],
+                ]);
                 $this->assertSame($beforeCollection + 7, $ledger->accountBalanceMinor($autoSubscriber));
                 $this->assertDatabaseCount('transactions', $ledgerBeforeLoss + 1);
                 $this->assertDatabaseCount('financial_posting_operations', 36);
