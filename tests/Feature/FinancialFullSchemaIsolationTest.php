@@ -1598,9 +1598,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($lossSessionPath.'/handovers', $lossHandover, $requestHeaders)->assertOk();
                 $lossPath = $lossSessionPath.'/shortage';
                 $partial = ['account_id' => $lossAccountId, 'amount' => '0.20',
-                    'reference' => 'QA-JAN-LOSS-RECOVERY', 'evidence' => 'Synthetic partial physical cash recovery',
+                    'reference' => '00012345', 'evidence' => '000000012345',
                     'operation_uuid' => '71000000-0000-4000-8000-000000000004'];
-                $this->postJson($lossPath.'/recovery-proposals', $partial, $requestHeaders)->assertOk();
+                $recoveryProposalId = $this->postJson($lossPath.'/recovery-proposals', $partial, $requestHeaders)
+                    ->assertOk()->assertJsonPath('created', true)->json('proposal_id');
+                $this->postJson($lossPath.'/recovery-proposals', $partial, $requestHeaders)
+                    ->assertOk()->assertJsonPath('created', false)->assertJsonPath('proposal_id', $recoveryProposalId)
+                    ->assertJsonPath('cash_posted', false);
+                foreach ([['reference' => '0012345'], ['evidence' => '0000012345']] as $changed) {
+                    $this->postJson($lossPath.'/recovery-proposals', array_replace($partial, $changed), $requestHeaders)
+                        ->assertStatus(409);
+                }
                 app('auth')->forgetGuards();
                 $this->postJson($lossPath.'/recovery-approval', ['operation_uuid' => $partial['operation_uuid']],
                     $reviewHeaders)->assertOk();

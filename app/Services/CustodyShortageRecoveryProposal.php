@@ -82,7 +82,9 @@ final class CustodyShortageRecoveryProposal
                     if (! is_array($p)) throw new DomainException('shortage_recovery_proposal_conflict');
                     if (($p['operation_uuid'] ?? null) === $uuid) {
                         if ($recoveryMinor === null) $intent['recovery_minor'] = $p['recovery_minor'] ?? $p['shortage_minor'];
-                        if ($p != $intent || (int) $row->actor_user_id !== (int) $actor->id
+                        ksort($p);
+                        ksort($intent);
+                        if ($p !== $intent || (int) $row->actor_user_id !== (int) $actor->id
                             || $row->entity_type !== 'custody_shortage_recovery' || ! self::matchesIdentity($row, $sessionId, $uuid)) {
                             throw new DomainException('shortage_recovery_proposal_conflict');
                         }
