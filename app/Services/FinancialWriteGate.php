@@ -179,11 +179,6 @@ final class FinancialWriteGate
                             || $recovery->operation_uuid !== $uuid) {
                             throw new DomainException('financial_gate_source_write_mismatch');
                         }
-                        $verified = app(CustodyShortageRecoveryWriter::class)->leg($id);
-                        if ((string) $verified['amount_minor'] !== (string) $event->amount_minor
-                            || ! hash_equals($verified['source_hash'], $event->source_hash)) {
-                            throw new DomainException('financial_gate_source_write_mismatch');
-                        }
                         $expected[$recoveryTable][$recovery->id] = true;
                     }
                     // A confirmed unattributed surplus creates a liability
@@ -208,7 +203,25 @@ final class FinancialWriteGate
                         }
                     }
                 }
+                if ($event->source_type === 'treasury_opening') {
+                    $this->assertSourceLeg($event, app(TreasuryOpeningFundingEvidence::class)
+                        ->opening($id, self::$current['context']['effective_on']));
+                }
+                if ($event->source_type === 'treasury_posting') {
+                    $actual = match ($posting->kind) {
+                        'internal_transfer_out', 'internal_transfer_in' => app(TreasuryTransferEvidence::class)->leg($id),
+                        'cash_handover', 'payment_refund' => app(TreasuryCustodyEvidence::class)->leg($id),
+                        'collector_funding' => app(TreasuryOpeningFundingEvidence::class)
+                            ->funding($id, self::$current['context']['effective_on']),
+                        'custody_shortage_recovery' => app(CustodyShortageRecoveryWriter::class)->leg($id),
+                        'bank_fee', 'cash_count_adjustment' => app(TreasuryAdjustmentEvidence::class)->leg($id),
+                        'bank_collection', 'late_cash_receipt' => app(TreasuryCollectionEvidence::class)->leg($id),
+                        default => throw new DomainException('financial_gate_source_family_unverified'),
+                    };
+                    $this->assertSourceLeg($event, $actual);
+                }
                 if ($table === 'transactions') {
+                    $this->assertSourceLeg($event, app(FinancialLedgerEvidence::class)->leg($id));
                     $entry = DB::table('transactions')->where('id', $id)->lockForUpdate()->sole();
                     $documentTable = match ($entry->type) {
                         'invoice' => 'invoices',
@@ -234,6 +247,17 @@ final class FinancialWriteGate
             if ($after[$table]['count'] !== $before[$table]['count'] + count($ids)) {
                 throw new DomainException('financial_gate_source_write_mismatch');
             }
+        }
+    }
+
+    private function assertSourceLeg(object $event, array $actual): void
+    {
+        if ($actual['source_type'] !== $event->source_type
+            || $actual['source_id'] !== $event->source_id || $actual['leg'] !== $event->leg
+            || (string) $actual['amount_minor'] !== (string) $event->amount_minor
+            || $actual['currency'] !== $event->currency
+            || ! hash_equals($actual['source_hash'], $event->source_hash)) {
+            throw new DomainException('financial_gate_source_write_mismatch');
         }
     }
 

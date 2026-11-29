@@ -649,6 +649,32 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', 4);
             $this->assertSame(0, DB::transactionLevel());
 
+            // Correct registry structure and a new source identity do not
+            // establish that the registered fingerprint describes the source.
+            $forgedOpeningUuid = '10000020-1111-4111-8111-111111111111';
+            $forgedOpening = array_replace($unregistered, ['code' => 'QA-FORGED-OPENING',
+                'opening_reference' => 'QA-FORGED-OPENING-REF']);
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function (array $context) use ($forgedOpening, $forgedOpeningUuid, $postingNow): void {
+                        $id = DB::table('treasury_accounts')->insertGetId($forgedOpening);
+                        $leg = app(\App\Services\TreasuryOpeningFundingEvidence::class)
+                            ->opening($id, $context['effective_on']);
+                        $leg['source_hash'] = str_repeat('a', 64);
+                        $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)
+                            ->record($context, $forgedOpeningUuid, [$leg], $postingNow));
+                    });
+                $this->fail('Incorrect opening source fingerprint accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-FORGED-OPENING']);
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $forgedOpeningUuid]);
+            $this->assertDatabaseCount('treasury_accounts', 2);
+            $this->assertDatabaseCount('financial_posting_operations', 4);
+            $this->assertDatabaseCount('financial_posting_events', 4);
+            $this->assertSame(0, DB::transactionLevel());
+
             $fund = fn () => $treasury->fund($collector, $actor, $fromId, '10.25',
                 'QA-FULL-FUND', 'Independent synthetic physical funding receipt',
                 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', $postingNow);
