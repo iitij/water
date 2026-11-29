@@ -1345,6 +1345,33 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertTrue($envelope['observation']['accepted']);
                     $envelopes[] = $envelope;
                 }
+                // A signed privilege observation must reject a missing live
+                // protection even though the account grants remain unchanged.
+                $db->setDefaultConnection($admin);
+                try {
+                    DB::unprepared('DROP TRIGGER reg_invoice_fixed_update');
+                    $negativeEnvelopes = $negativeKeys = [];
+                    foreach (['runtime', 'review', 'close'] as $role) {
+                        $use($role);
+                        $pair = sodium_crypto_sign_keypair();
+                        $negativeKeys[$role] = sodium_crypto_sign_publickey($pair);
+                        $privileges = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+                        $this->assertTrue($privileges[$role]['accepted']);
+                        $negative = $capture->capture($context['deployment'], $revision,
+                            $context['challenge'], sodium_crypto_sign_secretkey($pair), $context['close_intent_hash']);
+                        $this->assertFalse($negative['observation']['accepted']);
+                        $negativeEnvelopes[] = $negative;
+                    }
+                    $rejected = $journal->consume($negativeEnvelopes, $context, $identities, $negativeKeys, time());
+                    $this->assertFalse($rejected['bundle_verified']);
+                    $this->assertFalse($rejected['challenge_consumed']);
+                    $this->assertContains('privilege_evidence_policy_rejected', $rejected['issues']);
+                } finally {
+                    $db->setDefaultConnection($admin);
+                    app(\App\Services\RegisteredDocumentProtection::class)->install();
+                    $use('close');
+                }
+                $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
                 $wrongContext = array_replace($context, ['revision' => str_repeat('0', 40)]);
                 $this->assertFalse($journal->consume($envelopes, $wrongContext, $identities, $keys, time())['bundle_verified']);
                 $use('close');

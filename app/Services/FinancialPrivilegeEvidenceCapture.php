@@ -52,7 +52,11 @@ final class FinancialPrivilegeEvidenceCapture
             && config('database.financial_trigger_metadata_routine') === true;
         if ($accepted) {
             try {
-                $accepted = FinancialTriggerMetadata::query()->isNotEmpty();
+                // A metadata routine may exist even when an individual
+                // protection has been removed or its definition changed.
+                // Sign acceptance only after observing the full live inventory.
+                $guards = app(FinancialGuardInventory::class)->inspect();
+                $accepted = $guards !== [] && ! in_array(false, $guards, true);
             } catch (\Throwable) {
                 $accepted = false;
             }
