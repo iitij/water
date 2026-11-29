@@ -1397,6 +1397,50 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertTrue($envelope['observation']['accepted']);
                     $envelopes[] = $envelope;
                 }
+                // A real additional MySQL identity has one excessive table
+                // grant, despite its otherwise restricted privileges.
+                // It may sign a rejection, never an accepted observation.
+                config(['database.connections.full_excess' => array_replace(config('database.connections.full_runtime'), [
+                    'username' => 'water_full_excess', 'password' => 'disposable_full_excess',
+                ]), 'database.financial_runtime_identity' => 'water_full_excess@%']);
+                $use('excess');
+                try {
+                    $excessPolicy = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
+                    $this->assertSame('runtime', $excessPolicy['observed_role']);
+                    $this->assertFalse($excessPolicy['runtime']['accepted']);
+                    $this->assertFalse($excessPolicy['runtime']['posting_manifest_accepted']);
+                    $this->assertContains('runtime_manifest_forbidden:squares:update',
+                        $excessPolicy['runtime']['posting_manifest_issues']);
+                    $this->artisan('financial:database-preflight', ['--runtime' => true])->assertExitCode(1);
+                    $excessPair = sodium_crypto_sign_keypair();
+                    $excessEnvelope = $capture->capture($context['deployment'], $revision,
+                        $context['challenge'], sodium_crypto_sign_secretkey($excessPair), $context['close_intent_hash']);
+                    $this->assertSame('water_full_excess@%', $excessEnvelope['observation']['identity']);
+                    $this->assertFalse($excessEnvelope['observation']['accepted']);
+                    $badEnvelopes = $envelopes;
+                    $badEnvelopes[0] = $excessEnvelope;
+                    $badIdentities = array_replace($identities, ['runtime' => 'water_full_excess@%']);
+                    $badKeys = array_replace($keys, ['runtime' => sodium_crypto_sign_publickey($excessPair)]);
+                    $bad = $journal->consume($badEnvelopes, $context, $badIdentities, $badKeys, time());
+                    $this->assertFalse($bad['bundle_verified']);
+                    $this->assertFalse($bad['challenge_consumed']);
+                    $this->assertContains('privilege_evidence_policy_rejected', $bad['issues']);
+                    try {
+                        app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                            fn () => $this->fail('Excessive grant reached mutation callback.'));
+                        $this->fail('Excessive grant entered financial gate.');
+                    } catch (DomainException $error) {
+                        $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+                    }
+                    $this->assertSame(0, DB::transactionLevel());
+                    $this->assertDatabaseCount('financial_close_commands', 0);
+                    $this->assertDatabaseCount('financial_period_closures', 0);
+                } finally {
+                    $use('close');
+                    $db->purge('full_excess');
+                    config(['database.financial_runtime_identity' => $identities['runtime'],
+                        'database.connections.full_excess' => null]);
+                }
                 // A signed privilege observation must reject a missing live
                 // protection even though the account grants remain unchanged.
                 $db->setDefaultConnection($admin);

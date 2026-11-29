@@ -36,7 +36,8 @@ final class FinancialPrivilegeEvidenceCapture
             $accepted = $accepted && ($policy['close_control_write_isolated'] ?? false) === true
                 && ($policy['review_document_write_isolated'] ?? false) === true
                 && ($policy['authority_write_isolated'] ?? false) === true
-                && ($policy['append_only_write_isolated'] ?? false) === true;
+                && ($policy['append_only_write_isolated'] ?? false) === true
+                && ($policy['posting_manifest_accepted'] ?? false) === true;
         }
         // The runtime must observe the same UTC/metadata prerequisites as
         // both privileged workers; a partial grant match is not enough.
