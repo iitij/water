@@ -309,7 +309,7 @@ class PaymentController extends ApiController
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,2'],
             'disbursement_reference' => ['required', 'string', 'min:3', 'max:150'],
             'method' => ['required', 'in:treasury_cash,bank_transfer'],
-            'disbursed_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'disbursed_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'reason' => ['required', 'string', 'min:10', 'max:1000'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'disbursement_confirmed' => ['required', 'accepted'],

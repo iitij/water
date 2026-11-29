@@ -1571,10 +1571,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertUnprocessable();
                 $this->postJson($refundPath, array_replace($refundPayload, ['disbursement_confirmed' => false]), $reviewHeaders)
                     ->assertUnprocessable();
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-30T21:30:00Z'));
+                $this->postJson($refundPath, array_replace($refundPayload, ['disbursed_on' => '2027-02-01']), $reviewHeaders)
+                    ->assertUnprocessable()->assertJsonValidationErrors('disbursed_on');
                 $refundResult = $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()->json();
                 $this->assertSame(-10, (int) $refundResult['posting']['amount_minor']);
                 $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('refund.id', $refundResult['refund']['id']);
+                $this->travelTo(\Carbon\Carbon::instance($reversalNow));
                 $this->assertDatabaseCount('payment_refunds', 1);
                 $this->assertSame(20, $ledger->accountBalanceMinor($autoSubscriber));
                 $this->assertSame(4940, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);

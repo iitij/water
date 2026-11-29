@@ -35,7 +35,7 @@ final class PaymentRefundService
             || ! in_array($method, ['treasury_cash', 'bank_transfer'], true)
             || ! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()
+            || $date > now('Asia/Aden')->toDateString()
             || mb_strlen($reason) < 10 || mb_strlen($reason) > 1000
             || mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000) {
             throw ValidationException::withMessages(['refund' => 'بيانات الصرف المثبت ومبلغ الاسترداد غير صالحة.']);
