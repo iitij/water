@@ -2064,6 +2064,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'operation_uuid' => $foreignTillReceipt['sync_uuid'],
                 ]);
                 app('auth')->forgetGuards();
+                $cancelledReceipt = array_replace($tillReceipt, ['amount' => '0.03',
+                    'sync_uuid' => '74000000-0000-4000-8000-000000000001']);
+                $cancelledId = $this->postJson('/api/payments', $cancelledReceipt, $lossCollectorHeaders)
+                    ->assertCreated()->json('payment.id');
+                $voidId = $this->postJson('/api/payments/'.$cancelledId.'/void', [
+                    'reason' => 'Synthetic pre-count receipt reversal',
+                    'intent_uuid' => '74000000-0000-4000-8000-000000000002',
+                ], $lossCollectorHeaders)->assertStatus(202)->json('request_id');
+                app('auth')->forgetGuards();
+                $this->postJson('/api/payments/'.$cancelledId.'/void-decision', ['approve' => true,
+                    'request_id' => $voidId, 'operation_uuid' => '74000000-0000-4000-8000-000000000003',
+                    'notes' => 'Independent pre-count decision'], $reviewHeaders)->assertOk();
+                app('auth')->forgetGuards();
                 $this->postJson('/api/cash-sessions/'.$newSessionId.'/close', ['counted_amount' => '0.07'],
                     $lossCollectorHeaders)->assertOk()->assertJsonPath('cash_session.variance_amount', '0.00');
                 $this->postJson('/api/payments', $foreignTillReceipt, $lossCollectorHeaders)->assertStatus(409);
@@ -2073,9 +2086,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ]);
                 $this->assertDatabaseCount('treasury_postings', $treasuryBeforeLoss);
                 $this->assertSame($beforeCollection + 7, $ledger->accountBalanceMinor($autoSubscriber));
-                $this->assertDatabaseCount('transactions', $ledgerBeforeLoss + 1);
-                $this->assertDatabaseCount('financial_posting_operations', 36);
-                $this->assertDatabaseCount('financial_posting_events', 41);
+                $this->assertDatabaseCount('transactions', $ledgerBeforeLoss + 3);
+                $this->assertDatabaseCount('financial_posting_operations', 38);
+                $this->assertDatabaseCount('financial_posting_events', 43);
 
                 // A new bank collection under the real restricted runtime:
                 // the pending claim does not move funds; clearance posts both
@@ -2138,8 +2151,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('treasury_postings', $beforeBankPostings + 1);
                 $this->assertDatabaseCount('treasury_bank_collections', 1);
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $claim['sync_uuid'])->count());
-                $this->assertDatabaseCount('financial_posting_operations', 38);
-                $this->assertDatabaseCount('financial_posting_events', 44);
+                $this->assertDatabaseCount('financial_posting_operations', 40);
+                $this->assertDatabaseCount('financial_posting_events', 46);
                 $sessionPath = '/api/cash-sessions/'.$newSessionId;
                 app('auth')->forgetGuards();
                 $this->postJson($sessionPath.'/approve', ['approve' => true], $reviewHeaders)->assertOk();
@@ -2202,8 +2215,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('treasury_postings', $latePostingBefore + 1);
                 $this->assertDatabaseCount('treasury_late_cash_receipts', 1);
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $late['sync_uuid'])->count());
-                $this->assertDatabaseCount('financial_posting_operations', 40);
-                $this->assertDatabaseCount('financial_posting_events', 47);
+                $this->assertDatabaseCount('financial_posting_operations', 42);
+                $this->assertDatabaseCount('financial_posting_events', 49);
 
                 // Late noncash receipts must clear against independent bank
                 // evidence, never alter the already approved original till.
@@ -2253,8 +2266,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('treasury_postings', $lateBankPostings + 1);
                 $this->assertDatabaseCount('treasury_bank_collections', 2);
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $lateBank['sync_uuid'])->count());
-                $this->assertDatabaseCount('financial_posting_operations', 41);
-                $this->assertDatabaseCount('financial_posting_events', 49);
+                $this->assertDatabaseCount('financial_posting_operations', 43);
+                $this->assertDatabaseCount('financial_posting_events', 51);
 
                 // Evidence-only rejection remains immutable, auditable and
                 // non-posting on both collection submission families.
