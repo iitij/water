@@ -29,7 +29,7 @@ final class BankReconciliationService
                 if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                     throw new \DomainException('financial_scope_configured_retry');
                 }
-                return $work($actor);
+                return $work($actor, false);
             }, 3);
         }
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -45,7 +45,7 @@ final class BankReconciliationService
                 abort_if($current->isDisabled(), 403);
                 $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($current);
-                return $work($current);
+                return $work($current, true);
             });
     }
 
@@ -173,7 +173,7 @@ final class BankReconciliationService
         }
         usort($lines, fn ($a, $b) => strcmp($a['bank_reference'], $b['bank_reference']));
         $record['content_hash'] = hash('sha256', json_encode([$record, $lines], JSON_THROW_ON_ERROR));
-        return $this->evidenceTransaction($actor, $from, $to, function (User $actor) use ($accountId, $record, $lines, $from, $to): array {
+        return $this->evidenceTransaction($actor, $from, $to, function (User $actor, bool $gated) use ($accountId, $record, $lines, $from, $to): array {
             $this->lock();
             $account = $this->account($accountId);
             $existing = DB::table('bank_statements')->where('treasury_account_id', $accountId)
@@ -208,6 +208,7 @@ final class BankReconciliationService
                 'entity_type' => 'bank_statement', 'entity_id' => $id, 'actor_user_id' => $actor->id,
                 'after' => $record + ['line_count' => count($lines)],
             ]);
+            if ($gated) FinancialWriteGate::recordBankEvidenceWrite('statement', (int) $id);
             return $this->report(DB::table('bank_statements')->find($id), $account);
         });
     }
@@ -285,7 +286,7 @@ final class BankReconciliationService
         $range = DB::table('bank_statements')->where('id', $id)->first(['from_date', 'to_date']);
         abort_unless($range, 404);
         return $this->evidenceTransaction($actor, $range->from_date, $range->to_date,
-            function (User $actor) use ($id, $lineId, $postingId, $evidence, $range): array {
+            function (User $actor, bool $gated) use ($id, $lineId, $postingId, $evidence, $range): array {
             $this->lock();
             $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();
             abort_unless($statement, 404);
@@ -318,6 +319,7 @@ final class BankReconciliationService
                 'entity_type' => 'bank_statement_match', 'entity_id' => $matchId,
                 'actor_user_id' => $actor->id, 'after' => $record,
             ]);
+            if ($gated) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return $this->report($statement, $account);
         });
     }
@@ -457,6 +459,7 @@ final class BankReconciliationService
                 'entity_type' => 'treasury_bank_fee', 'entity_id' => $feeId, 'actor_user_id' => $actor->id,
                 'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
             ]);
+            if ($gatedWriter !== null) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return ['fee' => (array) DB::table('treasury_bank_fees')->find($feeId), 'posting' => (array) $posting,
                 'reconciliation' => $this->report($statement, $account)];
         }, 3);
@@ -692,9 +695,68 @@ final class BankReconciliationService
                 'entity_type' => 'treasury_bank_collection', 'entity_id' => $collectionId, 'actor_user_id' => $actor->id,
                 'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
             ]);
+            if ($gatedWriter !== null) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return ['collection' => (array) DB::table('treasury_bank_collections')->find($collectionId),
                 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];
         }, 3);
+    }
+
+    /** Reconstruct newly tracked evidence before the outer gate commits. */
+    public function verifyNewEvidence(string $kind, int $id, array $context, int $priorLineId): int
+    {
+        $fail = static fn () => throw new \DomainException('financial_gate_bank_evidence_mismatch');
+        if (FinancialWriteGate::currentContext() !== $context) $fail();
+        if ($kind === 'statement') {
+            $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();
+            if (! $statement || $statement->to_date !== $context['effective_on']) $fail();
+            $lines = DB::table('bank_statement_lines')->where('bank_statement_id', $id)->lockForUpdate()->get();
+            if (! $this->intact($statement, $lines)
+                || $this->sumRows($lines, true, $this->bankMinor($statement->opening_minor)) !== $this->bankMinor($statement->closing_minor)
+                || $lines->contains(fn ($line) => (int) $line->id <= $priorLineId)) $fail();
+            $event = 'bank_statement.imported';
+            $type = 'bank_statement';
+            $actor = (int) $statement->imported_by;
+            $expected = ['content_hash' => $statement->content_hash, 'line_count' => $lines->count(),
+                'treasury_account_id' => (int) $statement->treasury_account_id,
+                'imported_by' => $actor, 'reference' => $statement->reference,
+                'from_date' => $statement->from_date, 'to_date' => $statement->to_date,
+                'opening_minor' => $this->bankMinor($statement->opening_minor),
+                'closing_minor' => $this->bankMinor($statement->closing_minor), 'evidence' => $statement->evidence];
+            $auditId = $id;
+            $count = $lines->count();
+        } else {
+            $match = DB::table('bank_statement_matches')->where('id', $id)->lockForUpdate()->first();
+            $line = $match ? DB::table('bank_statement_lines')->where('id', $match->bank_statement_line_id)->lockForUpdate()->first() : null;
+            $posting = $match ? DB::table('treasury_postings')->where('id', $match->treasury_posting_id)->lockForUpdate()->first() : null;
+            $statement = $line ? DB::table('bank_statements')->where('id', $line->bank_statement_id)->lockForUpdate()->first() : null;
+            if (! $match || ! $line || ! $posting || ! $statement
+                || ! $this->valid($statement, $line, $posting, $match)) $fail();
+            $actor = (int) $match->matched_by;
+            $expected = ['bank_statement_line_id' => (int) $line->id, 'evidence' => $match->evidence];
+            if (in_array($posting->kind, ['bank_fee', 'bank_collection'], true)) {
+                if ($posting->effective_on !== $context['effective_on']) $fail();
+                $type = $posting->kind === 'bank_fee' ? 'treasury_bank_fee' : 'treasury_bank_collection';
+                $event = $posting->kind === 'bank_fee' ? 'treasury.bank_fee_recorded' : 'treasury.bank_collection_confirmed';
+                $auditId = $posting->{$type.'_id'};
+                $expected += ['match_id' => $id, 'posting_id' => (int) $posting->id, 'approved_by' => $actor];
+            } else {
+                if ($statement->to_date !== $context['effective_on']) $fail();
+                $type = 'bank_statement_match';
+                $event = 'bank_statement.matched';
+                $auditId = $id;
+                $expected += ['treasury_posting_id' => (int) $posting->id, 'matched_by' => $actor];
+            }
+            $count = 0;
+        }
+        $audits = \App\Models\AuditEvent::query()->where('event', $event)->where('entity_type', $type)
+            ->where('entity_id', (string) $auditId)->lockForUpdate()->get();
+        if ($audits->count() !== 1 || (int) $audits->first()->actor_user_id !== $actor) $fail();
+        $data = $audits->first()->after;
+        if (! is_array($data)) $fail();
+        foreach ($expected as $key => $value) {
+            if (! array_key_exists($key, $data) || $data[$key] !== $value) $fail();
+        }
+        return $count;
     }
 
     private function report(object $statement, object $account): array

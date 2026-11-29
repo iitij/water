@@ -2000,6 +2000,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->where('bank_reference', 'QA-JAN-FEE-LINE')->sole()->id;
                 $this->postJson($statementPath, $statementPayload, $requestHeaders)->assertOk()
                     ->assertJsonPath('statement.id', $statementId);
+                $rawLine = (array) DB::table('bank_statement_lines')->where('id', $lineId)->sole();
+                unset($rawLine['id']);
+                $rawLine['bank_reference'] = 'QA-UNTRACKED-BANK-LINE';
+                $rawStatement = (array) DB::table('bank_statements')->where('id', $statementId)->sole();
+                unset($rawStatement['id']);
+                $rawStatement['reference'] = 'QA-UNTRACKED-BANK-STMT';
+                foreach ([
+                    fn () => DB::table('bank_statement_lines')->insert($rawLine),
+                    fn () => DB::table('bank_statements')->insert($rawStatement),
+                ] as $rawEvidence) {
+                    try {
+                        app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
+                            now()->toDateTimeImmutable(), fn () => $rawEvidence());
+                        $this->fail('Untracked bank evidence committed.');
+                    } catch (DomainException $error) {
+                        $this->assertSame('financial_gate_bank_evidence_mismatch', $error->getMessage());
+                    }
+                    $this->assertSame(0, DB::transactionLevel());
+                    $this->assertDatabaseCount('bank_statements', 1);
+                    $this->assertDatabaseCount('bank_statement_lines', 2);
+                }
                 $feePath = '/api/treasury/bank-statements/'.$statementId.'/fees';
                 $fee = ['line_id' => $lineId, 'reference' => 'QA-JAN-BANK-FEE',
                     'reason' => 'Synthetic documented bank service fee', 'evidence' => 'Synthetic independent bank fee evidence',
@@ -2061,6 +2082,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->where('bank_reference', 'QA-JAN-REFUND-LINE')->sole()->id;
                 $refundMatch = ['line_id' => $refundLineId, 'posting_id' => $refundResult['posting']['id'],
                     'evidence' => 'Synthetic independent bank refund statement match'];
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
+                        now()->toDateTimeImmutable(), fn () => DB::table('bank_statement_matches')->insert([
+                            'bank_statement_line_id' => $refundLineId, 'treasury_posting_id' => $refundResult['posting']['id'],
+                            'matched_by' => $receiver->id, 'evidence' => $refundMatch['evidence'],
+                            'created_at' => now(), 'updated_at' => now(),
+                        ]));
+                    $this->fail('Untracked bank match committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_bank_evidence_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseCount('bank_statement_matches', 1);
                 $this->postJson('/api/treasury/bank-statements/'.$statementId.'/matches',
                     $refundMatch, $reviewHeaders)->assertOk()->assertJsonPath('fully_matched', true)
                     ->assertJsonPath('closing_difference_minor', 0);

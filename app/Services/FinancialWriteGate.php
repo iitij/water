@@ -181,6 +181,54 @@ final class FinancialWriteGate
         }
     }
 
+    /** Track documentary bank writes separately from monetary postings. */
+    public static function recordBankEvidenceWrite(string $kind, int $id): void
+    {
+        self::currentContext();
+        if ($id <= 0 || ! in_array($kind, ['statement', 'match'], true)) {
+            throw new DomainException('financial_gate_bank_evidence_mismatch');
+        }
+        if (self::$current['role'] !== 'runtime') return;
+        if (isset(self::$current['bank_evidence_writes'][$kind][$id])) {
+            throw new DomainException('financial_gate_bank_evidence_mismatch');
+        }
+        self::$current['bank_evidence_writes'][$kind][$id] = true;
+    }
+
+    private function bankEvidenceWatermarks(): array
+    {
+        $result = [];
+        foreach (['statement' => 'bank_statements', 'line' => 'bank_statement_lines',
+            'match' => 'bank_statement_matches'] as $kind => $table) {
+            $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+            $result[$kind] = ['count' => $this->counter($row->row_count),
+                'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+        }
+        return $result;
+    }
+
+    private function assertBankEvidenceWrites(array $context, array $before): void
+    {
+        $after = $this->bankEvidenceWatermarks();
+        $service = app(BankReconciliationService::class);
+        $lines = 0;
+        foreach (['statement', 'match'] as $kind) {
+            $writes = self::$current['bank_evidence_writes'][$kind] ?? [];
+            if ($after[$kind]['count'] !== $before[$kind]['count'] + count($writes)) {
+                throw new DomainException('financial_gate_bank_evidence_mismatch');
+            }
+            foreach (array_keys($writes) as $id) {
+                if ($id <= $before[$kind]['max']) {
+                    throw new DomainException('financial_gate_bank_evidence_mismatch');
+                }
+                $lines += $service->verifyNewEvidence($kind, $id, $context, $before['line']['max']);
+            }
+        }
+        if ($after['line']['count'] !== $before['line']['count'] + $lines) {
+            throw new DomainException('financial_gate_bank_evidence_mismatch');
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -570,8 +618,9 @@ final class FinancialWriteGate
             $sourcesBefore = $role === 'runtime' ? $this->sourceWatermarks() : null;
             $authorityBefore = $role === 'runtime' ? $this->heldAuthorityCounts() : null;
             $cashBefore = $role === 'runtime' ? $this->cashObservationWatermarks() : null;
+            $bankBefore = $role === 'runtime' ? $this->bankEvidenceWatermarks() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -582,6 +631,7 @@ final class FinancialWriteGate
                     $this->assertSourceWrites($sourcesBefore);
                     $this->assertHeldAuthorityWrites($context, $authorityBefore);
                     $this->assertCashObservationWrites($context, $cashBefore);
+                    $this->assertBankEvidenceWrites($context, $bankBefore);
                 }
                 return $result;
             } finally {
