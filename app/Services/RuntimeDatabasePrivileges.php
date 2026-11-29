@@ -77,8 +77,8 @@ final class RuntimeDatabasePrivileges
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
         $insertUpdate = ['readings', 'invoices',
-            'payments', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims'];
-        $insertOnly = ['subscribers', 'document_sequences', 'invoice_items', 'invoice_tariff_lines', 'transactions',
+            'payments', 'late_receipt_reviews', 'noncash_collection_claims'];
+        $insertOnly = ['subscribers', 'document_sequences', 'cash_sessions', 'invoice_items', 'invoice_tariff_lines', 'transactions',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events',
             'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
             'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
@@ -252,12 +252,15 @@ final class RuntimeDatabasePrivileges
                     'personal_access_tokens' => ['last_used_at', 'updated_at'],
                     'meters' => ['balance', 'updated_at'],
                     'subscribers' => ['balance', 'updated_at'],
-                    'document_sequences' => ['kind', 'last_number']];
+                    'document_sequences' => ['kind', 'last_number'],
+                    'cash_sessions' => ['settlement_basis', 'expected_amount', 'counted_amount',
+                        'variance_amount', 'state', 'closed_at', 'closing_notes', 'approved_at',
+                        'approved_by', 'approval_notes', 'updated_at']];
                 $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[2]));
                 $table = $activity[3];
                 $insert = $activity[1] !== '';
                 if (isset($allowed[$table]) && array_diff($columns, $allowed[$table]) === []
-                    && (! $insert || in_array($table, ['subscribers', 'document_sequences'], true))) {
+                    && (! $insert || in_array($table, ['subscribers', 'document_sequences', 'cash_sessions'], true))) {
                     $hasDml = true;
                     continue;
                 }

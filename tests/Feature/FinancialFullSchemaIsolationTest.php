@@ -227,6 +227,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $deny("UPDATE subscribers SET {$column} = {$column} WHERE 1 = 0");
                     }
                     $deny('UPDATE document_sequences SET period = period WHERE 1 = 0');
+                    foreach (['id', 'user_id', 'square_id', 'session_date', 'opening_amount', 'opened_at', 'opening_notes', 'created_at'] as $column) {
+                        $deny("UPDATE cash_sessions SET {$column} = {$column} WHERE 1 = 0");
+                    }
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
@@ -932,7 +935,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     fn () => DB::table('cash_sessions')->where('id', $rawSessionId)
-                        ->update(['opening_notes' => 'Untracked synthetic till rewrite']));
+                        ->update(['closing_notes' => 'Untracked synthetic till rewrite']));
                 $this->fail('Untracked cash session update committed.');
             } catch (DomainException $error) {
                 $this->assertSame('financial_gate_cash_session_mismatch', $error->getMessage());
