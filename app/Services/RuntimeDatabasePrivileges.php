@@ -64,7 +64,54 @@ final class RuntimeDatabasePrivileges
         $appendOnly = $this->evaluateAppendOnlyIsolation((string) $database, $grants, true);
         $result['append_only_write_isolated'] = $result['accepted'] && $appendOnly['accepted'];
         $result['append_only_issues'] = array_values(array_unique(array_merge($result['issues'], $appendOnly['issues'])));
+        $result['direct_dml_surface'] = $bound
+            && $pdo->query('SELECT CURRENT_USER()')->fetchColumn() === config('database.financial_runtime_identity')
+            && $this->noActiveRoles($roles)
+            ? $this->directDmlSurface((string) $database, $grants)
+            : ['observed' => false, 'writes' => [], 'issues' => ['runtime_identity_or_roles_unverified']];
         return $result;
+    }
+
+    /**
+     * Enumerate direct DML rights, including column-level grants. This is
+     * deliberately separate from the maximum allowlist: an allowed grant
+     * is not evidence that SQL must pass through the PHP financial gate.
+     * Never return account names or raw SHOW GRANTS strings.
+     */
+    public function directDmlSurface(string $database, array $grants): array
+    {
+        $policy = $this->evaluate($database, $grants, true);
+        if (! $policy['accepted']) {
+            return ['observed' => false, 'writes' => [], 'issues' => $policy['issues']];
+        }
+        $writes = [];
+        $add = static function (string $table, string $right, array $columns) use (&$writes): void {
+            sort($columns, SORT_STRING);
+            $key = $table.':'.$right;
+            if (isset($writes[$key])) {
+                $prior = $writes[$key]['columns'];
+                $columns = $prior === ['*'] || $columns === ['*'] ? ['*']
+                    : array_values(array_unique(array_merge($prior, $columns)));
+                sort($columns, SORT_STRING);
+            }
+            $writes[$key] = ['table' => $table, 'right' => $right, 'columns' => $columns];
+        };
+        foreach ($grants as $grant) {
+            if (preg_match('/\\AGRANT (INSERT, )?UPDATE \\(([^)]+)\\) ON \\x60'.preg_quote($database, '/').'\\x60\\.\\x60([A-Za-z0-9_]+)\\x60 TO /', trim($grant), $match)) {
+                $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $match[2]));
+                $add($match[3], 'UPDATE', $columns);
+                if ($match[1] !== '') $add($match[3], 'INSERT', ['*']);
+                continue;
+            }
+            if (! preg_match('/\\AGRANT ([A-Z ,]+) ON (\\S+) TO /', trim($grant), $match)) continue;
+            $table = str_ends_with($match[2], '.*') ? '*'
+                : trim(substr($match[2], strrpos($match[2], '.') + 1), chr(96));
+            foreach (array_intersect(array_map('trim', explode(',', $match[1])), ['INSERT', 'UPDATE', 'DELETE']) as $right) {
+                $add($table, $right, ['*']);
+            }
+        }
+        ksort($writes, SORT_STRING);
+        return ['observed' => true, 'writes' => array_values($writes), 'issues' => []];
     }
 
     /**

@@ -15,13 +15,14 @@ final class FinancialDatabasePreflight extends Command
         {--close-control : Verify that the operational identity cannot write close control tables}
         {--authority : Verify that the runtime cannot mutate business authority or credentials}
         {--append-only : Verify that the runtime cannot mutate append-only financial evidence}
-        {--guards : Verify database protection directly or through the configured read-only metadata routine}';
+        {--guards : Verify database protection directly or through the configured read-only metadata routine}
+        {--raw-write-surface : Fail if the observed runtime retains any direct DML grants}';
     protected $description = 'Read-only prospective financial database deployment checks';
 
     public function handle(FinancialWriterCoverageDiagnostic $coverage): int
     {
-        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader')])) !== 1) {
-            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority or --append-only.');
+        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface')])) !== 1) {
+            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority, --append-only or --raw-write-surface.');
             return self::FAILURE;
         }
         try {
@@ -42,13 +43,29 @@ final class FinancialDatabasePreflight extends Command
                 $this->info('Independent read-only grants accepted. Process and request routing isolation are not certified.');
                 return self::SUCCESS;
             }
-            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control') || $this->option('authority')) {
+            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control') || $this->option('authority') || $this->option('raw-write-surface')) {
                 $report = $coverage->inspectConnectionPrivileges();
                 if ($report['observed_role'] !== 'runtime') {
                     $this->error('runtime_identity_unverified');
                     return self::FAILURE;
                 }
                 $result = $report['runtime'];
+            }
+            if ($this->option('raw-write-surface')) {
+                $surface = $result['direct_dml_surface'] ?? ['observed' => false, 'writes' => [], 'issues' => ['runtime_grants_unverifiable']];
+                if (($surface['observed'] ?? false) !== true || ($result['accepted'] ?? false) !== true) {
+                    $this->error('runtime_direct_dml_surface_unverified');
+                    return self::FAILURE;
+                }
+                foreach ($surface['writes'] as $write) {
+                    $this->line($write['table'].':'.$write['right'].'('.implode(',', $write['columns']).')');
+                }
+                if ($surface['writes'] !== []) {
+                    $this->error('posting_identity_retains_direct_dml');
+                    return self::FAILURE;
+                }
+                $this->info('No direct DML grants observed. End-to-end writer exclusivity is not certified.');
+                return self::SUCCESS;
             }
             if ($this->option('authority')) {
                 foreach ($result['authority_issues'] ?? $result['issues'] ?? ['runtime_grants_unverifiable'] as $issue) $this->error($issue);

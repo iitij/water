@@ -11,6 +11,25 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
 {
     private const USAGE = "GRANT USAGE ON *.* TO 'runtime'@'localhost'";
 
+    public function test_direct_dml_surface_reports_narrow_and_table_grants_without_account_names(): void
+    {
+        $service = new RuntimeDatabasePrivileges();
+        $read = "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
+        $insert = "GRANT INSERT ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'";
+        $narrow = "GRANT INSERT, UPDATE (\x60updated_at\x60, \x60balance\x60) ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'";
+        $surface = $service->directDmlSurface('water_test', [self::USAGE, $read, $insert, $narrow]);
+        self::assertSame(['observed' => true, 'writes' => [
+            ['table' => 'subscribers', 'right' => 'INSERT', 'columns' => ['*']],
+            ['table' => 'subscribers', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']],
+            ['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']],
+        ], 'issues' => []], $surface);
+        self::assertSame(['observed' => true, 'writes' => [], 'issues' => []],
+            $service->directDmlSurface('water_test', [self::USAGE, $read]));
+        $bad = $service->directDmlSurface('water_test', [self::USAGE, $read, $narrow.' WITH GRANT OPTION']);
+        self::assertFalse($bad['observed']);
+        self::assertSame([], $bad['writes']);
+    }
+
     public function test_active_or_unverifiable_session_roles_are_not_accepted(): void
     {
         $service = new RuntimeDatabasePrivileges();

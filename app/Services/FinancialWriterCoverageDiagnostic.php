@@ -92,6 +92,7 @@ final class FinancialWriterCoverageDiagnostic
             'runtime_append_only_issues' => $grantReport['append_only_issues'] ?? ['runtime_grants_unverifiable'],
             'runtime_posting_manifest_accepted' => ($grantReport['posting_manifest_accepted'] ?? false) === true,
             'runtime_posting_manifest_issues' => $grantReport['posting_manifest_issues'] ?? ['runtime_manifest_unobserved'],
+            'runtime_direct_dml_surface' => $grantReport['direct_dml_surface'] ?? ['observed' => false, 'writes' => [], 'issues' => ['runtime_grants_unverifiable']],
             // Table-level INSERT/UPDATE rights are still needed by the current
             // PHP posting worker. A valid grant manifest and a verified gate
             // do not prove provenance of SQL executed outside that worker.

@@ -576,6 +576,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($writerInventory['runtime_posting_manifest_accepted']);
             $this->assertFalse($writerInventory['raw_sql_exclusivity_verified']);
             $this->assertSame('posting_identity_retains_direct_dml', $writerInventory['raw_sql_exclusivity_blocker']);
+            $surface = $writerInventory['runtime_direct_dml_surface'];
+            $this->assertTrue($surface['observed']);
+            $this->assertSame([], $surface['issues']);
+            $this->assertContains(['table' => 'document_sequences', 'right' => 'UPDATE', 'columns' => ['kind', 'last_number']], $surface['writes']);
+            $this->assertContains(['table' => 'meters', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
+            $this->assertContains(['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']], $surface['writes']);
+            $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
+                ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
             $this->assertFalse($writerInventory['complete_writer_coverage_verified']);
             $this->assertFalse($writerInventory['closure_authorized']);
             foreach ([
