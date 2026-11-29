@@ -106,6 +106,7 @@ final class CustodyShortageRecoveryProposal
                 $row = app(AuditLogger::class)->recordRequired(self::EVENT, [
                     'entity_type' => 'custody_shortage_recovery', 'entity_id' => self::forSession($sessionId)->exists() ? $sessionId.':'.$uuid : $sessionId,
                     'actor_user_id' => (int) $actor->id, 'after' => $intent, 'source' => 'internal']);
+                FinancialWriteGate::recordShortageDocument($row);
                 return ['created' => true, 'proposal_id' => (int) $row->id, 'cash_posted' => false];
             });
     }

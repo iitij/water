@@ -903,6 +903,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($shortagePath.'/recovery-proposals', $recoveryPayload, $issued->plainTextToken)
                 ->assertOk()->assertJsonPath('created', false);
             $this->assertDatabaseCount('custody_shortage_recoveries', 0);
+            $proposalEvent = \App\Services\CustodyShortageRecoveryProposal::EVENT;
+            $forgedProposal = (array) DB::table('audit_events')->where('event', $proposalEvent)
+                ->where('entity_id', (string) $shortSession->id)->sole();
+            unset($forgedProposal['id']);
+            $forgedUuid = '10000049-1111-4111-8111-111111111111';
+            $forgedProposal['entity_id'] = $shortSession->id.':'.$forgedUuid;
+            $payload = json_decode($forgedProposal['after'], true, 512, JSON_THROW_ON_ERROR);
+            $payload['operation_uuid'] = $forgedUuid;
+            $payload['reference'] = 'QA-UNTRACKED-SHORTAGE-PROPOSAL';
+            $forgedProposal['after'] = json_encode($payload, JSON_THROW_ON_ERROR);
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    fn () => DB::table('audit_events')->insert($forgedProposal));
+                $this->fail('Untracked shortage proposal committed.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_shortage_document_mismatch', $error->getMessage());
+            }
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertDatabaseMissing('audit_events', ['event' => $proposalEvent,
+                'entity_id' => $forgedProposal['entity_id']]);
+            $this->assertDatabaseCount('custody_shortage_recoveries', 0);
             $approvalPayload = ['operation_uuid' => $recoveryUuid];
             $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload + ['amount' => '1.00'],
                 $treasuryReceiverToken)->assertUnprocessable();

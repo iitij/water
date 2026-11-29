@@ -387,6 +387,61 @@ final class FinancialWriteGate
         if ($before !== $after) $fail();
     }
 
+    private const SHORTAGE_AUDIT_EVENTS = [
+        CustodyShortageRecoveryProposal::EVENT, CustodyShortageLossDecision::PROPOSED,
+        CustodyShortageLossDecision::APPROVED,
+    ];
+
+    /** These audit rows are business documents, not incidental log entries. */
+    public static function recordShortageDocument(\App\Models\AuditEvent $audit): void
+    {
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        $id = (int) $audit->id;
+        if ($id <= 0 || ! in_array($audit->event, self::SHORTAGE_AUDIT_EVENTS, true)
+            || isset(self::$current['shortage_documents'][$id])) {
+            throw new DomainException('financial_gate_shortage_document_mismatch');
+        }
+        $row = DB::table('audit_events')->where('id', $id)->lockForUpdate()->sole();
+        self::$current['shortage_documents'][$id] = (array) $row;
+    }
+
+    private function shortageDocumentWatermark(): array
+    {
+        $row = DB::table('audit_events')->whereIn('event', self::SHORTAGE_AUDIT_EVENTS)
+            ->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+        return ['count' => $this->counter($row->row_count),
+            'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+    }
+
+    private function assertShortageDocuments(array $context, array $before): void
+    {
+        $after = $this->shortageDocumentWatermark();
+        $documents = self::$current['shortage_documents'];
+        $fail = static fn () => throw new DomainException('financial_gate_shortage_document_mismatch');
+        if ($after['count'] !== $before['count'] + count($documents)) $fail();
+        foreach ($documents as $id => $expected) {
+            $row = DB::table('audit_events')->where('id', $id)->lockForUpdate()->first();
+            if ($id <= $before['max'] || ! $row || (array) $row !== $expected
+                || $row->source !== 'internal' || (int) $row->actor_user_id <= 0) $fail();
+            $day = (new DateTimeImmutable($row->occurred_at, new DateTimeZone('UTC')))
+                ->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
+            $audit = \App\Models\AuditEvent::query()->findOrFail($id);
+            $data = $audit->after;
+            $approved = $row->event === CustodyShortageLossDecision::APPROVED;
+            if ($day !== $context['effective_on'] || ! is_array($data)
+                || ($data[$approved ? 'approved_on' : 'proposed_on'] ?? null) !== $day
+                || ($data[$approved ? 'approved_by' : 'proposed_by'] ?? null) !== (int) $row->actor_user_id
+                || (int) ($data['collector_id'] ?? 0) === (int) $row->actor_user_id) $fail();
+            if ($approved) {
+                $proposal = \App\Models\AuditEvent::query()->where('id', $data['proposal_id'] ?? 0)
+                    ->where('event', CustodyShortageLossDecision::PROPOSED)->lockForUpdate()->first();
+                if (! $proposal || $proposal->entity_id !== $row->entity_id
+                    || (int) $proposal->actor_user_id === (int) $row->actor_user_id) $fail();
+            }
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -779,8 +834,9 @@ final class FinancialWriteGate
             $bankBefore = $role === 'runtime' ? $this->bankEvidenceWatermarks() : null;
             $collectionBefore = $role === 'runtime' ? $this->collectionEvidenceState() : null;
             $sessionBefore = $role === 'runtime' ? $this->cashSessionState() : null;
+            $shortageBefore = $role === 'runtime' ? $this->shortageDocumentWatermark() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -794,6 +850,7 @@ final class FinancialWriteGate
                     $this->assertBankEvidenceWrites($context, $bankBefore);
                     $this->assertCollectionWrites($collectionBefore);
                     $this->assertCashSessionWrites($sessionBefore);
+                    $this->assertShortageDocuments($context, $shortageBefore);
                 }
                 return $result;
             } finally {

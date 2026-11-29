@@ -227,7 +227,9 @@ final class CustodyShortageLossDecision
 
     private function record(string $event, int $id, User $actor, array $payload): AuditEvent
     {
-        return app(AuditLogger::class)->recordRequired($event, ['entity_type' => 'custody_shortage_loss',
+        $row = app(AuditLogger::class)->recordRequired($event, ['entity_type' => 'custody_shortage_loss',
             'entity_id' => $id, 'actor_user_id' => (int) $actor->id, 'after' => $payload, 'source' => 'internal']);
+        FinancialWriteGate::recordShortageDocument($row);
+        return $row;
     }
 }
