@@ -865,6 +865,32 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(500, $assigned['identified_minor']);
             $this->assertSame(0, $assigned['unidentified_minor']);
             $this->assertFalse($assign()['created']);
+            // A registry-first assignment must not commit if the adapter
+            // omits the source document, even with two well-formed legs.
+            $missingAssignment = '10000017-1111-4111-8111-111111111111';
+            $orphanLegs = DB::table('financial_posting_events')->where('operation_uuid', $assignmentUuid)
+                ->orderBy('id')->get()->map(static fn ($event): array => [
+                    'source_type' => $event->source_type, 'source_id' => $missingAssignment,
+                    'leg' => $event->leg, 'amount_minor' => (int) $event->amount_minor,
+                    'currency' => $event->currency, 'source_hash' => $event->source_hash,
+                ])->all();
+            $operationsBefore = DB::table('financial_posting_operations')->count();
+            $eventsBefore = DB::table('financial_posting_events')->count();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
+                    function (array $context) use ($missingAssignment, $orphanLegs, $postingNow): void {
+                        $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)
+                            ->record($context, $missingAssignment, $orphanLegs, $postingNow));
+                    });
+                $this->fail('Held cash assignment registry committed without its document.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $missingAssignment]);
+            $this->assertDatabaseCount('financial_posting_operations', $operationsBefore);
+            $this->assertDatabaseCount('financial_posting_events', $eventsBefore);
+            $this->assertDatabaseCount('treasury_held_cash_assignments', 1);
+            $this->assertSame(0, DB::transactionLevel());
             $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
             $pay = fn () => $held->payout($surplusCollector, $assignmentUuid, 200,
                 'QA-FULL-HELD-PAID', 'Synthetic signed receipt of cash by the owner',

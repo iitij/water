@@ -92,10 +92,14 @@ final class FinancialWriteGate
         $result = [];
         foreach (['transactions', 'treasury_postings', 'treasury_accounts', 'invoices', 'payments',
             'payment_refunds', 'payment_account_transfers', 'treasury_transfers', 'treasury_transfer_receipts',
-            'cash_session_fundings', 'cash_handovers', 'treasury_bank_fees', 'treasury_cash_adjustments'] as $table) {
+            'cash_session_fundings', 'cash_handovers', 'treasury_bank_fees', 'treasury_cash_adjustments',
+            'treasury_held_cash_credits'] as $table) {
             $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
             $result[$table] = ['count' => $this->counter($row->row_count),
                 'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+        }
+        foreach (['treasury_held_cash_assignments', 'treasury_held_cash_payouts'] as $table) {
+            $result[$table] = ['count' => DB::table($table)->count()];
         }
         return $result;
     }
@@ -105,10 +109,23 @@ final class FinancialWriteGate
         $expected = array_fill_keys(array_keys($before), []);
         foreach (array_keys(self::$current['registry_writes']) as $uuid) {
             foreach (DB::table('financial_posting_events')->where('operation_uuid', $uuid)->lockForUpdate()->get() as $event) {
+                // UUID-keyed documents are written after their two registry
+                // legs. Require the document at the outer commit, not at
+                // the registry savepoint.
+                if (in_array($event->source_type, ['held_cash_assignment', 'held_cash_payout'], true)) {
+                    $documentTable = $event->source_type === 'held_cash_assignment'
+                        ? 'treasury_held_cash_assignments' : 'treasury_held_cash_payouts';
+                    if ($event->source_id !== $uuid
+                        || ! DB::table($documentTable)->where('operation_uuid', $uuid)->lockForUpdate()->first()) {
+                        throw new DomainException('financial_gate_source_write_mismatch');
+                    }
+                    $expected[$documentTable][$uuid] = true;
+                }
                 $table = match ($event->source_type) {
                     'ledger_transaction' => 'transactions',
                     'treasury_posting' => 'treasury_postings',
                     'treasury_opening' => 'treasury_accounts',
+                    'held_cash_credit' => 'treasury_held_cash_credits',
                     'held_cash_payout' => $event->leg === 'treasury' ? 'treasury_postings' : null,
                     default => null,
                 };
