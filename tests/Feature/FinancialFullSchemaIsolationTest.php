@@ -523,6 +523,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($detailBefore, DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
                 $this->assertEquals($readingLinksBefore, DB::table('readings')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
             }
+            $sequenceBefore = DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all();
+            foreach ([
+                fn () => DB::table('document_sequences')->where('kind', 'INV')->where('period', '202611')->increment('last_number'),
+                fn () => app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', '202611'),
+            ] as $untrackedSequence) {
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow, fn () => $untrackedSequence());
+                    $this->fail('Unmatched document sequence reservation committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_document_sequence_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+            }
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);

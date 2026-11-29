@@ -756,6 +756,60 @@ final class FinancialWriteGate
         }
     }
 
+    /** Reservations belong to the same transaction as their new documents.
+     * A sequence change alone is not an authorized financial operation. */
+    public static function recordDocumentReservation(string $kind, string $period, int $number, string $document): void
+    {
+        if (self::$current === null) return;
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        if (! in_array($kind, ['INV', 'REC'], true) || $number <= 0
+            || isset(self::$current['document_reservations'][$document])) {
+            throw new DomainException('financial_gate_document_sequence_mismatch');
+        }
+        self::$current['document_reservations'][$document] = ['kind' => $kind, 'period' => $period, 'number' => $number];
+    }
+
+    private function documentSequenceState(): array
+    {
+        $state = [];
+        foreach (DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get() as $row) {
+            $state[$row->kind.':'.$row->period] = $this->counter($row->last_number);
+        }
+        return $state;
+    }
+
+    private function assertDocumentReservations(array $before, array $sources): void
+    {
+        $expected = $before;
+        $reservations = self::$current['document_reservations'];
+        $fail = static fn () => throw new DomainException('financial_gate_document_sequence_mismatch');
+        foreach (['INV' => ['invoices', 'bill_number'], 'REC' => ['payments', 'receipt_number']] as $kind => [$table, $column]) {
+            $documents = DB::table($table)->where('id', '>', $sources[$table]['max'])->orderBy('id')->lockForUpdate()->get();
+            $used = [];
+            foreach ($documents as $row) {
+                $number = $row->$column;
+                $reservation = $reservations[$number] ?? null;
+                if (! $reservation || $reservation['kind'] !== $kind || isset($used[$number])) $fail();
+                $used[$number] = true;
+            }
+            foreach ($reservations as $number => $reservation) {
+                if ($reservation['kind'] !== $kind) continue;
+                if (! isset($used[$number])) $fail();
+                $key = $kind.':'.$reservation['period'];
+                $value = $reservation['number'];
+                $prior = $expected[$key] ?? 0;
+                if ($value <= $prior || ($prior > 0 && $value !== $prior + 1)
+                    || $number !== $kind.'-'.$reservation['period'].'-'.str_pad((string) $value, 4, '0', STR_PAD_LEFT)) $fail();
+                $expected[$key] = $value;
+            }
+        }
+        ksort($expected);
+        $after = $this->documentSequenceState();
+        ksort($after);
+        if ($expected !== $after) $fail();
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -1153,8 +1207,9 @@ final class FinancialWriteGate
             $allocationBefore = $role === 'runtime' ? $this->allocationWatermarks() : null;
             $voidBefore = $role === 'runtime' ? $this->receiptVoidState() : null;
             $invoiceDetailBefore = $role === 'runtime' ? $this->invoiceDetailState() : null;
+            $sequenceBefore = $role === 'runtime' ? $this->documentSequenceState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => [], 'invoice_details' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => [], 'invoice_details' => [], 'document_reservations' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -1173,6 +1228,7 @@ final class FinancialWriteGate
                     $this->assertAllocationWrites($allocationBefore);
                     $this->assertReceiptVoidWrites($voidBefore);
                     $this->assertInvoiceDetails($invoiceDetailBefore);
+                    $this->assertDocumentReservations($sequenceBefore, $sourcesBefore);
                 }
                 return $result;
             } finally {

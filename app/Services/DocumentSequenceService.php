@@ -76,7 +76,9 @@ final class DocumentSequenceService
                 throw new RuntimeException('Sequence update did not affect exactly one row.');
             }
 
-            return $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+            $document = $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+            FinancialWriteGate::recordDocumentReservation($key['kind'], $key['period'], $next, $document);
+            return $document;
         }, $db->transactionLevel() === 0 ? 3 : 1);
     }
 
