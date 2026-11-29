@@ -984,7 +984,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'created_at' => now(), 'updated_at' => now()]),
             ] as $rawObservation) {
                 try {
-                    app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water',
+                        $postingNow->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'), $postingNow,
                         fn () => $rawObservation());
                     $this->fail('Untracked cash observation committed.');
                 } catch (DomainException $error) {
