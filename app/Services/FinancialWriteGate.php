@@ -90,7 +90,8 @@ final class FinancialWriteGate
     private function sourceWatermarks(): array
     {
         $result = [];
-        foreach (['transactions', 'treasury_postings', 'treasury_accounts'] as $table) {
+        foreach (['transactions', 'treasury_postings', 'treasury_accounts', 'invoices', 'payments',
+            'payment_refunds', 'payment_account_transfers'] as $table) {
             $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
             $result[$table] = ['count' => $this->counter($row->row_count),
                 'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
@@ -126,6 +127,25 @@ final class FinancialWriteGate
                     throw new DomainException('financial_gate_source_write_mismatch');
                 }
                 $expected[$table][$id] = true;
+                if ($table === 'transactions') {
+                    $entry = DB::table('transactions')->where('id', $id)->lockForUpdate()->sole();
+                    $documentTable = match ($entry->type) {
+                        'invoice' => 'invoices',
+                        'payment' => 'payments',
+                        'payment_refund' => 'payment_refunds',
+                        'payment_transfer_in' => 'payment_account_transfers',
+                        default => null,
+                    };
+                    if ($documentTable !== null) {
+                        $documentId = $this->counter($entry->reference_id);
+                        if ($documentId <= $before[$documentTable]['max']
+                            || isset($expected[$documentTable][$documentId])
+                            || ! DB::table($documentTable)->where('id', $documentId)->lockForUpdate()->first()) {
+                            throw new DomainException('financial_gate_source_write_mismatch');
+                        }
+                        $expected[$documentTable][$documentId] = true;
+                    }
+                }
             }
         }
         $after = $this->sourceWatermarks();

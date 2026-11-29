@@ -470,6 +470,34 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow, invoiceId: (int) $invoice['invoice']->id)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
+            // A source document without its own new registered ledger entry
+            // must be rejected even inside the real runtime's open-period gate.
+            foreach ([
+                ['invoices', (int) $invoice['invoice']->id, ['bill_number' => 'QA-UNREGISTERED-INV']],
+                ['payments', (int) $receiptId, ['receipt_number' => 'QA-UNREGISTERED-REC',
+                    'sync_uuid' => '9aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']],
+            ] as [$table, $originalId, $change]) {
+                $before = DB::table($table)->orderBy('id')->get()->all();
+                $copy = (array) DB::table($table)->where('id', $originalId)->sole();
+                unset($copy['id']);
+                $copy = array_replace($copy, $change);
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                        function () use ($table, $copy, $change): void {
+                            DB::table($table)->insert($copy);
+                            $this->assertDatabaseHas($table, $change);
+                        });
+                    $this->fail('Unregistered document survived gate commit: '.$table);
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+                }
+                $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
+                $this->assertDatabaseMissing($table, $change);
+                $this->assertDatabaseCount('transactions', 2);
+                $this->assertDatabaseCount('financial_posting_operations', 2);
+                $this->assertDatabaseCount('financial_posting_events', 2);
+                $this->assertSame(0, DB::transactionLevel());
+            }
             // Reject a new operation with an inconsistent identity or digest
             // using the real restricted runtime account, not a migration user.
             $originalOperation = (array) DB::table('financial_posting_operations')
