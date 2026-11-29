@@ -45,7 +45,11 @@ final class FinancialDirectWriterInventoryTest extends TestCase
         $guards['held_registry_links'] = 1;
         $byFamily = array_column($service->directWriterInventory($guards), null, 'family');
         self::assertSame(['custody_shortage_recoveries'], $byFamily['custody_shortage_recovery_approval']['missing_guards']);
-        self::assertTrue($byFamily['custody_shortage_recovery_proposal']['listed_guards_active']);
+        foreach (['custody_shortage_recovery_proposal', 'custody_shortage_loss_proposal_and_approval'] as $family) {
+            self::assertFalse($byFamily[$family]['listed_guards_active']);
+            self::assertSame(['custody_shortage_recoveries'], $byFamily[$family]['missing_guards']);
+        }
+        self::assertTrue($byFamily['transit_carry_terms_proposal_and_approval']['listed_guards_active']);
         self::assertSame(['held_registry_links'], $byFamily['held_cash_credit']['missing_guards']);
         self::assertFalse($byFamily['held_cash_payout']['listed_guards_active']);
     }
