@@ -17,7 +17,8 @@ final class CollectionEvidenceGate
 {
     public function run(User $actor, callable $authorize, callable $work): array
     {
-        $candidate = config('financial_candidate.collection_evidence') === true;
+        $candidate = config('database.financial_http_write_worker') === true
+            || config('financial_candidate.collection_evidence') === true;
         if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
             return DB::transaction(function () use ($actor, $work): array {
                 if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
