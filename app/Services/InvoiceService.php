@@ -129,7 +129,8 @@ class InvoiceService
             $totalAmount = $subtotal;
 
             // 8. إنشاء الفاتورة
-            $issuedAt = now();
+            // The financial gate and issuance sequence share the Aden civil day.
+            $issuedAt = now()->setTimezone('Asia/Aden');
             $invoice = new Invoice([
                 'subscriber_id' => $subscriber->id,
                 'meter_id' => $meter?->id,

@@ -179,6 +179,45 @@ final class GatedCashReceiptWriterTest extends TestCase
         $this->assertDatabaseCount('financial_posting_operations', 1);
     }
 
+    public function test_invoice_issuance_sequence_uses_aden_month_at_utc_month_boundary(): void
+    {
+        $originalTimezone = date_default_timezone_get();
+        try {
+            date_default_timezone_set('UTC');
+            $instant = new DateTimeImmutable('2026-10-31T21:30:00Z');
+            $this->travelTo(\Carbon\Carbon::instance($instant));
+            $actor = $this->actor();
+            $subscriber = $this->subscriber();
+            \App\Models\Tariff::create(['name' => 'Synthetic tariff', 'unit_price' => '0.10', 'is_active' => true]);
+            $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id,
+                'unique_code' => 'QA-ADEN-INVOICE', 'installed_at' => '2026-10-01']);
+            $reading = $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-10-31',
+                'period_start' => '2026-10-01', 'period_end' => '2026-10-31',
+                'previous_reading' => 0, 'current_reading' => 1]);
+            $writer = app(\App\Services\GatedInvoiceTransferWriter::class);
+            $post = fn () => $writer->issue($actor, $subscriber->id, $meter->id, self::UUID, $instant);
+            $first = $post();
+            $this->assertTrue($first['registry_created']);
+            $this->assertSame('2026-11-01', $first['invoice']->bill_date->toDateString());
+            $this->assertStringStartsWith('INV-202611-', $first['invoice']->bill_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'INV', 'period' => '202611', 'last_number' => 1]);
+            $this->assertDatabaseMissing('document_sequences', ['kind' => 'INV', 'period' => '202610']);
+            $again = $post();
+            $this->assertFalse($again['registry_created']);
+            $this->assertSame($first['invoice']->id, $again['invoice']->id);
+            $this->assertSame($first['invoice']->bill_number, $again['invoice']->bill_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'INV', 'period' => '202611', 'last_number' => 1]);
+            $this->assertDatabaseHas('readings', ['id' => $reading->id, 'invoice_id' => $first['invoice']->id, 'is_invoiced' => true]);
+            foreach (['invoices', 'transactions', 'financial_posting_operations', 'financial_posting_events'] as $table) {
+                $this->assertDatabaseCount($table, 1);
+            }
+            $this->assertSame(-10, $subscriber->fresh()->getAccountBalanceMinor());
+        } finally {
+            $this->travelBack();
+            date_default_timezone_set($originalTimezone);
+        }
+    }
+
     public function test_receipt_issuance_sequence_uses_aden_month_at_utc_month_boundary(): void
     {
         $originalTimezone = date_default_timezone_get();
