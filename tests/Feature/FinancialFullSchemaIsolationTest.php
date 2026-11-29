@@ -60,6 +60,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $issued = $actor->createToken('qa-front-activity');
         $token = $issued->accessToken;
         $treasuryReceiverToken = $receiver->createToken('qa-treasury-receiver')->plainTextToken;
+        $collectorToken = $collector->createToken('qa-custody-collector')->plainTextToken;
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
@@ -631,23 +632,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_operations', 7);
             $this->assertDatabaseCount('financial_posting_events', 7);
             $sessions = app(\App\Services\CashSessionService::class);
-            $session = $sessions->close($funded['session'], '10.25', 'Synthetic physical count', $collector);
+            $sessionPath = '/api/cash-sessions/'.$funded['session']->id;
+            $treasuryHttp($sessionPath.'/close', ['counted_amount' => '10.25',
+                'notes' => 'Synthetic physical count'], $collectorToken)->assertOk()
+                ->assertJsonPath('cash_session.expected_amount', '10.25');
+            $session = $funded['session']->fresh();
             $this->assertSame('10.25', $session->expected_amount);
             $this->assertSame('0.00', $session->variance_amount);
-            try {
-                $sessions->decide($session, true, $collector);
-                $this->fail('Collector approved own count.');
-            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
-                $this->assertSame(403, $error->getStatusCode());
-            }
-            $session = $sessions->decide($session, true, $receiver);
+            $treasuryHttp($sessionPath.'/approve', ['approve' => true], $collectorToken)->assertForbidden();
+            $treasuryHttp($sessionPath.'/approve', ['approve' => true], $treasuryReceiverToken)->assertOk();
+            $treasuryHttp($sessionPath.'/approve', ['approve' => false,
+                'notes' => 'Synthetic rejected stale decision'], $treasuryReceiverToken)->assertStatus(409);
+            $session = $session->fresh();
             $this->assertTrue($session->isApproved());
             $this->assertSame((int) $receiver->id, (int) $session->approved_by);
             $handover = app(\App\Services\GatedCashHandoverWriter::class);
             $deliver = fn () => $handover->receive($actor, (int) $session->id, $fromId, '10.25',
                 'QA-FULL-HANDOVER', '2026-11-25', 'Independent synthetic custody receipt',
                 '99999999-9999-4999-8999-999999999999', $postingNow);
-            $this->assertTrue($deliver()['registry_created']);
+            $handoverPayload = ['amount' => '10.25', 'reference' => 'QA-FULL-HANDOVER',
+                'received_on' => '2026-11-25', 'evidence' => 'Independent synthetic custody receipt',
+                'treasury_account_id' => $fromId, 'operation_uuid' => '99999999-9999-4999-8999-999999999999'];
+            $treasuryHttp($sessionPath.'/handovers', $handoverPayload, $collectorToken)->assertForbidden();
+            $treasuryHttp($sessionPath.'/handovers', array_diff_key($handoverPayload, ['operation_uuid' => true]),
+                $issued->plainTextToken)->assertUnprocessable();
+            $handoverId = $treasuryHttp($sessionPath.'/handovers', $handoverPayload,
+                $issued->plainTextToken)->assertOk()->json('handover.id');
+            $this->assertNotNull($handoverId);
+            $treasuryHttp($sessionPath.'/handovers', $handoverPayload, $issued->plainTextToken)->assertOk()
+                ->assertJsonPath('handover.id', $handoverId);
             $this->assertFalse($deliver()['registry_created']);
             $this->assertDatabaseCount('cash_handovers', 1);
             $this->assertDatabaseCount('treasury_postings', 4);
@@ -713,19 +726,39 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', 14);
             // Separate cash-count lot, independent from the reserved till surplus.
             $counts = app(\App\Services\TreasuryCashCountService::class);
-            $count = $counts->record($actor, $toId, '125.25', 'QA-FULL-HELD-COUNT',
-                'Synthetic independent physical treasury count');
+            $countPayload = ['counted_amount' => '125.25', 'reference' => 'QA-FULL-HELD-COUNT',
+                'evidence' => 'Synthetic independent physical treasury count'];
+            $countPath = '/api/treasury/accounts/'.$toId.'/cash-counts';
+            $count = $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()->json();
             $countId = (int) $count['count']['id'];
+            $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()
+                ->assertJsonPath('count.id', $countId);
             $this->assertSame(500, (int) $count['count']['variance_minor']);
-            $counts->review($receiver, $countId, true, 'Synthetic independent review of treasury count');
+            $reviewPath = '/api/treasury/cash-counts/'.$countId.'/review';
+            $reviewPayload = ['accept' => true, 'evidence' => 'Synthetic independent review of treasury count'];
+            $treasuryHttp($reviewPath, $reviewPayload, $issued->plainTextToken)->assertForbidden();
+            $treasuryHttp($reviewPath, $reviewPayload, $treasuryReceiverToken)->assertOk();
+            $treasuryHttp($reviewPath, $reviewPayload, $treasuryReceiverToken)->assertOk();
+            $treasuryHttp($reviewPath, array_replace($reviewPayload, ['accept' => false]), $treasuryReceiverToken)
+                ->assertStatus(409);
             $adjuster = app(\App\Services\GatedCashCountAdjustmentWriter::class);
             $adjust = fn () => $adjuster->adjust($receiver, $countId, 'QA-FULL-HELD-ADJ',
                 'unattributed_cash_held', 'Synthetic confirmed unexplained physical surplus',
                 'Synthetic physical investigation evidence',
                 '10000006-1111-4111-8111-111111111111', $postingNow);
-            $adjusted = $adjust();
-            $this->assertTrue($adjusted['registry_created']);
+            $adjustmentPath = '/api/treasury/cash-counts/'.$countId.'/adjustment';
+            $adjustmentPayload = ['reference' => 'QA-FULL-HELD-ADJ', 'classification' => 'unattributed_cash_held',
+                'reason' => 'Synthetic confirmed unexplained physical surplus', 'evidence' => 'Synthetic physical investigation evidence',
+                'operation_uuid' => '10000006-1111-4111-8111-111111111111'];
+            $treasuryHttp($adjustmentPath, array_diff_key($adjustmentPayload, ['operation_uuid' => true]),
+                $treasuryReceiverToken)->assertUnprocessable();
+            $adjusted = $treasuryHttp($adjustmentPath, $adjustmentPayload, $treasuryReceiverToken)->assertOk()->json();
             $lotId = (int) $adjusted['held_liability_id'];
+            $this->assertGreaterThan(0, $lotId);
+            $treasuryHttp($adjustmentPath, $adjustmentPayload, $treasuryReceiverToken)->assertOk()
+                ->assertJsonPath('held_liability_id', $lotId);
+            $treasuryHttp($adjustmentPath, $adjustmentPayload + ['amount' => '1.00'], $treasuryReceiverToken)
+                ->assertUnprocessable();
             $this->assertFalse($adjust()['registry_created']);
             $held = app(\App\Services\TreasuryHeldCashLiabilityService::class);
             $date = '2026-11-25';
