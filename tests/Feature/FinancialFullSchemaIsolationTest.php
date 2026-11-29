@@ -2127,6 +2127,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $claim['sync_uuid'])->count());
                 $this->assertDatabaseCount('financial_posting_operations', 38);
                 $this->assertDatabaseCount('financial_posting_events', 44);
+                $sessionPath = '/api/cash-sessions/'.$newSessionId;
+                app('auth')->forgetGuards();
+                $this->postJson($sessionPath.'/approve', ['approve' => true], $reviewHeaders)->assertOk();
+                $handover = array_replace($lossHandover, ['amount' => '0.07', 'reference' => 'QA-COUNTED-RECEIPT',
+                    'operation_uuid' => '73000000-0000-4000-8000-000000000001']);
+                app('auth')->forgetGuards();
+                $this->postJson($sessionPath.'/handovers', $handover, $lossCollectorHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                $beforeHandover = DB::table('treasury_postings')->count();
+                $received = $this->postJson($sessionPath.'/handovers', $handover, $requestHeaders)->assertOk()->json();
+                $this->postJson($sessionPath.'/handovers', $handover, $requestHeaders)->assertOk()
+                    ->assertJsonPath('handover.id', $received['handover']['id'])
+                    ->assertJsonPath('posting.id', $received['posting']['id']);
+                $this->assertSame(967, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
+                $this->assertDatabaseCount('treasury_postings', $beforeHandover + 1);
+                $this->assertDatabaseHas('financial_posting_events', ['operation_uuid' => $handover['operation_uuid'],
+                    'source_type' => 'treasury_posting', 'source_id' => (string) $received['posting']['id'], 'amount_minor' => 7]);
+                $this->assertDatabaseCount('transactions', $beforeBankLedger + 1);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
