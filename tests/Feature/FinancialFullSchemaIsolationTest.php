@@ -196,6 +196,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     try {
                         foreach ([null, 'different_runtime@%'] as $invalidIdentity) {
                             config(['database.financial_runtime_identity' => $invalidIdentity]);
+                            $inventory = DB::transaction(fn () => app(FinancialWriterCoverageDiagnostic::class)->inspect());
+                            $this->assertFalse($inventory['runtime_grant_allowlist_accepted']);
+                            $this->assertFalse($inventory['runtime_close_control_write_isolated']);
+                            $this->assertFalse($inventory['runtime_review_document_write_isolated']);
+                            $this->assertFalse($inventory['runtime_append_only_write_isolated']);
+                            $this->assertContains($invalidIdentity === null ? 'runtime_identity_missing' : 'runtime_identity_mismatch',
+                                $inventory['runtime_grant_issues']);
                             foreach (['--runtime', '--close-control'] as $option) {
                                 $this->artisan('financial:database-preflight', [$option => true])->assertExitCode(1);
                             }

@@ -70,7 +70,11 @@ final class FinancialWriterCoverageDiagnostic
         $guards = app(FinancialGuardInventory::class)->inspect();
         $direct = $this->directWriterInventory($guards);
         $connectionPrivileges = $this->inspectConnectionPrivileges();
-        $grantReport = $connectionPrivileges['runtime'];
+        // Unbound connection grants remain visible for diagnostics, but cannot
+        // establish isolation or readiness for the configured runtime identity.
+        $grantReport = $connectionPrivileges['observed_role'] === 'runtime_unbound'
+            ? ['accepted' => false, 'issues' => ['runtime_identity_missing']]
+            : $connectionPrivileges['runtime'];
         return ['writers' => $writers, 'direct_writers' => $direct, 'guards' => $guards,
             'listed_direct_writer_guards_active' => ! in_array(false, array_column($direct, 'listed_guards_active'), true),
             'all_candidate_switches_enabled' => ! in_array(false, array_column($writers, 'candidate_enabled'), true),
