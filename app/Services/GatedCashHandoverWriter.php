@@ -69,7 +69,7 @@ final class GatedCashHandoverWriter
             $this->need($session->isApproved() && $session->settlement_basis === 'physical_cash'
                 && $session->closed_at !== null && $session->approved_at !== null
                 && $session->closed_at <= $session->approved_at
-                && $date >= $session->closed_at->toDateString()
+                && $date >= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString()
                 && (int) $session->approved_by > 0 && (int) $session->approved_by !== (int) $session->user_id
                 && $openingMinor !== null && $openingMinor >= 0
                 && $counted !== null && $counted > 0 && $expected !== null && $variance !== null
@@ -110,7 +110,7 @@ final class GatedCashHandoverWriter
                 $this->need(! $payment->trashed() && ! $payment->hasPendingVoidRequest()
                     && $payment->payment_method === 'cash' && (int) $payment->user_id === (int) $session->user_id
                     && $payment->payment_date->toDateString() >= $session->session_date->toDateString()
-                    && $payment->payment_date->toDateString() <= $session->closed_at->toDateString(), 'gated_handover_session_scope');
+                    && $payment->payment_date->toDateString() <= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString(), 'gated_handover_session_scope');
                 $entry = Transaction::query()->where('reference_type', Payment::class)->where('reference_id', $payment->id)
                     ->where('type', 'payment')->lockForUpdate()->sole();
                 $leg = $this->ledger->leg((int) $entry->id);
