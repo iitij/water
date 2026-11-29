@@ -1510,6 +1510,64 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('financial_posting_events', 30);
                 $this->assertSame(4950, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
                 $this->assertSame(-20, app(\App\Services\TransactionService::class)->accountBalanceMinor($autoSubscriber));
+
+                // Ordinary completed bank refund and separate receipt reassignment.
+                // The former changes cash and subscriber credit; the latter
+                // conserves the aggregate credit and creates no treasury leg.
+                app('auth')->forgetGuards();
+                $creditReceipt = ['subscriber_id' => $autoSubscriber->id, 'amount' => '0.50',
+                    'payment_method' => 'cash', 'payment_date' => '2027-01-31',
+                    'sync_uuid' => '69999999-9999-4999-8999-999999999999'];
+                $creditReceiptId = $this->postJson('/api/payments', $creditReceipt, $requestHeaders)
+                    ->assertCreated()->json('payment.id');
+                $ledger = app(\App\Services\TransactionService::class);
+                $this->assertSame(30, $ledger->accountBalanceMinor($autoSubscriber));
+                $refundPath = '/api/payments/'.$creditReceiptId.'/refund';
+                $refundPayload = ['amount' => '0.10', 'disbursement_reference' => 'QA-JAN-BANK-REFUND',
+                    'method' => 'bank_transfer', 'disbursed_on' => '2027-01-31',
+                    'reason' => 'Synthetic independently evidenced excess credit refund',
+                    'evidence' => 'Synthetic completed bank disbursement evidence',
+                    'disbursement_confirmed' => true, 'treasury_account_id' => $bankId,
+                    'operation_uuid' => '70000000-0000-4000-8000-000000000001'];
+                $this->postJson($refundPath, $refundPayload, $requestHeaders)->assertForbidden();
+                $this->assertDatabaseCount('payment_refunds', 0);
+                app('auth')->forgetGuards();
+                $this->postJson($refundPath, array_replace($refundPayload, ['amount' => '0.31']), $reviewHeaders)
+                    ->assertUnprocessable();
+                $this->postJson($refundPath, array_replace($refundPayload, ['disbursement_confirmed' => false]), $reviewHeaders)
+                    ->assertUnprocessable();
+                $refundResult = $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()->json();
+                $this->assertSame(-10, (int) $refundResult['posting']['amount_minor']);
+                $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('refund.id', $refundResult['refund']['id']);
+                $this->assertDatabaseCount('payment_refunds', 1);
+                $this->assertSame(20, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertSame(4940, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
+
+                app('auth')->forgetGuards();
+                $misallocated = array_replace($creditReceipt, ['subscriber_id' => $reversalSubscriber->id,
+                    'amount' => '0.05', 'sync_uuid' => '70000000-0000-4000-8000-000000000002']);
+                $misallocatedId = $this->postJson('/api/payments', $misallocated, $requestHeaders)
+                    ->assertCreated()->json('payment.id');
+                $this->assertSame(5, $ledger->accountBalanceMinor($reversalSubscriber));
+                $transferPath = '/api/payments/'.$misallocatedId.'/transfer-account';
+                $transferPayload = ['to_subscriber_id' => $autoSubscriber->id,
+                    'reason' => 'Synthetic receipt assigned to wrong subscriber',
+                    'evidence' => 'Synthetic verified original receipt ownership evidence',
+                    'no_new_cash_movement' => true, 'operation_uuid' => '70000000-0000-4000-8000-000000000003'];
+                $treasuryRows = DB::table('treasury_postings')->count();
+                $this->postJson($transferPath, $transferPayload, $requestHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                $transferResult = $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()->json();
+                $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('transfer.id', $transferResult['transfer']['id']);
+                $this->assertDatabaseCount('payment_account_transfers', 1);
+                $this->assertDatabaseCount('treasury_postings', $treasuryRows);
+                $this->assertSame(0, $ledger->accountBalanceMinor($reversalSubscriber));
+                $this->assertSame(25, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertSame(4940, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
+                $this->assertDatabaseCount('financial_posting_operations', 31);
+                $this->assertDatabaseCount('financial_posting_events', 36);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
