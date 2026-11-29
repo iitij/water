@@ -27,6 +27,7 @@ final class FinancialPrivilegeChallengeJournal
         }
         $store->exec('PRAGMA busy_timeout = 5000');
         $store->exec('PRAGMA synchronous = FULL');
+        $this->requireDurableJournal();
         $store->exec('CREATE TABLE IF NOT EXISTS privilege_challenges (
             challenge TEXT PRIMARY KEY NOT NULL, context_hash TEXT NOT NULL,
             issued_at INTEGER NOT NULL, consumed_at INTEGER NULL
@@ -105,6 +106,19 @@ final class FinancialPrivilegeChallengeJournal
     private function outsideTransaction(): void
     {
         if ($this->store->inTransaction()) throw new DomainException('privilege_challenge_outer_transaction_forbidden');
+        $this->requireDurableJournal();
+    }
+
+    /** A file-backed database is insufficient if rollback journaling or
+     * synchronous writes have been disabled. Recheck at each operation. */
+    private function requireDurableJournal(): void
+    {
+        $mode = $this->store->query('PRAGMA main.journal_mode')->fetchColumn();
+        $sync = $this->store->query('PRAGMA main.synchronous')->fetchColumn();
+        if (! in_array($mode, ['delete', 'truncate', 'persist', 'wal'], true)
+            || ! in_array((string) $sync, ['2', '3'], true)) {
+            throw new DomainException('privilege_challenge_store_not_durable');
+        }
     }
 
     private function rejected(string $issue): array

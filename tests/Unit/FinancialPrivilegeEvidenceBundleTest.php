@@ -9,6 +9,61 @@ use Tests\TestCase;
 
 final class FinancialPrivilegeEvidenceBundleTest extends TestCase
 {
+    public function test_challenge_journal_refuses_non_durable_settings_and_preserves_consumption(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'water_challenge_');
+        $this->assertNotFalse($path);
+        $open = static fn () => new \PDO('sqlite:'.$path, null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+        $reject = function (callable $action): void {
+            try {
+                $action();
+                $this->fail('Unsafe challenge journal accepted.');
+            } catch (\DomainException $error) {
+                $this->assertSame('privilege_challenge_store_not_durable', $error->getMessage());
+            }
+        };
+        $context = ['deployment' => 'staging', 'revision' => str_repeat('a', 40),
+            'server_uuid' => '11111111-2222-3333-4444-555555555555', 'database' => 'water'];
+        $now = 1795880000;
+        try {
+            $pdo = $open();
+            foreach (['OFF', 'MEMORY'] as $mode) {
+                $this->assertSame(strtolower($mode), $pdo->query('PRAGMA journal_mode = '.$mode)->fetchColumn());
+                $reject(fn () => new \App\Services\FinancialPrivilegeChallengeJournal($pdo));
+            }
+            $pdo->query('PRAGMA journal_mode = DELETE')->fetchColumn();
+            $journal = new \App\Services\FinancialPrivilegeChallengeJournal($pdo);
+            $challenge = $journal->issue($context, $now);
+            $bound = $context + ['challenge' => $challenge];
+            $envelopes = $identities = $keys = [];
+            foreach (FinancialPrivilegeEvidenceBundle::ROLES as $role) {
+                $pair = sodium_crypto_sign_keypair();
+                $keys[$role] = sodium_crypto_sign_publickey($pair);
+                $identities[$role] = 'water_'.$role.'@%';
+                $envelopes[] = app(FinancialPrivilegeEvidenceBundle::class)->sign(
+                    $bound + ['role' => $role, 'identity' => $identities[$role], 'observed_at' => $now, 'accepted' => true],
+                    sodium_crypto_sign_secretkey($pair));
+            }
+            $pdo->exec('PRAGMA synchronous = OFF');
+            $reject(fn () => $journal->issue($context, $now));
+            $reject(fn () => $journal->consume($envelopes, $bound, $identities, $keys, $now));
+            $pdo->exec('PRAGMA synchronous = FULL');
+            $pdo->query('PRAGMA journal_mode = MEMORY')->fetchColumn();
+            $reject(fn () => $journal->consume($envelopes, $bound, $identities, $keys, $now));
+            $pdo->query('PRAGMA journal_mode = DELETE')->fetchColumn();
+            $this->assertTrue($journal->consume($envelopes, $bound, $identities, $keys, $now)['challenge_consumed']);
+            unset($journal, $pdo);
+            $pdo = $open();
+            $journal = new \App\Services\FinancialPrivilegeChallengeJournal($pdo);
+            $result = $journal->consume($envelopes, $bound, $identities, $keys, $now);
+            $this->assertFalse($result['challenge_consumed']);
+            $this->assertSame(['privilege_challenge_already_consumed'], $result['issues']);
+        } finally {
+            unset($journal, $pdo);
+            unlink($path);
+        }
+    }
+
     public function test_independent_signatures_bind_challenge_deployment_revision_identity_and_freshness(): void
     {
         $service = app(FinancialPrivilegeEvidenceBundle::class);
