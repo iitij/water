@@ -36,7 +36,7 @@ final class CustodyShortageLossDecision
                 'reason' => $reason, 'evidence' => $evidence];
             $existing = $this->find(self::PROPOSED, $sessionId);
             if ($existing) {
-                if ($existing->after != $intent || (int) $existing->actor_user_id !== (int) $actor->id) {
+                if (! $this->sameDocument($existing->after, $intent) || (int) $existing->actor_user_id !== (int) $actor->id) {
                     throw new DomainException('shortage_loss_proposal_conflict');
                 }
                 return ['created' => false, 'proposal_id' => (int) $existing->id, 'closure_authorized' => false];
@@ -60,7 +60,7 @@ final class CustodyShortageLossDecision
                 || (int) $proposal->actor_user_id === (int) $actor->id) {
                 throw new DomainException('shortage_loss_independence');
             }
-            if (! $this->sameRecovery($p['prior_recovery'] ?? null, $recovery)) throw new DomainException('shortage_loss_recovery_changed');
+            if (! $this->sameDocument($p['prior_recovery'] ?? null, $recovery)) throw new DomainException('shortage_loss_recovery_changed');
             $amount = SignedMinor::subtract($source['shortage_minor'], $recovery['recovered_minor'] ?? 0);
             $hash = $this->decisionHash($source, $p, $recovery);
             $event = ['source' => 'loss:'.$sessionId, 'minor' => $amount,
@@ -69,7 +69,7 @@ final class CustodyShortageLossDecision
             $result = app(CustodyShortageSettlementPolicy::class)->reconcile($amount, [$event]);
             $decision = $event + ['proposal_id' => (int) $proposal->id, 'approved_on' => $date];
             $existing = $this->find(self::APPROVED, $sessionId);
-            if ($existing && ($existing->after != $decision || (int) $existing->actor_user_id !== (int) $actor->id)) {
+            if ($existing && (! $this->sameDocument($existing->after, $decision) || (int) $existing->actor_user_id !== (int) $actor->id)) {
                 throw new DomainException('shortage_loss_decision_conflict');
             }
             $row = $existing ?? $this->record(self::APPROVED, $sessionId, $actor, $decision);
@@ -114,7 +114,7 @@ final class CustodyShortageLossDecision
             || (int) $proposal->actor_user_id === $source['collector_id']) {
             throw new DomainException('shortage_loss_document_mismatch');
         }
-        if (! $this->sameRecovery($p['prior_recovery'] ?? null, $recovery)
+        if (! $this->sameDocument($p['prior_recovery'] ?? null, $recovery)
             || ($recovery !== null && $recovery['effective_on'] > $p['proposed_on'])) {
             throw new DomainException('shortage_loss_recovery_changed');
         }
@@ -198,7 +198,7 @@ final class CustodyShortageLossDecision
         });
     }
 
-    private function sameRecovery(mixed $stored, ?array $expected): bool
+    private function sameDocument(mixed $stored, ?array $expected): bool
     {
         if ($expected === null) return $stored === null;
         if (! is_array($stored)) return false;

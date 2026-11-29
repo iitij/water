@@ -1611,13 +1611,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $ledgerBeforeLoss = DB::table('transactions')->count();
                 app('auth')->forgetGuards();
                 $lossPayload = ['reason' => 'Synthetic independently investigated residual loss',
-                    'evidence' => 'Synthetic physical count and partial recovery evidence'];
+                    'evidence' => '000000012345'];
                 $this->postJson($lossPath.'/loss-proposal', $lossPayload + ['amount' => '0.01'], $requestHeaders)
                     ->assertUnprocessable();
                 $proposalId = $this->postJson($lossPath.'/loss-proposal', $lossPayload, $requestHeaders)
                     ->assertOk()->assertJsonPath('created', true)->json('proposal_id');
                 $this->postJson($lossPath.'/loss-proposal', $lossPayload, $requestHeaders)
                     ->assertOk()->assertJsonPath('created', false)->assertJsonPath('proposal_id', $proposalId);
+                $this->postJson($lossPath.'/loss-proposal', array_replace($lossPayload, [
+                    'evidence' => '00000012345']), $requestHeaders)->assertStatus(409);
                 $this->postJson($lossPath.'/loss-approval', [], $requestHeaders)->assertStatus(409);
                 app('auth')->forgetGuards();
                 $this->postJson($lossPath.'/loss-approval', ['amount' => '0.01'], $reviewHeaders)->assertUnprocessable();
