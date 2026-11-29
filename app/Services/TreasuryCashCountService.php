@@ -18,7 +18,8 @@ final class TreasuryCashCountService
      */
     private function observationTransaction(User $actor, callable $work): array
     {
-        $candidate = config('financial_candidate.cash_count_adjustments') === true;
+        $candidate = config('database.financial_http_write_worker') === true
+            || config('financial_candidate.cash_count_adjustments') === true;
         if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
             return DB::transaction(function () use ($actor, $work): array {
                 // Do not fall back if a scope was configured since the initial read.
