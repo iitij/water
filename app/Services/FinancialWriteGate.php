@@ -1344,6 +1344,10 @@ final class FinancialWriteGate
     private function requireWriterIdentity(): string
     {
         $review = config('database.financial_review_worker') === true;
+        if (config('database.financial_front_read_worker') === true
+            || ($review && config('database.financial_http_write_worker') === true)) {
+            throw new DomainException('financial_gate_writer_identity_unverified');
+        }
         if (config('database.financial_close_worker') === true) {
             throw new DomainException('financial_gate_close_worker_forbidden');
         }

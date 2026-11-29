@@ -140,6 +140,43 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseHas('personal_access_tokens', ['id' => $token->id,
                 'last_used_at' => '2026-11-25 08:30:00']);
             app('auth')->forgetGuards();
+            // In bound mode, an unspecified HTTP role cannot dispatch any
+            // route, even when the real PDO has posting rights and a token.
+            config(['database.financial_test_http_process_boundary' => true]);
+            try {
+                $headers = ['Authorization' => 'Bearer '.$issued->plainTextToken,
+                    'X-Device-Id' => $device->device_uuid];
+                $use('runtime');
+                $this->getJson('/api/me', $headers)->assertStatus(503);
+                $this->postJson('/api/payments', [], $headers)->assertStatus(503);
+                $this->getJson('/admin', $headers)->assertStatus(503);
+                foreach (['review', 'close'] as $role) {
+                    $use($role);
+                    $this->getJson('/api/me', $headers)->assertStatus(503);
+                    $this->postJson('/api/payments', [], $headers)->assertStatus(503);
+                }
+                $use('runtime');
+                config(['database.financial_front_read_worker' => true,
+                    'database.financial_front_read_identity' => 'water_full_front@%',
+                    'database.financial_http_write_worker' => true]);
+                $this->postJson('/api/payments', [], $headers)->assertStatus(503);
+                config(['database.financial_http_write_worker' => false]);
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                        fn () => $this->fail('Reader role entered gate on runtime PDO.'));
+                    $this->fail('Reader process reached gate.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_writer_identity_unverified', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+            } finally {
+                config(['database.financial_test_http_process_boundary' => false,
+                    'database.financial_front_read_worker' => false,
+                    'database.financial_front_read_identity' => null,
+                    'database.financial_http_write_worker' => false]);
+                $use('front');
+                app('auth')->forgetGuards();
+            }
             // Opt-in front worker must admit only reviewed reads and reject
             // other requests before dispatch, even with a valid user token.
             config(['database.financial_front_read_worker' => true,

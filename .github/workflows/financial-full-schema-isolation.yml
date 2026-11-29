@@ -6,6 +6,9 @@ on:
     paths:
       - 'app/Services/Financial*'
       - 'app/Models/Tariff.php'
+      - 'app/Http/Middleware/Financial*'
+      - 'bootstrap/app.php'
+      - 'config/database.php'
       - 'app/Services/RuntimeDatabasePrivileges.php'
       - 'database/migrations/**'
       - 'tests/Feature/FinancialFullSchemaIsolationTest.php'

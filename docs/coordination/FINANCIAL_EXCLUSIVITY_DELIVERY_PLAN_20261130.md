@@ -35,3 +35,7 @@ A trusted isolated posting worker is a useful architecture, but is NOT equivalen
 ## Stop rule
 
 No extra historical corrections, speculative hardening, new business features or perpetual diagnostics during this package. A new finding is in scope only if it breaks one of the frozen acceptance criteria. After the package passes, stop this phase and move to production preparation. If strict exclusivity is incompatible with the supported hosting or existing architecture, report that specific blocker and alternatives rather than claiming completion or adding isolated table wrappers indefinitely.
+
+## Implementation checkpoint (after e9d7e90)
+
+The shared registry operation routine passed all three workflows (46324799337, 46324799355, 46324799304). Remaining direct INSERT tables: 36. This package adds mandatory HTTP process role admission for bound non-test environments; review and close roles cannot dispatch public HTTP, conflicting roles fail closed, and the reader flag cannot enter the posting gate even with the runtime PDO. Existing reviewed route allowlists remain intact. This is process/entrypoint isolation, not strict raw SQL identity exclusivity. Bound production HTTP still cannot activate staging-only workers; deployment routing, complete route coverage (including Filament/CLI/queue), credential isolation, and operation-level SQL authority remain open. No production activation is authorized.

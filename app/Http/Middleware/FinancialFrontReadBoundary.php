@@ -24,7 +24,8 @@ final class FinancialFrontReadBoundary
         }
 
         abort_unless(app()->environment(['testing', 'staging']), 503);
-        abort_unless(! config('database.financial_close_worker') && ! config('database.financial_review_worker'), 503);
+        abort_unless(! config('database.financial_close_worker') && ! config('database.financial_review_worker')
+            && ! config('database.financial_http_write_worker'), 503);
 
         $path = $request->path();
         $allowed = in_array($path, ['api/me', 'api/user', 'api/transactions'], true)
