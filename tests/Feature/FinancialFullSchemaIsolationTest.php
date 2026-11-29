@@ -227,7 +227,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'held_cash_release_journal', 'held_cash_shadow_reinstatements',
                         'payment_refunds', 'payment_account_transfers',
                         'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees',
-                        'treasury_bank_collections', 'treasury_late_cash_receipts'] as $table) {
+                        'treasury_bank_collections', 'treasury_late_cash_receipts', 'treasury_accounts'] as $table) {
                         $column = match ($table) {
                             'financial_posting_operations', 'treasury_held_cash_assignments',
                             'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
@@ -249,7 +249,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
                     }
                     $deny('DELETE FROM transactions WHERE 1 = 0');
-                    $deny('DELETE FROM treasury_accounts WHERE 1 = 0');
                     foreach (['invoices', 'payments', 'cash_sessions', 'late_receipt_reviews',
                         'noncash_collection_claims'] as $table) {
                         $deny("DELETE FROM {$table} WHERE 1 = 0");
@@ -475,6 +474,29 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow, invoiceId: (int) $invoice['invoice']->id)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
+            // The posting identity has UPDATE permission for live projections,
+            // but must not be able to change original money or source dates.
+            foreach ([
+                ['invoices', (int) $invoice['invoice']->id, ['total_amount' => '0.11'], 'Registered financial document is immutable'],
+                ['invoices', (int) $invoice['invoice']->id, ['bill_date' => '2026-11-24'], 'Registered financial document is immutable'],
+                ['payments', (int) $receiptId, ['amount' => '0.05'], 'Registered financial document is immutable'],
+                ['payments', (int) $receiptId, ['payment_date' => '2026-11-24'], 'Registered financial document is immutable'],
+                ['invoices', (int) $invoice['invoice']->id, ['amount_paid' => '0.05'], 'Registered invoice projection requires financial evidence'],
+            ] as [$table, $sourceId, $change, $message]) {
+                $before = DB::table($table)->where('id', $sourceId)->sole();
+                try {
+                    DB::table($table)->where('id', $sourceId)->update($change);
+                    $this->fail('Registered financial values mutated: '.$table);
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertStringContainsString($message, $error->getMessage());
+                }
+                $this->assertEquals($before, DB::table($table)->where('id', $sourceId)->sole());
+            }
+            $this->assertDatabaseCount('transactions', 2);
+            $this->assertDatabaseCount('financial_posting_operations', 2);
+            $this->assertDatabaseCount('financial_posting_events', 2);
+            $this->assertSame(0, DB::transactionLevel());
             // A source document without its own new registered ledger entry
             // must be rejected even inside the real runtime's open-period gate.
             foreach ([
