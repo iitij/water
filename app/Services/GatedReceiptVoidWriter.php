@@ -82,10 +82,11 @@ final class GatedReceiptVoidWriter
                     }
                     $result = $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this));
                     $this->need($result['pending'], 'gated_void_expected_pending');
-                    app(AuditLogger::class)->recordRequired('financial.void_request_gated', [
+                    $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_request_gated', [
                         'entity_type' => Payment::class, 'entity_id' => $payment->id, 'actor_user_id' => $actor->id,
                         'after' => ['reason' => $reason, 'requested_at' => $result['payment']->getRawOriginal('void_requested_at')],
                     ]);
+                    FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
                     return $result + ['request_id' => $this->requestProof($result['payment']), 'registry_created' => false];
                 }
                 $this->unused($uuid);
@@ -96,11 +97,12 @@ final class GatedReceiptVoidWriter
                 return $this->register($result['payment'], $uuid, $context, $now, false);
             })();
             if ($intentUuid !== null) {
-                app(AuditLogger::class)->recordRequired('financial.void_intent', [
+                $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_intent', [
                     'entity_type' => 'void_intent', 'entity_id' => $intentUuid, 'actor_user_id' => $actor->id,
                     'source' => 'gated', 'after' => ['payment_id' => (int) $payment->id, 'reason' => $reason,
                         'pending' => $result['pending'], 'request_id' => $result['request_id'] ?? null],
                 ]);
+                FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
                 $result['intent_uuid'] = $intentUuid;
             }
             return $result;
@@ -211,7 +213,10 @@ final class GatedReceiptVoidWriter
             $payment = Payment::query()->lockForUpdate()->findOrFail($id);
             $this->need((int) $payment->subscriber_id === (int) $subscriber->id && $payment->payment_method === 'cash', 'gated_void_payment_identity');
             $this->registered($this->ledger->leg((int) $this->entry($id, 'payment')->id), $payment->payment_date->toDateString());
-            return $action($actor, $payment, $subscriber, $context);
+            $before = FinancialWriteGate::receiptVoidProjection($id);
+            $result = $action($actor, $payment, $subscriber, $context);
+            FinancialWriteGate::recordReceiptVoidProjection($id, $before);
+            return $result;
         });
     }
 

@@ -1992,6 +1992,32 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $voidPath = '/api/payments/'.$reversalPayment->id.'/void';
                 $decisionPath = '/api/payments/'.$reversalPayment->id.'/void-decision';
                 $intent = ['reason' => 'Synthetic erroneous January receipt', 'intent_uuid' => '63333333-3333-4333-8333-333333333333'];
+                // A matching audit and request projection can satisfy the
+                // row-level trigger, but must not survive an untracked gate.
+                $voidBefore = DB::table('payments')->where('id', $reversalPayment->id)->sole();
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
+                        now()->toDateTimeImmutable(), function () use ($reversalPayment, $actor): void {
+                            $stamp = now()->format('Y-m-d H:i:s');
+                            $reason = 'Synthetic untracked void request';
+                            DB::table('audit_events')->insert([
+                                'event' => 'payment.void_requested', 'entity_type' => \App\Models\Payment::class,
+                                'entity_id' => (string) $reversalPayment->id, 'actor_user_id' => $actor->id,
+                                'source' => 'gated', 'after' => json_encode(['reason' => $reason, 'requested_at' => $stamp], JSON_THROW_ON_ERROR),
+                                'occurred_at' => now(),
+                            ]);
+                            DB::table('payments')->where('id', $reversalPayment->id)->update([
+                                'void_requested_at' => $stamp, 'void_requested_by' => $actor->id, 'void_request_reason' => $reason,
+                            ]);
+                        });
+                    $this->fail('Untracked void request committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_void_projection_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertEquals($voidBefore, DB::table('payments')->where('id', $reversalPayment->id)->sole());
+                $this->assertDatabaseMissing('audit_events', ['event' => 'payment.void_requested',
+                    'entity_id' => (string) $reversalPayment->id]);
                 $requestId = $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)
                     ->assertJsonPath('pending_approval', true)->json('request_id');
                 $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)->assertJsonPath('request_id', $requestId);

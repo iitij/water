@@ -313,7 +313,7 @@ class PaymentService
                 $this->recalculateInvoices($payment->subscriber, $payment->meter_id);
             }
 
-            app(\App\Services\AuditLogger::class)->recordRequired('payment.voided', [
+            $voidAudit = app(AuditLogger::class)->recordRequired('payment.voided', [
                 'entity_type' => Payment::class,
                 'entity_id' => $payment->id,
                 'before' => $before,
@@ -325,6 +325,7 @@ class PaymentService
                 'actor_user_id' => $userId,
                 'source' => $source,
             ]);
+            if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
         });
@@ -427,7 +428,7 @@ class PaymentService
                 'void_decided_at' => null,
             ]);
 
-            app(AuditLogger::class)->recordRequired('payment.void_requested', [
+            $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_requested', [
                 'entity_type' => Payment::class,
                 'entity_id' => $payment->id,
                 'after' => [
@@ -441,6 +442,7 @@ class PaymentService
                 'actor_user_id' => $userId,
                 'source' => $source,
             ]);
+            if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
             $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
 
             return ['payment' => $payment->fresh(), 'pending' => true];
@@ -502,7 +504,7 @@ class PaymentService
                     'void_decided_at' => now(),
                 ]);
 
-                app(AuditLogger::class)->recordRequired('payment.void_approved', [
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_approved', [
                     'entity_type' => Payment::class,
                     'entity_id' => $payment->id,
                     'after' => [
@@ -514,6 +516,7 @@ class PaymentService
                     'actor_user_id' => $actor->id,
                     'source' => $source,
                 ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
                 $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
 
                 return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
@@ -528,7 +531,7 @@ class PaymentService
                 'void_decided_at' => now(),
             ]);
 
-            app(AuditLogger::class)->recordRequired('payment.void_rejected', [
+            $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_rejected', [
                 'entity_type' => Payment::class,
                 'entity_id' => $payment->id,
                 'after' => [
@@ -539,6 +542,7 @@ class PaymentService
                 'actor_user_id' => $actor->id,
                 'source' => $source,
             ]);
+            if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
             $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);

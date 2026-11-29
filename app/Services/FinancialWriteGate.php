@@ -557,6 +557,98 @@ final class FinancialWriteGate
         }
     }
 
+    private const VOID_FIELDS = [
+        'voided_at', 'void_reason', 'voided_by', 'voided_via',
+        'void_requested_at', 'void_requested_by', 'void_request_reason',
+        'void_decision_notes', 'void_decided_by', 'void_decided_at',
+    ];
+    private const VOID_EVENTS = [
+        'payment.voided', 'payment.void_requested', 'payment.void_approved',
+        'payment.void_rejected', 'financial.void_request_gated', 'financial.void_intent',
+    ];
+
+    public static function receiptVoidProjection(int $id): array
+    {
+        $row = DB::table('payments')->where('id', $id)->lockForUpdate()->sole(self::VOID_FIELDS);
+        return (array) $row;
+    }
+
+    public static function recordReceiptVoidProjection(int $id, array $before): void
+    {
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        $after = self::receiptVoidProjection($id);
+        if ($before === $after) return;
+        if (isset(self::$current['void_projections'][$id])) {
+            throw new DomainException('financial_gate_void_projection_mismatch');
+        }
+        self::$current['void_projections'][$id] = ['before' => $before, 'after' => $after];
+    }
+
+    public static function recordReceiptVoidAudit(\App\Models\AuditEvent $audit): void
+    {
+        if (self::$current === null) return;
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        $id = (int) $audit->id;
+        if ($id <= 0 || ! in_array($audit->event, self::VOID_EVENTS, true)
+            || isset(self::$current['void_audits'][$id])) {
+            throw new DomainException('financial_gate_void_projection_mismatch');
+        }
+        self::$current['void_audits'][$id] = (array) DB::table('audit_events')->where('id', $id)->lockForUpdate()->sole();
+    }
+
+    private function receiptVoidState(): array
+    {
+        $rows = [];
+        $query = DB::table('payments')->select(['id', ...self::VOID_FIELDS]);
+        $query->where(function ($q) {
+            foreach (self::VOID_FIELDS as $field) $q->orWhereNotNull($field);
+        });
+        foreach ($query->orderBy('id')->get() as $row) {
+            $data = (array) $row;
+            unset($data['id']);
+            $rows[(int) $row->id] = $data;
+        }
+        $audit = DB::table('audit_events')->whereIn('event', self::VOID_EVENTS)
+            ->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+        return ['rows' => $rows, 'audit_count' => $this->counter($audit->row_count),
+            'audit_max' => $audit->max_id === null ? 0 : $this->counter($audit->max_id)];
+    }
+
+    private function assertReceiptVoidWrites(array $before): void
+    {
+        $after = $this->receiptVoidState();
+        $fail = static fn () => throw new DomainException('financial_gate_void_projection_mismatch');
+        $expected = $before['rows'];
+        $audits = self::$current['void_audits'];
+        if ($after['audit_count'] !== $before['audit_count'] + count($audits)) $fail();
+        foreach ($audits as $id => $row) {
+            $current = DB::table('audit_events')->where('id', $id)->lockForUpdate()->first();
+            if ($id <= $before['audit_max'] || ! $current || (array) $current !== $row
+                || (int) $current->actor_user_id <= 0) $fail();
+        }
+        $empty = array_fill_keys(self::VOID_FIELDS, null);
+        foreach (self::$current['void_projections'] as $id => $write) {
+            if (($expected[$id] ?? $empty) !== $write['before']
+                || self::receiptVoidProjection($id) !== $write['after']) $fail();
+            $new = $write['after'];
+            $old = $write['before'];
+            if ($old['voided_at'] !== null && $old !== $new) $fail();
+            if ($new['voided_at'] !== null && $old['voided_at'] === null) {
+                $entry = DB::table('transactions')->where('reference_type', \App\Models\Payment::class)
+                    ->where('reference_id', $id)->where('type', 'payment_reversal')->lockForUpdate()->sole();
+                $event = DB::table('financial_posting_events')->where('source_type', 'ledger_transaction')
+                    ->where('source_id', (string) $entry->id)->where('leg', 'subscriber')->lockForUpdate()->sole();
+                if (! isset(self::$current['registry_writes'][$event->operation_uuid])) $fail();
+            }
+            if ($new === $empty) unset($expected[$id]);
+            else $expected[$id] = $new;
+        }
+        ksort($expected);
+        if ($expected !== $after['rows']) $fail();
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -952,8 +1044,9 @@ final class FinancialWriteGate
             $shortageBefore = $role === 'runtime' ? $this->shortageDocumentWatermark() : null;
             $refundBefore = $role === 'runtime' ? $this->refundDocumentWatermark() : null;
             $allocationBefore = $role === 'runtime' ? $this->allocationWatermarks() : null;
+            $voidBefore = $role === 'runtime' ? $this->receiptVoidState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -970,6 +1063,7 @@ final class FinancialWriteGate
                     $this->assertShortageDocuments($context, $shortageBefore);
                     $this->assertRefundDocuments($context, $refundBefore);
                     $this->assertAllocationWrites($allocationBefore);
+                    $this->assertReceiptVoidWrites($voidBefore);
                 }
                 return $result;
             } finally {
