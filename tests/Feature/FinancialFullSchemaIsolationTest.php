@@ -220,6 +220,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame([], $report[$role]['posting_manifest_issues']);
                     $deny('UPDATE squares SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
+                    foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at'] as $column) {
+                        $deny("UPDATE meters SET {$column} = {$column} WHERE 1 = 0");
+                    }
+                    foreach (['id', 'name', 'square_id', 'subscription_start_date'] as $column) {
+                        $deny("UPDATE subscribers SET {$column} = {$column} WHERE 1 = 0");
+                    }
+                    $deny('UPDATE document_sequences SET period = period WHERE 1 = 0');
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
@@ -382,7 +389,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 config($identityConfig);
                 app()->instance('env', $originalEnvironment);
             }
-            $beforeName = DB::table('subscribers')->where('id', $subscriber->id)->value('name');
+            $beforeProbeBalance = DB::table('subscribers')->where('id', $subscriber->id)->value('balance');
             try {
                 DB::statement("SET SESSION time_zone = '+03:00'");
                 $utcReport = app(\App\Services\RuntimeDatabasePrivileges::class)->inspect();
@@ -402,7 +409,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             try {
                 $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     function () use ($subscriber): void {
-                        DB::table('subscribers')->where('id', $subscriber->id)->update(['name' => 'UTC rollback probe']);
+                        DB::table('subscribers')->where('id', $subscriber->id)->update(['balance' => '123.45']);
                         DB::statement("SET SESSION time_zone = '+03:00'");
                     });
                 $this->fail('Session timezone drift was accepted at commit.');
@@ -411,14 +418,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } finally {
                 DB::statement("SET SESSION time_zone = '+00:00'");
             }
-            $this->assertSame($beforeName, DB::table('subscribers')->where('id', $subscriber->id)->value('name'));
+            $this->assertSame($beforeProbeBalance, DB::table('subscribers')->where('id', $subscriber->id)->value('balance'));
             $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseCount('financial_posting_operations', 0);
 
             try {
                 $probeGate->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     function () use ($subscriber, $use): void {
-                        DB::table('subscribers')->where('id', $subscriber->id)->update(['name' => 'Rollback probe']);
+                        DB::table('subscribers')->where('id', $subscriber->id)->update(['balance' => '234.56']);
                         $use('close');
                     });
                 $this->fail('Connection substitution accepted.');
@@ -427,7 +434,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } finally {
                 $use('runtime');
             }
-            $this->assertSame($beforeName, DB::table('subscribers')->where('id', $subscriber->id)->value('name'));
+            $this->assertSame($beforeProbeBalance, DB::table('subscribers')->where('id', $subscriber->id)->value('balance'));
             $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseCount('financial_posting_operations', 0);
             $deny('UPDATE tariff_catalog_locks SET marker = marker WHERE id = 1');

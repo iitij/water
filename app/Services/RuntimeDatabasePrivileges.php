@@ -76,9 +76,9 @@ final class RuntimeDatabasePrivileges
     public function evaluatePostingWriteManifest(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
-        $insertUpdate = ['subscribers', 'readings', 'document_sequences', 'invoices',
+        $insertUpdate = ['readings', 'invoices',
             'payments', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims'];
-        $insertOnly = ['invoice_items', 'invoice_tariff_lines', 'transactions',
+        $insertOnly = ['subscribers', 'document_sequences', 'invoice_items', 'invoice_tariff_lines', 'transactions',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events',
             'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
             'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
@@ -100,7 +100,7 @@ final class RuntimeDatabasePrivileges
             }
             $table = strtolower(trim(substr($parts[2], strrpos($parts[2], '.') + 1), chr(96)));
             $allowed = in_array($table, $insertUpdate, true) ? ['INSERT', 'UPDATE']
-                : (in_array($table, $insertOnly, true) ? ['INSERT'] : ($table === 'meters' ? ['UPDATE'] : []));
+                : (in_array($table, $insertOnly, true) ? ['INSERT'] : []);
             foreach (array_diff($writes, $allowed) as $right) {
                 $issues[] = 'runtime_manifest_forbidden:'.$table.':'.strtolower($right);
             }
@@ -246,12 +246,19 @@ final class RuntimeDatabasePrivileges
             // columns as the front-read worker. Review and close policies
             // call evaluate() without this exception.
             if ($allowActivity && is_string($grant) && preg_match(
-                '/\AGRANT UPDATE \(([^)]+)\) ON \x60'.preg_quote($database, '/').'\x60\.\x60([A-Za-z0-9_]+)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/',
+                '/\AGRANT (INSERT, )?UPDATE \(([^)]+)\) ON \x60'.preg_quote($database, '/').'\x60\.\x60([A-Za-z0-9_]+)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/',
                 trim($grant), $activity)) {
                 $allowed = ['devices' => ['last_seen_at', 'updated_at'],
-                    'personal_access_tokens' => ['last_used_at', 'updated_at']];
-                $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[1]));
-                if (isset($allowed[$activity[2]]) && array_diff($columns, $allowed[$activity[2]]) === []) {
+                    'personal_access_tokens' => ['last_used_at', 'updated_at'],
+                    'meters' => ['balance', 'updated_at'],
+                    'subscribers' => ['balance', 'updated_at'],
+                    'document_sequences' => ['kind', 'last_number']];
+                $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[2]));
+                $table = $activity[3];
+                $insert = $activity[1] !== '';
+                if (isset($allowed[$table]) && array_diff($columns, $allowed[$table]) === []
+                    && (! $insert || in_array($table, ['subscribers', 'document_sequences'], true))) {
+                    $hasDml = true;
                     continue;
                 }
                 $issues[] = 'runtime_activity_columns_forbidden';

@@ -136,7 +136,9 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60treasury_held_cash_payout_cancellations\x60 TO 'runtime'@'localhost'",
-            "GRANT UPDATE ON \x60water_test\x60.\x60meters\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60meters\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE (\x60kind\x60, \x60last_number\x60) ON \x60water_test\x60.\x60document_sequences\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
         foreach (['squares' => 'UPDATE', 'historical_invoice_corrections' => 'INSERT',
@@ -148,6 +150,13 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             $result = $service->evaluatePostingWriteManifest('water_test', [...$safe, $grant]);
             self::assertFalse($result['accepted']);
             self::assertContains('runtime_manifest_forbidden:'.$table.':'.strtolower($right), $result['issues']);
+        }
+        foreach (['meters', 'subscribers', 'document_sequences'] as $table) {
+            $broadUpdate = "GRANT UPDATE ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            self::assertContains('runtime_manifest_forbidden:'.$table.':update',
+                $service->evaluatePostingWriteManifest('water_test', [...$safe, $broadUpdate])['issues']);
+            $badColumn = "GRANT UPDATE (\x60id\x60) ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            self::assertFalse($service->evaluatePostingWriteManifest('water_test', [...$safe, $badColumn])['accepted']);
         }
         $broad = "GRANT INSERT ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
         self::assertContains('runtime_manifest_schema_write',
