@@ -39,7 +39,7 @@ final class FinancialHttpWriteBoundary
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/cash-counts\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/cash-counts\/[1-9][0-9]*\/(?:review|adjustment)\z/', $path) === 1
             || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval)\z/', $path) === 1
-            || preg_match('/\Aapi\/noncash-claims\/[1-9][0-9]*\/clear\z/', $path) === 1
+            || preg_match('/\Aapi\/noncash-claims\/[1-9][0-9]*\/(?:clear|reject)\z/', $path) === 1
             || preg_match('/\Aapi\/late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-cash|clear-bank)\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/bank-statements\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/bank-statements\/[1-9][0-9]*\/(?:fees|matches)\z/', $path) === 1;
@@ -52,6 +52,7 @@ final class FinancialHttpWriteBoundary
                 && ($runtime['accepted'] ?? false) === true
                 && ($runtime['close_control_write_isolated'] ?? false) === true
                 && ($runtime['review_document_write_isolated'] ?? false) === true
+                && ($runtime['authority_write_isolated'] ?? false) === true
                 && ($runtime['append_only_write_isolated'] ?? false) === true
                 && DB::table('financial_scopes')->where('scope_key', 'water')->where('mode', 'ACTIVE')->exists();
         } catch (\Throwable) {

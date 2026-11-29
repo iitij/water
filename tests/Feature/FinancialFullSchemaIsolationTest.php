@@ -2247,6 +2247,56 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $lateBank['sync_uuid'])->count());
                 $this->assertDatabaseCount('financial_posting_operations', 41);
                 $this->assertDatabaseCount('financial_posting_events', 49);
+
+                // Evidence-only rejection remains immutable, auditable and
+                // non-posting on both collection submission families.
+                $rejectionBalance = $ledger->accountBalanceMinor($autoSubscriber);
+                $rejectionTables = ['payments', 'transactions', 'treasury_postings',
+                    'financial_posting_operations', 'financial_posting_events'];
+                $rejectionSnapshot = static fn (): array => array_map(
+                    static fn (string $table) => DB::table($table)->get()->all(), $rejectionTables);
+                $beforeRejections = $rejectionSnapshot();
+                $rejectedClaim = array_replace($claim, [
+                    'sync_uuid' => '75000000-0000-4000-8000-000000000001',
+                    'instrument_reference' => 'QA-JAN-REJECTED-INSTRUMENT',
+                ]);
+                $rejectedLate = array_replace($late, [
+                    'sync_uuid' => '75000000-0000-4000-8000-000000000002',
+                ]);
+                app('auth')->forgetGuards();
+                $rejectedClaimId = $this->postJson('/api/noncash-claims', $rejectedClaim, $requestHeaders)
+                    ->assertCreated()->json('claim.id');
+                $rejectClaimPath = '/api/noncash-claims/'.$rejectedClaimId.'/reject';
+                $rejectEvidence = ['evidence' => 'Synthetic independent rejection evidence'];
+                $this->postJson($rejectClaimPath, $rejectEvidence, $requestHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                $rejectedLateId = $this->postJson('/api/late-receipt-reviews', $rejectedLate, $lossCollectorHeaders)
+                    ->assertOk()->json('review.id');
+                $rejectLatePath = '/api/late-receipt-reviews/'.$rejectedLateId.'/decide';
+                $rejectDecision = $rejectEvidence + ['approve' => false];
+                $this->postJson($rejectLatePath, $rejectDecision, $lossCollectorHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                foreach ([
+                    [$rejectClaimPath, $rejectEvidence, 'claim', 'noncash_collection_claims', $rejectedClaimId, 'noncash_claim.rejected'],
+                    [$rejectLatePath, $rejectDecision, 'review', 'late_receipt_reviews', $rejectedLateId, 'late_receipt.rejected'],
+                ] as [$path, $payload, $key, $table, $id, $event]) {
+                    $this->postJson($path, $payload, $reviewHeaders)->assertOk()->assertJsonPath($key.'.status', 'rejected');
+                    $saved = DB::table($table)->where('id', $id)->sole();
+                    $this->postJson($path, $payload, $reviewHeaders)->assertOk()->assertJsonPath($key.'.id', $id);
+                    $this->postJson($path, array_replace($payload, ['evidence' => 'Different synthetic rejection evidence']),
+                        $reviewHeaders)->assertStatus(409);
+                    $this->assertEquals($saved, DB::table($table)->where('id', $id)->sole());
+                    $this->assertDatabaseHas($table, ['id' => $id, 'status' => 'rejected', 'payment_id' => null]);
+                    $this->assertSame(1, DB::table('audit_events')->where('event', $event)
+                        ->where('entity_id', (string) $id)->count());
+                }
+                $this->postJson('/api/noncash-claims/'.$rejectedClaimId.'/clear', $clear, $reviewHeaders)->assertStatus(409);
+                $this->postJson('/api/late-receipt-reviews/'.$rejectedLateId.'/clear-cash', $lateClear, $reviewHeaders)->assertStatus(409);
+                $this->assertEquals($beforeRejections, $rejectionSnapshot());
+                $this->assertSame($rejectionBalance, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertSame(5040, $register->inspect($actor, (int) $collectionBankId)['provisional_recorded_balance_minor']);
+                $this->assertSame(980, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
+                $this->assertEquals($originalTill, DB::table('cash_sessions')->where('id', $newSessionId)->sole());
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
