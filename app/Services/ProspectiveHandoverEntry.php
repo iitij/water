@@ -39,7 +39,7 @@ final class ProspectiveHandoverEntry
                 $data = Validator::make($data, [
                     'amount' => ['required', 'regex:/^\\d{1,12}(?:\\.\\d{1,2})?$/D'],
                     'reference' => ['required', 'string', 'max:150'],
-                    'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+                    'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
                     'evidence' => ['required', 'string', 'min:10', 'max:2000'],
                     'treasury_account_id' => ['required', 'integer', 'min:1'],
                     'operation_uuid' => ['required', 'uuid'],
