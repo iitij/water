@@ -427,6 +427,14 @@ final class FinancialWriteGate
             $context = ['period_id' => $id, 'scope' => $scope, 'effective_on' => $effectiveOn,
                 'epoch' => $epoch, 'version' => $version];
             if (self::$current !== null) throw new DomainException('financial_gate_context_conflict');
+            // Actual trigger definitions, not merely grants or enabled switches,
+            // are prerequisites for a bound financial posting transaction.
+            if ($role === 'runtime') {
+                $guards = app(FinancialGuardInventory::class)->inspect();
+                if ($guards === [] || in_array(false, $guards, true)) {
+                    throw new DomainException('financial_gate_guard_inventory_unverified');
+                }
+            }
             $registryBefore = $role === 'runtime' ? $this->registryCounts($scope) : null;
             $sourcesBefore = $role === 'runtime' ? $this->sourceWatermarks() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,

@@ -497,6 +497,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_operations', 2);
             $this->assertDatabaseCount('financial_posting_events', 2);
             $this->assertSame(0, DB::transactionLevel());
+            // A disposable migration connection can simulate lost protection.
+            // Valid runtime grants alone must not permit a posting callback.
+            $db->setDefaultConnection($admin);
+            try {
+                DB::unprepared('DROP TRIGGER reg_invoice_fixed_update');
+                $use('runtime');
+                $this->assertFalse(app(FinancialGuardInventory::class)->inspect()['registered_documents']);
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                        fn () => $this->fail('Runtime callback reached with missing document protection.'));
+                    $this->fail('Runtime gate accepted missing document protection.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_guard_inventory_unverified', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseCount('financial_posting_operations', 2);
+                $this->assertDatabaseCount('financial_posting_events', 2);
+            } finally {
+                $db->setDefaultConnection($admin);
+                app(\App\Services\RegisteredDocumentProtection::class)->install();
+                $use('runtime');
+            }
+            $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
+            $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid,
+                $postingNow, invoiceId: (int) $invoice['invoice']->id)['registry_created']);
             // A source document without its own new registered ledger entry
             // must be rejected even inside the real runtime's open-period gate.
             foreach ([
