@@ -94,7 +94,7 @@ final class FinancialWriteGate
             'payment_refunds', 'payment_account_transfers', 'treasury_transfers', 'treasury_transfer_receipts',
             'cash_session_fundings', 'cash_handovers', 'treasury_bank_fees', 'treasury_cash_adjustments',
             'treasury_held_cash_credits', 'treasury_held_cash_liabilities',
-            'treasury_bank_collections', 'treasury_late_cash_receipts'] as $table) {
+            'treasury_bank_collections', 'treasury_late_cash_receipts', 'custody_shortage_recoveries'] as $table) {
             $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
             $result[$table] = ['count' => $this->counter($row->row_count),
                 'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
@@ -169,6 +169,22 @@ final class FinancialWriteGate
                             throw new DomainException('financial_gate_source_write_mismatch');
                         }
                         $expected[$documentTable][$documentId] = true;
+                    }
+                    if ($posting->kind === 'custody_shortage_recovery') {
+                        $recoveryTable = 'custody_shortage_recoveries';
+                        $recovery = DB::table($recoveryTable)->where('treasury_posting_id', $id)
+                            ->lockForUpdate()->first();
+                        if (! $recovery || $this->counter($recovery->id) <= $before[$recoveryTable]['max']
+                            || isset($expected[$recoveryTable][$recovery->id])
+                            || $recovery->operation_uuid !== $uuid) {
+                            throw new DomainException('financial_gate_source_write_mismatch');
+                        }
+                        $verified = app(CustodyShortageRecoveryWriter::class)->leg($id);
+                        if ((string) $verified['amount_minor'] !== (string) $event->amount_minor
+                            || ! hash_equals($verified['source_hash'], $event->source_hash)) {
+                            throw new DomainException('financial_gate_source_write_mismatch');
+                        }
+                        $expected[$recoveryTable][$recovery->id] = true;
                     }
                     // A confirmed unattributed surplus creates a liability
                     // in the same operation. Cash alone is not the complete

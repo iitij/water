@@ -784,6 +784,39 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $treasuryReceiverToken)->assertUnprocessable();
             $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload, $issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseCount('custody_shortage_recoveries', 0);
+            // A treasury recovery leg is not sufficient without the
+            // independently approved recovery document.
+            $missingRecoveryUuid = '10000019-1111-4111-8111-111111111111';
+            $postingsBefore = DB::table('treasury_postings')->count();
+            $operationsBefore = DB::table('financial_posting_operations')->count();
+            $eventsBefore = DB::table('financial_posting_events')->count();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function (array $context) use ($fromId, $runtimeReceiver, $missingRecoveryUuid, $postingNow): void {
+                        $postingId = DB::table('treasury_postings')->insertGetId([
+                            'treasury_account_id' => $fromId, 'kind' => 'custody_shortage_recovery',
+                            'amount_minor' => 200, 'effective_on' => $context['effective_on'],
+                            'evidence_reference' => 'QA-MISSING-RECOVERY', 'posted_by' => $runtimeReceiver->id,
+                            'created_at' => now(), 'updated_at' => now(),
+                        ]);
+                        $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)->record(
+                            $context, $missingRecoveryUuid, [[
+                                'source_type' => 'treasury_posting', 'source_id' => (string) $postingId,
+                                'leg' => 'treasury', 'amount_minor' => 200, 'currency' => 'YER',
+                                'source_hash' => str_repeat('a', 64),
+                            ]], $postingNow));
+                    });
+                $this->fail('Recovery posting committed without its approved document.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('treasury_postings', ['evidence_reference' => 'QA-MISSING-RECOVERY']);
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $missingRecoveryUuid]);
+            $this->assertDatabaseCount('treasury_postings', $postingsBefore);
+            $this->assertDatabaseCount('financial_posting_operations', $operationsBefore);
+            $this->assertDatabaseCount('financial_posting_events', $eventsBefore);
+            $this->assertDatabaseCount('custody_shortage_recoveries', 0);
+            $this->assertSame(0, DB::transactionLevel());
             $recovered = $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload,
                 $treasuryReceiverToken)->assertOk()->assertJsonPath('registry_created', true)->json();
             $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload,
