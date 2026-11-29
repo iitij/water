@@ -675,6 +675,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', 4);
             $this->assertSame(0, DB::transactionLevel());
 
+            // Even individually valid evidence cannot combine two unrelated
+            // treasury openings under a single operation identity.
+            $combinedUuid = '10000021-1111-4111-8111-111111111111';
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function (array $context) use ($unregistered, $combinedUuid, $postingNow): void {
+                        $legs = [];
+                        foreach (['A', 'B'] as $suffix) {
+                            $id = DB::table('treasury_accounts')->insertGetId(array_replace($unregistered, [
+                                'code' => 'QA-COMBINED-'.$suffix, 'opening_reference' => 'QA-COMBINED-REF-'.$suffix,
+                            ]));
+                            $legs[] = app(\App\Services\TreasuryOpeningFundingEvidence::class)
+                                ->opening($id, $context['effective_on']);
+                        }
+                        $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)
+                            ->record($context, $combinedUuid, $legs, $postingNow));
+                    });
+                $this->fail('Unrelated sources accepted as one operation.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_operation_membership_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-COMBINED-A']);
+            $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-COMBINED-B']);
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $combinedUuid]);
+            $this->assertDatabaseCount('treasury_accounts', 2);
+            $this->assertDatabaseCount('financial_posting_operations', 4);
+            $this->assertDatabaseCount('financial_posting_events', 4);
+            $this->assertSame(0, DB::transactionLevel());
+
             $fund = fn () => $treasury->fund($collector, $actor, $fromId, '10.25',
                 'QA-FULL-FUND', 'Independent synthetic physical funding receipt',
                 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', $postingNow);

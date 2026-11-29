@@ -109,7 +109,8 @@ final class FinancialWriteGate
     {
         $expected = array_fill_keys(array_keys($before), []);
         foreach (array_keys(self::$current['registry_writes']) as $uuid) {
-            foreach (DB::table('financial_posting_events')->where('operation_uuid', $uuid)->lockForUpdate()->get() as $event) {
+            $events = DB::table('financial_posting_events')->where('operation_uuid', $uuid)->lockForUpdate()->get();
+            foreach ($events as $event) {
                 // UUID-keyed documents are written after their two registry
                 // legs. Require the document at the outer commit, not at
                 // the registry savepoint.
@@ -241,6 +242,7 @@ final class FinancialWriteGate
                     }
                 }
             }
+            $this->assertOperationMembers($events->all());
         }
         $after = $this->sourceWatermarks();
         foreach ($expected as $table => $ids) {
@@ -248,6 +250,84 @@ final class FinancialWriteGate
                 throw new DomainException('financial_gate_source_write_mismatch');
             }
         }
+    }
+
+    /** A valid individual source is not necessarily a complete operation.
+     * Match the exact related document identities and distinct leg roles. */
+    private function assertOperationMembers(array $events): void
+    {
+        $groups = [];
+        foreach ($events as $event) {
+            $id = $event->source_id;
+            $type = $event->source_type;
+            $group = $type.':'.$id;
+            $role = $event->leg;
+            $required = [$role];
+            if ($type === 'held_cash_assignment') {
+                $required = ['identified_liability', 'unidentified_liability'];
+            } elseif ($type === 'held_cash_payout') {
+                $required = ['identified_liability', 'treasury'];
+            } elseif ($type === 'held_cash_credit') {
+                $required = ['identified_liability', 'subscriber'];
+            } elseif ($type === 'ledger_transaction') {
+                $entry = DB::table('transactions')->where('id', $id)->lockForUpdate()->sole();
+                $ref = $entry->reference_id;
+                if ($entry->type === 'payment_refund') {
+                    $group = 'refund:'.$ref;
+                    $required = ['subscriber', 'treasury'];
+                } elseif ($entry->type === 'held_cash_credit') {
+                    $group = 'held_cash_credit:'.$ref;
+                    $required = ['identified_liability', 'subscriber'];
+                } elseif ($entry->type === 'payment_transfer_in') {
+                    $group = 'transfer:'.$ref;
+                    $role = 'destination';
+                    $required = ['destination', 'origin'];
+                } elseif ($entry->type === 'payment_reversal') {
+                    $transfer = DB::table('payment_account_transfers')->where('payment_id', $ref)->lockForUpdate()->first();
+                    if ($transfer !== null) {
+                        $group = 'transfer:'.$transfer->id;
+                        $role = 'origin';
+                        $required = ['destination', 'origin'];
+                    }
+                } elseif ($entry->type === 'payment') {
+                    $payment = DB::table('payments')->where('id', $ref)->lockForUpdate()->sole();
+                    $late = DB::table('late_receipt_reviews')->where('payment_id', $ref)
+                        ->where('status', 'approved')->where('settlement_method', 'separate_handover')
+                        ->lockForUpdate()->first();
+                    if (in_array($payment->payment_method, ['check', 'bank_transfer'], true) || $late !== null) {
+                        $group = 'collection:'.$ref;
+                        $required = ['subscriber', 'treasury'];
+                    }
+                }
+            } elseif ($type === 'treasury_posting') {
+                $posting = DB::table('treasury_postings')->where('id', $id)->lockForUpdate()->sole();
+                if ($posting->kind === 'payment_refund') {
+                    $group = 'refund:'.$posting->payment_refund_id;
+                    $required = ['subscriber', 'treasury'];
+                } elseif ($posting->kind === 'bank_collection') {
+                    $doc = DB::table('treasury_bank_collections')->where('id', $posting->treasury_bank_collection_id)->lockForUpdate()->sole();
+                    $group = 'collection:'.$doc->payment_id;
+                    $required = ['subscriber', 'treasury'];
+                } elseif ($posting->kind === 'late_cash_receipt') {
+                    $doc = DB::table('treasury_late_cash_receipts')->where('id', $posting->treasury_late_cash_receipt_id)->lockForUpdate()->sole();
+                    $review = DB::table('late_receipt_reviews')->where('id', $doc->late_receipt_review_id)->lockForUpdate()->sole();
+                    $group = 'collection:'.$review->payment_id;
+                    $required = ['subscriber', 'treasury'];
+                }
+            }
+            sort($required, SORT_STRING);
+            if (isset($groups[$group]['roles'][$role])
+                || (isset($groups[$group]) && $groups[$group]['required'] !== $required)) {
+                throw new DomainException('financial_gate_operation_membership_mismatch');
+            }
+            $groups[$group]['roles'][$role] = true;
+            $groups[$group]['required'] = $required;
+        }
+        if (count($groups) !== 1) throw new DomainException('financial_gate_operation_membership_mismatch');
+        $group = reset($groups);
+        $roles = array_keys($group['roles']);
+        sort($roles, SORT_STRING);
+        if ($roles !== $group['required']) throw new DomainException('financial_gate_operation_membership_mismatch');
     }
 
     private function assertSourceLeg(object $event, array $actual): void
