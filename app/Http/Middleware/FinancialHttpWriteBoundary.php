@@ -32,7 +32,7 @@ final class FinancialHttpWriteBoundary
             'api/treasury/accounts', 'api/treasury/transfers', 'api/late-receipt-reviews'], true)
             || preg_match('/\Aapi\/subscribers\/[1-9][0-9]*\/collect-payment\z/', $path) === 1
             || preg_match('/\Aapi\/invoices\/[1-9][0-9]*\/(?:pay|cancel)\z/', $path) === 1
-            || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/(?:void|void-decision)\z/', $path) === 1
+            || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account)\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/fund-collector\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/transfers\/[1-9][0-9]*\/receive\z/', $path) === 1
             || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/(?:close|approve|handovers)\z/', $path) === 1
