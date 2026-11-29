@@ -1132,6 +1132,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'QA-FULL-HELD-CANCEL-AUTH', 'Synthetic prior authorization to be withdrawn independently',
                 $cancelUuid, $date, $postingNow)['created']);
             $this->assertSame(200, $inspectHeld()['pending_authorized_minor']);
+            // Even within the transaction gate, raw authority document
+            // insertion cannot silently bypass the reviewed writer.
+            $rawAuth = (array) DB::table('treasury_held_cash_payout_authorizations')
+                ->where('operation_uuid', $cancelUuid)->sole();
+            $rawAuth['operation_uuid'] = '10000039-1111-4111-8111-111111111111';
+            $rawAuth['reference'] = 'QA-UNTRACKED-HELD-AUTH';
+            foreach ([
+                fn () => DB::table('treasury_held_cash_payout_authorizations')->insert($rawAuth),
+                fn () => DB::table('treasury_held_cash_payout_cancellations')->insert([
+                    'operation_uuid' => $cancelUuid, 'cancelled_by' => $shortCollector->id,
+                    'effective_on' => $date, 'evidence' => $cancelEvidence]),
+            ] as $rawAuthorityWrite) {
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
+                        fn () => $rawAuthorityWrite());
+                    $this->fail('Untracked held authority write committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_held_authority_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseMissing('treasury_held_cash_payout_authorizations', [
+                    'operation_uuid' => $rawAuth['operation_uuid']]);
+                $this->assertDatabaseMissing('treasury_held_cash_payout_cancellations', ['operation_uuid' => $cancelUuid]);
+                $this->assertSame(200, $inspectHeld()['pending_authorized_minor']);
+            }
             try {
                 $held->cancelPayoutAuthorization($surplusCollector, $cancelUuid, $cancelEvidence, $date, $postingNow);
                 $this->fail('Payout executor cancelled own authorization.');

@@ -187,6 +187,7 @@ final class TreasuryHeldCashLiabilityService
                 DB::table('treasury_held_cash_payout_authorizations')->insert($row);
                 $this->treasury->requiredAudit('treasury.held_cash_payout_authorized', ['entity_type' => 'held_cash_payout_authorization',
                     'entity_id' => $uuid, 'actor_user_id' => $authorizer->id, 'after' => $row]);
+                FinancialWriteGate::recordHeldAuthorityWrite($context, 'authorization', $uuid);
                 return ['authorization' => $row, 'state' => 'authorized', 'created' => true];
             });
     }
@@ -224,6 +225,7 @@ final class TreasuryHeldCashLiabilityService
                 DB::table('treasury_held_cash_payout_cancellations')->insert($row);
                 $this->treasury->requiredAudit('treasury.held_cash_payout_cancelled', ['entity_type' => 'held_cash_payout_authorization',
                     'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
+                FinancialWriteGate::recordHeldAuthorityWrite($context, 'cancellation', $uuid);
                 return ['state' => 'cancelled', 'created' => true];
             });
     }

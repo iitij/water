@@ -50,6 +50,56 @@ final class FinancialWriteGate
         self::$current['registry_writes'][$uuid] = ['hash' => $hash, 'events' => $events];
     }
 
+    /** Non-posting payout authority changes must be tracked separately
+     * from registry effects. The outer transaction checks exact documents
+     * and reconstructs their affected liability before committing. */
+    public static function recordHeldAuthorityWrite(array $context, string $kind, string $uuid): void
+    {
+        if (self::currentContext() !== $context || ! in_array($kind, ['authorization', 'cancellation'], true)) {
+            throw new DomainException('financial_gate_held_authority_mismatch');
+        }
+        if (self::$current['role'] !== 'runtime') return;
+        if (isset(self::$current['held_authority_writes'][$kind][$uuid])) {
+            throw new DomainException('financial_gate_held_authority_mismatch');
+        }
+        self::$current['held_authority_writes'][$kind][$uuid] = true;
+    }
+
+    private function heldAuthorityCounts(): array
+    {
+        return [
+            'authorization' => DB::table('treasury_held_cash_payout_authorizations')->count(),
+            'cancellation' => DB::table('treasury_held_cash_payout_cancellations')->count(),
+        ];
+    }
+
+    private function assertHeldAuthorityWrites(array $context, array $before): void
+    {
+        $after = $this->heldAuthorityCounts();
+        $lots = [];
+        foreach (['authorization' => 'treasury_held_cash_payout_authorizations',
+            'cancellation' => 'treasury_held_cash_payout_cancellations'] as $kind => $table) {
+            $writes = self::$current['held_authority_writes'][$kind] ?? [];
+            if ($after[$kind] !== $before[$kind] + count($writes)) {
+                throw new DomainException('financial_gate_held_authority_mismatch');
+            }
+            foreach (array_keys($writes) as $uuid) {
+                $doc = DB::table($table)->where('operation_uuid', $uuid)->lockForUpdate()->first();
+                $auth = DB::table('treasury_held_cash_payout_authorizations')
+                    ->where('operation_uuid', $uuid)->lockForUpdate()->first();
+                $assignment = $auth ? DB::table('treasury_held_cash_assignments')
+                    ->where('operation_uuid', $auth->assignment_uuid)->lockForUpdate()->first() : null;
+                if (! $doc || ! $assignment || $doc->effective_on !== $context['effective_on']) {
+                    throw new DomainException('financial_gate_held_authority_mismatch');
+                }
+                $lots[(int) $assignment->liability_id] = true;
+            }
+        }
+        foreach (array_keys($lots) as $id) {
+            app(TreasuryHeldCashLiabilityService::class)->inspect($id);
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -437,8 +487,9 @@ final class FinancialWriteGate
             }
             $registryBefore = $role === 'runtime' ? $this->registryCounts($scope) : null;
             $sourcesBefore = $role === 'runtime' ? $this->sourceWatermarks() : null;
+            $authorityBefore = $role === 'runtime' ? $this->heldAuthorityCounts() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => []];
+                'registry_writes' => [], 'held_authority_writes' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -447,6 +498,7 @@ final class FinancialWriteGate
                 if ($registryBefore !== null) {
                     $this->assertRegistryWrites($context, $registryBefore);
                     $this->assertSourceWrites($sourcesBefore);
+                    $this->assertHeldAuthorityWrites($context, $authorityBefore);
                 }
                 return $result;
             } finally {
