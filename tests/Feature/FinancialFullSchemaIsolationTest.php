@@ -2418,6 +2418,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                     $this->assertSame(980, collect($cashEvidence['rows'])->firstWhere('account_id', $lossAccountId)['closing_minor']);
                     $this->assertTrue($januaryReport['predecessor_evidence']['predecessor_journal_verified']);
+                    $outstandingJanuary = $januaryReport['outstanding_period_evidence'];
+                    $custodyJanuary = $outstandingJanuary['custody'];
+                    $this->assertTrue($custodyJanuary['recorded_rollforward_verified'], json_encode($custodyJanuary['issues']));
+                    $tillRow = collect($custodyJanuary['rows'])->firstWhere('session_id', (int) $newSessionId);
+                    $this->assertNotNull($tillRow);
+                    $this->assertSame(0, $tillRow['opening_minor']);
+                    $this->assertSame(7, $tillRow['recognized_counted_minor']);
+                    $this->assertSame(7, $tillRow['received_minor']);
+                    $this->assertSame(0, $tillRow['closing_minor']);
+                    $this->assertSame(7, $tillRow['source_evidence']['gross_collections_minor']);
+                    $this->assertSame(0, $tillRow['source_evidence']['variance_minor']);
+                    $this->assertTrue($tillRow['source_evidence']['variance_disposition_verified']);
+                    $this->assertTrue($januaryReport['collection_period_evidence']['recorded_evidence_matched']);
+                    $this->assertTrue($januaryReport['cutoff_physical_movements']['matched'],
+                        json_encode($januaryReport['cutoff_physical_movements']['issues']));
                     $this->assertFalse($januaryReport['closure_authorized']);
                 } finally {
                     $use('runtime');

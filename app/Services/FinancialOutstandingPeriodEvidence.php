@@ -770,8 +770,18 @@ final class FinancialOutstandingPeriodEvidence
             || ($approval->after['variance_amount'] ?? null) !== SignedMinor::decimal($variance)) {
             throw new DomainException('custody_period_count_sources_mismatch');
         }
+        // Only an approved allocation of already-counted cash consumes
+        // original till surplus. Pending/rejected claims and independently
+        // settled receipts outside the till are not changes to its count.
+        // Their document, audit and posting proof is reconciled separately
+        // by FinancialCollectionPeriodEvidence at the accounting cutoff.
+        $unsupportedLateAllocation = $variance <= 0 && DB::table('late_receipt_reviews')
+            ->where('cash_session_id', $id)->where('status', 'approved')
+            ->where(fn ($query) => $query->whereNull('settlement_method')
+                ->orWhereNotIn('settlement_method', ['separate_handover', 'verified_non_cash']))
+            ->lockForUpdate()->first();
         if (DB::table('closed_cash_corrections')->where('cash_session_id', $id)->lockForUpdate()->first()
-            || ($variance <= 0 && DB::table('late_receipt_reviews')->where('cash_session_id', $id)->lockForUpdate()->first())) {
+            || $unsupportedLateAllocation) {
             throw new DomainException('custody_period_special_settlement_requires_proof');
         }
         $fundings = DB::table('cash_session_fundings')->where('cash_session_id', $id)->lockForUpdate()->get();
