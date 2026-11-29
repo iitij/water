@@ -986,6 +986,38 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $assign = fn () => $held->assign($collector, $lotId, (int) $subscriber->id, 500,
                 'QA-FULL-HELD-OWNER', 'Synthetic independently documented ownership of funds',
                 $assignmentUuid, $date, $postingNow);
+            // A structurally valid assignment can still carry a false
+            // fingerprint. The actual source must be reconstructed before commit.
+            $forgedAssignmentUuid = '10000022-1111-4111-8111-111111111111';
+            $heldBefore = DB::table('financial_posting_operations')->count();
+            $heldEventsBefore = DB::table('financial_posting_events')->count();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
+                    function (array $context) use ($lotId, $subscriber, $collector, $forgedAssignmentUuid, $postingNow): void {
+                        $base = ['source_type' => 'held_cash_assignment', 'source_id' => $forgedAssignmentUuid,
+                            'currency' => 'YER', 'source_hash' => str_repeat('a', 64)];
+                        $legs = [$base + ['leg' => 'identified_liability', 'amount_minor' => 100],
+                            $base + ['leg' => 'unidentified_liability', 'amount_minor' => -100]];
+                        $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)
+                            ->record($context, $forgedAssignmentUuid, $legs, $postingNow));
+                        DB::table('treasury_held_cash_assignments')->insert([
+                            'operation_uuid' => $forgedAssignmentUuid, 'liability_id' => $lotId,
+                            'subscriber_id' => $subscriber->id, 'approved_by' => $collector->id,
+                            'amount_minor' => 100, 'effective_on' => $context['effective_on'],
+                            'reference' => 'QA-FORGED-HELD-ASSIGN', 'evidence' => 'Synthetic incorrect fingerprint probe',
+                        ]);
+                        $this->assertDatabaseHas('treasury_held_cash_assignments', ['operation_uuid' => $forgedAssignmentUuid]);
+                    });
+                $this->fail('Incorrect held assignment fingerprint accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_cash_registry_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('treasury_held_cash_assignments', ['operation_uuid' => $forgedAssignmentUuid]);
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $forgedAssignmentUuid]);
+            $this->assertDatabaseCount('financial_posting_operations', $heldBefore);
+            $this->assertDatabaseCount('financial_posting_events', $heldEventsBefore);
+            $this->assertDatabaseCount('treasury_held_cash_assignments', 0);
+            $this->assertSame(0, DB::transactionLevel());
             $assigned = $assign();
             $this->assertTrue($assigned['created']);
             $this->assertSame(500, $assigned['identified_minor']);

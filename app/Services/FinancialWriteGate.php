@@ -108,6 +108,7 @@ final class FinancialWriteGate
     private function assertSourceWrites(array $before): void
     {
         $expected = array_fill_keys(array_keys($before), []);
+        $heldLots = [];
         foreach (array_keys(self::$current['registry_writes']) as $uuid) {
             $events = DB::table('financial_posting_events')->where('operation_uuid', $uuid)->lockForUpdate()->get();
             foreach ($events as $event) {
@@ -122,6 +123,11 @@ final class FinancialWriteGate
                         throw new DomainException('financial_gate_source_write_mismatch');
                     }
                     $expected[$documentTable][$uuid] = true;
+                    $doc = DB::table($documentTable)->where('operation_uuid', $uuid)->lockForUpdate()->sole();
+                    $assignment = $event->source_type === 'held_cash_assignment' ? $doc
+                        : DB::table('treasury_held_cash_assignments')->where('operation_uuid', $doc->assignment_uuid)
+                            ->lockForUpdate()->sole();
+                    $heldLots[(int) $assignment->liability_id] = true;
                 }
                 $table = match ($event->source_type) {
                     'ledger_transaction' => 'transactions',
@@ -147,6 +153,12 @@ final class FinancialWriteGate
                     throw new DomainException('financial_gate_source_write_mismatch');
                 }
                 $expected[$table][$id] = true;
+                if ($event->source_type === 'held_cash_credit') {
+                    $credit = DB::table('treasury_held_cash_credits')->where('id', $id)->lockForUpdate()->sole();
+                    $assignment = DB::table('treasury_held_cash_assignments')->where('operation_uuid', $credit->assignment_uuid)
+                        ->lockForUpdate()->sole();
+                    $heldLots[(int) $assignment->liability_id] = true;
+                }
                 if ($table === 'treasury_postings') {
                     $posting = DB::table('treasury_postings')->where('id', $id)->lockForUpdate()->sole();
                     // Each of these custody or settlement documents has exactly
@@ -243,6 +255,12 @@ final class FinancialWriteGate
                 }
             }
             $this->assertOperationMembers($events->all());
+        }
+        // Reconstruct the affected held lot, including exact registry hashes,
+        // independent payout authorization and the remaining owner capacity.
+        // Do not scan unrelated lots or treat this as whole-system coverage.
+        foreach (array_keys($heldLots) as $lotId) {
+            app(TreasuryHeldCashLiabilityService::class)->inspect($lotId);
         }
         $after = $this->sourceWatermarks();
         foreach ($expected as $table => $ids) {
