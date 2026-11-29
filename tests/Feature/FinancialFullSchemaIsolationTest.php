@@ -537,6 +537,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
             }
+            // Cache columns are writable by the runtime, but their final
+            // values must be exact projections of the matching ledger scope.
+            $cacheSubscriberId = (int) $subscriber->id;
+            $cacheMeterId = (int) $invoice['invoice']->meter_id;
+            foreach (['subscribers' => $cacheSubscriberId, 'meters' => $cacheMeterId] as $cacheTable => $cacheId) {
+                $cacheBefore = DB::table($cacheTable)->where('id', $cacheId)->sole();
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                        fn () => DB::table($cacheTable)->where('id', $cacheId)->update(['balance' => '999.99']));
+                    $this->fail('Unsupported balance projection committed.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_gate_balance_projection_mismatch', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertEquals($cacheBefore, DB::table($cacheTable)->where('id', $cacheId)->sole());
+            }
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);

@@ -810,6 +810,60 @@ final class FinancialWriteGate
         if ($expected !== $after) $fail();
     }
 
+    /** The subscriber and meter balances are caches, not independent
+     * financial sources. Validate touched projections and new ledger owners
+     * without adopting or repairing untouched historical balances. */
+    private function balanceProjectionState(): array
+    {
+        $state = [];
+        foreach (['subscribers', 'meters'] as $table) {
+            $state[$table] = [];
+            foreach (DB::table($table)->orderBy('id')->get(['id', 'balance']) as $row) {
+                $state[$table][(int) $row->id] = $row->balance;
+            }
+        }
+        return $state;
+    }
+
+    private function assertBalanceProjections(array $before, array $sources): void
+    {
+        $after = $this->balanceProjectionState();
+        $touched = ['subscribers' => [], 'meters' => []];
+        $fail = static fn () => throw new DomainException('financial_gate_balance_projection_mismatch');
+        foreach ($before as $table => $rows) {
+            foreach ($rows as $id => $value) {
+                if (! array_key_exists($id, $after[$table])) $fail();
+            }
+            foreach ($after[$table] as $id => $value) {
+                if (! array_key_exists($id, $rows) || $rows[$id] !== $value) {
+                    $touched[$table][$id] = true;
+                }
+            }
+        }
+        foreach (DB::table('transactions')->where('id', '>', $sources['transactions']['max'])
+            ->orderBy('id')->lockForUpdate()->get(['subscriber_id', 'meter_id']) as $entry) {
+            if ($entry->meter_id === null) $touched['subscribers'][(int) $entry->subscriber_id] = true;
+            else $touched['meters'][(int) $entry->meter_id] = true;
+        }
+        $driver = DB::getDriverName();
+        foreach ($touched as $table => $ids) {
+            foreach (array_keys($ids) as $id) {
+                if (! array_key_exists($id, $after[$table])) $fail();
+                $stored = \App\Support\MoneyBoundary::readDecimal($after[$table][$id],
+                    $table === 'meters' ? \App\Support\DecimalDomain::D10 : \App\Support\DecimalDomain::D12,
+                    $driver, signed: true);
+                $query = \App\Models\Transaction::query();
+                if ($table === 'meters') $query->where('meter_id', $id);
+                else $query->where('subscriber_id', $id)->whereNull('meter_id');
+                $total = 0;
+                foreach ($query->orderBy('id')->get() as $entry) {
+                    $total = \App\Support\SignedMinor::add($total, \App\Support\AccountMoney::stored($entry));
+                }
+                if ($stored !== $total) $fail();
+            }
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -1208,6 +1262,7 @@ final class FinancialWriteGate
             $voidBefore = $role === 'runtime' ? $this->receiptVoidState() : null;
             $invoiceDetailBefore = $role === 'runtime' ? $this->invoiceDetailState() : null;
             $sequenceBefore = $role === 'runtime' ? $this->documentSequenceState() : null;
+            $balanceBefore = $role === 'runtime' ? $this->balanceProjectionState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
                 'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => [], 'invoice_details' => [], 'document_reservations' => []];
             try {
@@ -1229,6 +1284,7 @@ final class FinancialWriteGate
                     $this->assertReceiptVoidWrites($voidBefore);
                     $this->assertInvoiceDetails($invoiceDetailBefore);
                     $this->assertDocumentReservations($sequenceBefore, $sourcesBefore);
+                    $this->assertBalanceProjections($balanceBefore, $sourcesBefore);
                 }
                 return $result;
             } finally {
