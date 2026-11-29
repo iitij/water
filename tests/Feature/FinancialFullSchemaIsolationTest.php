@@ -675,13 +675,42 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             }
             $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
             $this->assertDatabaseMissing('invoices', ['bill_number' => $jump['bill_number']]);
-            // A source document without its own new registered ledger entry
-            // must be rejected even inside the real runtime's open-period gate.
+            // Both document types reject noncanonical identifiers and dates
+            // in a gap even outside the PHP transaction boundary.
             foreach ([
-                ['invoices', (int) $invoice['invoice']->id, ['bill_number' => 'QA-UNREGISTERED-INV']],
-                ['payments', (int) $receiptId, ['receipt_number' => 'QA-UNREGISTERED-REC',
-                    'sync_uuid' => '9aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']],
-            ] as [$table, $originalId, $change]) {
+                ['invoices', (int) $invoice['invoice']->id, 'INV', 'bill_number', 'bill_date', []],
+                ['payments', (int) $receiptId, 'REC', 'receipt_number', 'payment_date',
+                    ['sync_uuid' => '9aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']],
+            ] as [$table, $originalId, $kind, $numberColumn, $dateColumn, $extra]) {
+                $copy = (array) DB::table($table)->where('id', $originalId)->sole();
+                unset($copy['id']);
+                $last = (int) DB::table('document_sequences')->where('kind', $kind)->where('period', '202611')->sole()->last_number;
+                $next = $kind.'-202611-'.str_pad((string) ($last + 1), 4, '0', STR_PAD_LEFT);
+                $before = DB::table($table)->orderBy('id')->get()->all();
+                foreach ([
+                    [[$numberColumn => 'QA-UNREGISTERED-'.$kind], 'Document number must be canonical'],
+                    [[$numberColumn => $next, $dateColumn => '2026-10-25'], 'Document requires an open accounting period'],
+                ] as [$invalid, $message]) {
+                    try {
+                        DB::table($table)->insert(array_replace($copy, $extra, $invalid));
+                        $this->fail('Invalid source document accepted by database: '.$table);
+                    } catch (QueryException $error) {
+                        $this->assertSame(1644, (int) $error->errorInfo[1]);
+                        $this->assertStringContainsString($message, $error->getMessage());
+                    }
+                    $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
+                    $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+                }
+            }
+            // A correctly numbered document still needs its own new registered
+            // ledger entry. Retain the gate rollback test with a valid number.
+            foreach ([
+                ['invoices', (int) $invoice['invoice']->id, 'INV', 'bill_number', []],
+                ['payments', (int) $receiptId, 'REC', 'receipt_number',
+                    ['sync_uuid' => '9aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']],
+            ] as [$table, $originalId, $kind, $numberColumn, $extra]) {
+                $last = (int) DB::table('document_sequences')->where('kind', $kind)->where('period', '202611')->sole()->last_number;
+                $change = $extra + [$numberColumn => $kind.'-202611-'.str_pad((string) ($last + 1), 4, '0', STR_PAD_LEFT)];
                 $before = DB::table($table)->orderBy('id')->get()->all();
                 $copy = (array) DB::table($table)->where('id', $originalId)->sole();
                 unset($copy['id']);
@@ -698,6 +727,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
                 $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                 $this->assertDatabaseMissing($table, $change);
+                $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
                 $this->assertDatabaseCount('transactions', 2);
                 $this->assertDatabaseCount('financial_posting_operations', 2);
                 $this->assertDatabaseCount('financial_posting_events', 2);
