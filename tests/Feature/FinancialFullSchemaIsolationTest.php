@@ -187,7 +187,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->artisan('financial:database-preflight', ['--reader' => true])->assertExitCode(1);
                 $report = app(FinancialWriterCoverageDiagnostic::class)->inspectConnectionPrivileges();
                 $this->assertSame($role, $report['observed_role']);
-                foreach (['--runtime', '--close-control'] as $option) {
+                foreach (['--runtime', '--close-control', '--authority'] as $option) {
                     $this->artisan('financial:database-preflight', [$option => true])
                         ->assertExitCode($role === 'runtime' ? 0 : 1);
                 }
@@ -201,9 +201,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $this->assertFalse($inventory['runtime_close_control_write_isolated']);
                             $this->assertFalse($inventory['runtime_review_document_write_isolated']);
                             $this->assertFalse($inventory['runtime_append_only_write_isolated']);
+                            $this->assertFalse($inventory['runtime_authority_write_isolated']);
                             $this->assertContains($invalidIdentity === null ? 'runtime_identity_missing' : 'runtime_identity_mismatch',
                                 $inventory['runtime_grant_issues']);
-                            foreach (['--runtime', '--close-control'] as $option) {
+                            foreach (['--runtime', '--close-control', '--authority'] as $option) {
                                 $this->artisan('financial:database-preflight', [$option => true])->assertExitCode(1);
                             }
                         }
@@ -1181,6 +1182,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertContains('custody_shortage_recoveries', $families[$family]['missing_guards']);
             }
             $this->assertContains('complete_writer_coverage_unverified', $report['blockers']);
+            $this->assertContains('runtime_authority_write_isolation_unverified', $report['blockers']);
+            $this->assertFalse($report['writer_coverage']['runtime_authority_write_isolated']);
             $this->assertContains('runtime_append_only_write_isolation_unverified', $report['blockers']);
             $this->assertFalse($report['writer_coverage']['runtime_append_only_write_isolated']);
             $this->assertContains('trusted_close_proof_not_bound', $report['blockers']);

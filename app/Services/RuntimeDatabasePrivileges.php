@@ -37,6 +37,7 @@ final class RuntimeDatabasePrivileges
         }
         $authority = $this->evaluateAuthorityIsolation((string) $database, $grants);
         $result['authority_write_isolated'] = $result['accepted'] && $authority['accepted'];
+        $result['authority_issues'] = array_values(array_unique(array_merge($result['issues'], $authority['issues'])));
         if (! $authority['accepted']) {
             $result['accepted'] = false;
             $result['issues'] = array_values(array_unique(array_merge($result['issues'], $authority['issues'])));

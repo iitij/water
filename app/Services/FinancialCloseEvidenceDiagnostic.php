@@ -114,6 +114,7 @@ final class FinancialCloseEvidenceDiagnostic
         if (! $writerCoverage['runtime_grant_allowlist_accepted']) $blockers[] = 'runtime_grant_allowlist_unverified';
         if (! $writerCoverage['runtime_close_control_write_isolated']) $blockers[] = 'runtime_close_control_write_isolation_unverified';
         if (! $writerCoverage['runtime_review_document_write_isolated']) $blockers[] = 'runtime_review_document_write_isolation_unverified';
+        if (! $writerCoverage['runtime_authority_write_isolated']) $blockers[] = 'runtime_authority_write_isolation_unverified';
         if (! $writerCoverage['runtime_append_only_write_isolated']) $blockers[] = 'runtime_append_only_write_isolation_unverified';
         if (! $ended) $blockers[] = 'period_not_ended';
         if (! $source['scanned_sources_match']) $blockers[] = 'document_registry_mismatch';

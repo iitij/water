@@ -35,6 +35,7 @@ final class FinancialPrivilegeEvidenceCapture
         if ($role === 'runtime') {
             $accepted = $accepted && ($policy['close_control_write_isolated'] ?? false) === true
                 && ($policy['review_document_write_isolated'] ?? false) === true
+                && ($policy['authority_write_isolated'] ?? false) === true
                 && ($policy['append_only_write_isolated'] ?? false) === true;
         }
         // The runtime must observe the same UTC/metadata prerequisites as

@@ -285,6 +285,7 @@ final class FinancialWriteGate
         if ($report['observed_role'] !== $role || ($report[$role]['accepted'] ?? false) !== true
             || ($role === 'runtime' && (($report[$role]['close_control_write_isolated'] ?? false) !== true
                 || ($report[$role]['review_document_write_isolated'] ?? false) !== true
+                || ($report[$role]['authority_write_isolated'] ?? false) !== true
                 || ($report[$role]['append_only_write_isolated'] ?? false) !== true))) {
             throw new DomainException('financial_gate_writer_identity_unverified');
         }
