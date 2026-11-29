@@ -61,8 +61,6 @@ final class FinancialPostingSurface
         ],
         'registry_audit' => [
             'audit_events',
-            'financial_posting_operations',
-            'financial_posting_events',
         ],
     ];
 

@@ -750,70 +750,61 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('financial_posting_events', 2);
                 $this->assertSame(0, DB::transactionLevel());
             }
-            // Reject a new operation with an inconsistent identity or digest
-            // using the real restricted runtime account, not a migration user.
+            // All operation families share one registry capability. Neither
+            // an incomplete envelope nor an independent event may be inserted.
+            $deny('INSERT INTO financial_posting_operations (operation_uuid) SELECT operation_uuid FROM financial_posting_operations WHERE 1 = 0');
+            $deny('INSERT INTO financial_posting_events (operation_uuid) SELECT operation_uuid FROM financial_posting_events WHERE 1 = 0');
+            $this->assertNotContains('financial_posting_operations', array_column($surface['writes'], 'table'));
+            $this->assertNotContains('financial_posting_events', array_column($surface['writes'], 'table'));
             $originalOperation = (array) DB::table('financial_posting_operations')
                 ->where('operation_uuid', $invoiceUuid)->sole();
-            $operationCount = DB::table('financial_posting_operations')->count();
+            $beforeOperations = DB::table('financial_posting_operations')->count();
+            $beforeEvents = DB::table('financial_posting_events')->count();
             $newUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
             $payload = json_decode($originalOperation['canonical_payload'], true, flags: JSON_THROW_ON_ERROR);
             $payload['operation_uuid'] = $newUuid;
-            $bytes = json_encode($payload, JSON_THROW_ON_ERROR);
-            foreach ([
-                ['operation_uuid' => $newUuid],
-                ['operation_uuid' => $newUuid, 'canonical_payload' => $bytes, 'payload_hash' => str_repeat('0', 64)],
-            ] as $change) {
+            $bytes = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+            $call = static function (string $uuid, string $hash, string $bytes) use ($originalOperation): void {
+                $statement = DB::connection()->getPdo()->prepare('CALL financial_record_operation(?, ?, ?, ?, ?, ?, ?, ?, ?)');
                 try {
-                    DB::table('financial_posting_operations')->insert(array_replace($originalOperation, $change));
-                    $this->fail('Malformed operation envelope accepted by restricted runtime.');
-                } catch (QueryException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertStringContainsString('Financial registry evidence is immutable or fenced', $error->getMessage());
+                    $statement->execute([$uuid, $originalOperation['scope_key'], $originalOperation['period_id'],
+                        $originalOperation['effective_on'], $originalOperation['fence_epoch'], $originalOperation['period_version'],
+                        $originalOperation['recorded_at_utc'], $hash, $bytes]);
+                } finally {
+                    $statement->closeCursor();
                 }
-                $this->assertSame($operationCount, DB::table('financial_posting_operations')->count());
-            }
-            // A structurally valid envelope written directly inside the gate
-            // is not a tracked registry write and must roll back at commit.
-            $beforeOperations = DB::table('financial_posting_operations')->count();
-            $beforeEvents = DB::table('financial_posting_events')->count();
+            };
+            // Autocommit must not persist even a partial operation. Use a
+            // valid envelope with a duplicate source so both rows stay intact.
             try {
-                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function () use ($originalOperation, $bytes, $newUuid): void {
-                        DB::table('financial_posting_operations')->insert(array_replace($originalOperation, [
-                            'operation_uuid' => $newUuid, 'canonical_payload' => $bytes,
-                            'payload_hash' => hash('sha256', $bytes),
-                        ]));
-                        $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $newUuid]);
-                    });
-                $this->fail('Untracked registry operation survived gate commit.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_registry_write_mismatch', $error->getMessage());
+                $call($newUuid, hash('sha256', $bytes), $bytes);
+                $this->fail('Raw autocommit registry call accepted.');
+            } catch (\PDOException $error) {
+                $this->assertSame(1305, (int) $error->errorInfo[1]);
             }
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $newUuid]);
+            foreach ([
+                [$originalOperation['canonical_payload'], $originalOperation['payload_hash'], 1644],
+                [$bytes, str_repeat('0', 64), 1644],
+                [$bytes, hash('sha256', $bytes), 1062],
+            ] as [$invalidBytes, $hash, $code]) {
+                DB::transaction(function () use ($call, $newUuid, $hash, $invalidBytes, $code, $beforeOperations, $beforeEvents): void {
+                    try {
+                        $call($newUuid, $hash, $invalidBytes);
+                        $this->fail('Malformed or duplicate registry operation accepted.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame($code, (int) $error->errorInfo[1]);
+                    }
+                    // Catch inside the outer transaction deliberately: even
+                    // when the caller commits, no orphan envelope survives.
+                    $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $newUuid]);
+                    $this->assertSame($beforeOperations, DB::table('financial_posting_operations')->count());
+                    $this->assertSame($beforeEvents, DB::table('financial_posting_events')->count());
+                });
+            }
             $this->assertSame($beforeOperations, DB::table('financial_posting_operations')->count());
             $this->assertSame($beforeEvents, DB::table('financial_posting_events')->count());
             $this->assertSame(0, DB::transactionLevel());
-            // The runtime has INSERT rights, but cannot append an event
-            // absent from the original immutable operation payload.
-            $existingLeg = (array) DB::table('financial_posting_events')
-                ->where('operation_uuid', $invoiceUuid)->first();
-            unset($existingLeg['id']);
-            $eventCount = DB::table('financial_posting_events')->count();
-            foreach ([
-                ['source_type' => 'unsupported_source'],
-                ['source_id' => '999999999'],
-                ['source_hash' => str_repeat('f', 64)],
-            ] as $alteredLeg) {
-                try {
-                    DB::table('financial_posting_events')->insert(array_replace($existingLeg, $alteredLeg));
-                    $this->fail('Extra registry event accepted outside immutable payload.');
-                } catch (QueryException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertTrue(str_contains($error->getMessage(), 'Financial registry event is outside operation payload')
-                        || str_contains($error->getMessage(), 'Financial registry source identity is invalid'));
-                }
-                $this->assertSame($eventCount, DB::table('financial_posting_events')->count());
-            }
             // Direct projection replay and direct evidence insertion must
             // fail even with the actual restricted operational identity.
             $allocationSnapshot = static fn (): array => [

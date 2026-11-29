@@ -115,6 +115,11 @@ final class FinancialPostingRegistry
                 return false;
             }
 
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                app(FinancialRegistryOperationRoutine::class)->record($context, $uuid, $bytes, $hash,
+                    $recordedAt->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
+                return true;
+            }
             DB::table('financial_posting_operations')->insert([
                 'operation_uuid' => $uuid, 'period_id' => $context['period_id'], 'scope_key' => $context['scope'],
                 'effective_on' => $context['effective_on'], 'fence_epoch' => $context['epoch'],
