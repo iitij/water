@@ -76,8 +76,7 @@ final class RuntimeDatabasePrivileges
     public function evaluatePostingWriteManifest(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
-        $insertUpdate = ['readings'];
-        $insertOnly = ['subscribers', 'document_sequences', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines', 'transactions',
+        $insertOnly = ['readings', 'subscribers', 'document_sequences', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines', 'transactions',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events',
             'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
             'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
@@ -98,8 +97,7 @@ final class RuntimeDatabasePrivileges
                 continue;
             }
             $table = strtolower(trim(substr($parts[2], strrpos($parts[2], '.') + 1), chr(96)));
-            $allowed = in_array($table, $insertUpdate, true) ? ['INSERT', 'UPDATE']
-                : (in_array($table, $insertOnly, true) ? ['INSERT'] : []);
+            $allowed = in_array($table, $insertOnly, true) ? ['INSERT'] : [];
             foreach (array_diff($writes, $allowed) as $right) {
                 $issues[] = 'runtime_manifest_forbidden:'.$table.':'.strtolower($right);
             }
@@ -261,12 +259,13 @@ final class RuntimeDatabasePrivileges
                     'invoices' => ['amount_paid', 'status', 'voided_at', 'void_reason', 'voided_by', 'updated_at'],
                     'payments' => ['voided_at', 'void_reason', 'voided_by', 'voided_via', 'void_requested_at',
                         'void_requested_by', 'void_request_reason', 'void_decision_notes', 'void_decided_by',
-                        'void_decided_at', 'updated_at']];
+                        'void_decided_at', 'updated_at'],
+                    'readings' => ['is_invoiced', 'invoice_id', 'image_path', 'updated_at']];
                 $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[2]));
                 $table = $activity[3];
                 $insert = $activity[1] !== '';
                 if (isset($allowed[$table]) && array_diff($columns, $allowed[$table]) === []
-                    && (! $insert || in_array($table, ['subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews', 'invoices', 'payments'], true))) {
+                    && (! $insert || in_array($table, ['subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews', 'invoices', 'payments', 'readings'], true))) {
                     $hasDml = true;
                     continue;
                 }

@@ -243,6 +243,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $deny("UPDATE {$documentTable} SET {$column} = {$column} WHERE 1 = 0");
                         }
                     }
+                    foreach (['id', 'meter_id', 'reading_date', 'actual_reading_date', 'previous_reading', 'current_reading',
+                        'consumption_units', 'created_by', 'period_start', 'period_end', 'period_basis', 'submitted_period_start',
+                        'submitted_period_end', 'sync_uuid', 'retired_meter_id', 'retired_meter_code', 'deleted_at', 'created_at'] as $column) {
+                        $deny("UPDATE readings SET {$column} = {$column} WHERE 1 = 0");
+                    }
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
@@ -2155,6 +2160,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $readingId = $created->json('reading.id');
                 $invoiceId = $created->json('reading.invoice_id');
                 $this->assertNotNull($invoiceId);
+                $observationBefore = DB::table('readings')->where('id', $readingId)->sole();
+                try {
+                    DB::table('readings')->where('id', $readingId)->update(['current_reading' => '3.00']);
+                    $this->fail('Original observation mutated by posting identity.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1143, (int) $error->errorInfo[1]);
+                    $this->assertStringContainsString('UPDATE command denied', $error->getMessage());
+                }
+                $this->assertEquals($observationBefore, DB::table('readings')->where('id', $readingId)->sole());
                 $this->postJson('/api/readings/sync-batch', ['readings' => [$reading]], $requestHeaders)
                     ->assertOk()->assertJsonPath('success_count', 1)->assertJsonPath('results.0.duplicate', true)
                     ->assertJsonPath('results.0.reading.id', $readingId)
