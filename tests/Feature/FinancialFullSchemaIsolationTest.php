@@ -2095,10 +2095,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $beforeBankCredit = $ledger->accountBalanceMinor($autoSubscriber);
                 $beforeBankPostings = DB::table('treasury_postings')->count();
                 $beforeBankLedger = DB::table('transactions')->count();
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-30T21:30:00Z'));
+                $this->postJson('/api/noncash-claims', array_replace($claim, ['instrument_on' => '2027-02-01']),
+                    $requestHeaders)->assertUnprocessable()->assertJsonValidationErrors('claim');
+                $this->assertDatabaseMissing('noncash_collection_claims', ['sync_uuid' => $claim['sync_uuid']]);
                 $claimId = $this->postJson('/api/noncash-claims', $claim, $requestHeaders)
                     ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
                 $this->postJson('/api/noncash-claims', $claim, $requestHeaders)->assertCreated()->assertJsonPath('claim.id', $claimId);
                 $this->assertDatabaseMissing('payments', ['sync_uuid' => $claim['sync_uuid']]);
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-31T10:00:00Z'));
                 $lineFor = static fn (string $ref) => DB::table('bank_statement_lines')
                     ->where('bank_statement_id', $collectionStatementId)->where('bank_reference', $ref)->sole()->id;
                 $clear = ['statement_id' => $collectionStatementId, 'line_id' => $lineFor('QA-JAN-COLLECTION-LINE'),
