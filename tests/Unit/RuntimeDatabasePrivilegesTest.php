@@ -105,13 +105,22 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             'held_cash_release_proposals', 'held_cash_release_withdrawals',
             'held_cash_release_journal', 'held_cash_shadow_reinstatements',
             'payment_refunds', 'payment_account_transfers',
-            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees'] as $table) {
+            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees',
+            'treasury_bank_collections', 'treasury_late_cash_receipts'] as $table) {
             foreach (['UPDATE', 'DELETE'] as $privilege) {
                 $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
                 $result = $service->evaluateAppendOnlyIsolation('water_test', [...$safe, $grant]);
                 self::assertFalse($result['accepted']);
                 self::assertContains('runtime_append_only_table_mutation:'.$table, $result['issues']);
             }
+        }
+        foreach (['invoices', 'payments', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims'] as $table) {
+            $update = "GRANT INSERT, UPDATE ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            self::assertTrue($service->evaluateAppendOnlyIsolation('water_test', [...$safe, $update])['accepted']);
+            $delete = "GRANT DELETE ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            $result = $service->evaluateAppendOnlyIsolation('water_test', [...$safe, $update, $delete]);
+            self::assertFalse($result['accepted']);
+            self::assertContains('runtime_append_only_table_mutation:'.$table, $result['issues']);
         }
         foreach (["GRANT DELETE ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'",
             "GRANT DELETE ON \x60water_test\x60.\x60treasury_accounts\x60 TO 'runtime'@'localhost'",

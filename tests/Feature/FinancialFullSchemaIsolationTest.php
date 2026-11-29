@@ -226,7 +226,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'held_cash_release_proposals', 'held_cash_release_withdrawals',
                         'held_cash_release_journal', 'held_cash_shadow_reinstatements',
                         'payment_refunds', 'payment_account_transfers',
-                        'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees'] as $table) {
+                        'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees',
+                        'treasury_bank_collections', 'treasury_late_cash_receipts'] as $table) {
                         $column = match ($table) {
                             'financial_posting_operations', 'treasury_held_cash_assignments',
                             'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
@@ -249,6 +250,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                     $deny('DELETE FROM transactions WHERE 1 = 0');
                     $deny('DELETE FROM treasury_accounts WHERE 1 = 0');
+                    foreach (['invoices', 'payments', 'cash_sessions', 'late_receipt_reviews',
+                        'noncash_collection_claims'] as $table) {
+                        $deny("DELETE FROM {$table} WHERE 1 = 0");
+                    }
                 }
                 $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
                 if ($role !== 'close') {
