@@ -224,12 +224,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'treasury_held_cash_payouts', 'treasury_held_cash_credits',
                         'held_cash_release_proposals', 'held_cash_release_withdrawals',
                         'held_cash_release_journal', 'held_cash_shadow_reinstatements',
-                        'payment_refunds', 'payment_account_transfers'] as $table) {
+                        'payment_refunds', 'payment_account_transfers',
+                        'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees'] as $table) {
                         $column = match ($table) {
                             'financial_posting_operations', 'treasury_held_cash_assignments',
                             'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
                             'treasury_held_cash_payouts', 'held_cash_release_proposals' => 'operation_uuid',
                             'held_cash_release_withdrawals' => 'proposal_uuid',
+                            'invoice_tariff_lines' => 'invoice_id',
                             default => 'id',
                         };
                         $deny("UPDATE {$table} SET {$column} = {$column} WHERE 1 = 0");

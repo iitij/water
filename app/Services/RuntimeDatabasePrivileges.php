@@ -93,7 +93,8 @@ final class RuntimeDatabasePrivileges
             'treasury_held_cash_payouts', 'treasury_held_cash_credits',
             'held_cash_release_proposals', 'held_cash_release_withdrawals',
             'held_cash_release_journal', 'held_cash_shadow_reinstatements',
-            'payment_refunds', 'payment_account_transfers'];
+            'payment_refunds', 'payment_account_transfers',
+            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statements', 'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees'];
         foreach ($grants as $grant) {
             if (! is_string($grant) || ! preg_match('/\AGRANT ([A-Z ,]+) ON (\S+) TO /', trim($grant), $parts)) continue;
             $privileges = array_map('trim', explode(',', $parts[1]));
