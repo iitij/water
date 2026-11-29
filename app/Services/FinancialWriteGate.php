@@ -91,7 +91,8 @@ final class FinancialWriteGate
     {
         $result = [];
         foreach (['transactions', 'treasury_postings', 'treasury_accounts', 'invoices', 'payments',
-            'payment_refunds', 'payment_account_transfers'] as $table) {
+            'payment_refunds', 'payment_account_transfers', 'treasury_transfers', 'treasury_transfer_receipts',
+            'cash_session_fundings', 'cash_handovers', 'treasury_bank_fees', 'treasury_cash_adjustments'] as $table) {
             $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
             $result[$table] = ['count' => $this->counter($row->row_count),
                 'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
@@ -127,6 +128,29 @@ final class FinancialWriteGate
                     throw new DomainException('financial_gate_source_write_mismatch');
                 }
                 $expected[$table][$id] = true;
+                if ($table === 'treasury_postings') {
+                    $posting = DB::table('treasury_postings')->where('id', $id)->lockForUpdate()->sole();
+                    // Each of these custody or settlement documents has exactly
+                    // one corresponding new treasury posting. Refund documents
+                    // are tracked separately through their subscriber ledger.
+                    foreach ([
+                        'treasury_transfers' => 'treasury_transfer_id',
+                        'treasury_transfer_receipts' => 'treasury_transfer_receipt_id',
+                        'cash_session_fundings' => 'cash_session_funding_id',
+                        'cash_handovers' => 'cash_handover_id',
+                        'treasury_bank_fees' => 'treasury_bank_fee_id',
+                        'treasury_cash_adjustments' => 'treasury_cash_adjustment_id',
+                    ] as $documentTable => $column) {
+                        if ($posting->{$column} === null) continue;
+                        $documentId = $this->counter($posting->{$column});
+                        if ($documentId <= $before[$documentTable]['max']
+                            || isset($expected[$documentTable][$documentId])
+                            || ! DB::table($documentTable)->where('id', $documentId)->lockForUpdate()->first()) {
+                            throw new DomainException('financial_gate_source_write_mismatch');
+                        }
+                        $expected[$documentTable][$documentId] = true;
+                    }
+                }
                 if ($table === 'transactions') {
                     $entry = DB::table('transactions')->where('id', $id)->lockForUpdate()->sole();
                     $documentTable = match ($entry->type) {

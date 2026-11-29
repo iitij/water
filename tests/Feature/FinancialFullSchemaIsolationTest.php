@@ -696,6 +696,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(12025, $register->inspect($receiver, $toId)['provisional_recorded_balance_minor']);
             $this->assertDatabaseCount('financial_posting_operations', 7);
             $this->assertDatabaseCount('financial_posting_events', 7);
+            // A new dispatch cannot survive without its registered cash effect.
+            $transferBefore = DB::table('treasury_transfers')->orderBy('id')->get()->all();
+            $unregisteredTransfer = (array) DB::table('treasury_transfers')->where('id', $sent['transfer']['id'])->sole();
+            unset($unregisteredTransfer['id']);
+            $unregisteredTransfer['reference'] = 'QA-UNREGISTERED-TRANSFER';
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($unregisteredTransfer): void {
+                        DB::table('treasury_transfers')->insert($unregisteredTransfer);
+                        $this->assertDatabaseHas('treasury_transfers', ['reference' => 'QA-UNREGISTERED-TRANSFER']);
+                    });
+                $this->fail('Unregistered dispatch survived gate commit.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertEquals($transferBefore, DB::table('treasury_transfers')->orderBy('id')->get()->all());
+            $this->assertDatabaseMissing('treasury_transfers', ['reference' => 'QA-UNREGISTERED-TRANSFER']);
+            $this->assertDatabaseCount('treasury_postings', 3);
+            $this->assertDatabaseCount('financial_posting_operations', 7);
+            $this->assertDatabaseCount('financial_posting_events', 7);
+            $this->assertSame(0, DB::transactionLevel());
             $sessions = app(\App\Services\CashSessionService::class);
             $sessionPath = '/api/cash-sessions/'.$funded['session']->id;
             $treasuryHttp($sessionPath.'/close', ['counted_amount' => '10.25',
