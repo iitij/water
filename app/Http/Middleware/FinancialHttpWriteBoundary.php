@@ -29,7 +29,7 @@ final class FinancialHttpWriteBoundary
         $path = $request->path();
         $allowed = in_array($path, ['api/payments', 'api/invoices/pay',
             'api/readings', 'api/readings/sync-batch', 'api/readings/bulk-invoice', 'api/readings/bulk-issue-invoices',
-            'api/treasury/accounts', 'api/treasury/transfers'], true)
+            'api/treasury/accounts', 'api/treasury/transfers', 'api/late-receipt-reviews'], true)
             || preg_match('/\Aapi\/subscribers\/[1-9][0-9]*\/collect-payment\z/', $path) === 1
             || preg_match('/\Aapi\/invoices\/[1-9][0-9]*\/(?:pay|cancel)\z/', $path) === 1
             || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/(?:void|void-decision)\z/', $path) === 1
@@ -37,7 +37,9 @@ final class FinancialHttpWriteBoundary
             || preg_match('/\Aapi\/treasury\/transfers\/[1-9][0-9]*\/receive\z/', $path) === 1
             || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/(?:close|approve|handovers)\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/cash-counts\z/', $path) === 1
-            || preg_match('/\Aapi\/treasury\/cash-counts\/[1-9][0-9]*\/(?:review|adjustment)\z/', $path) === 1;
+            || preg_match('/\Aapi\/treasury\/cash-counts\/[1-9][0-9]*\/(?:review|adjustment)\z/', $path) === 1
+            || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/shortage\/(?:recovery-proposals|recovery-approval)\z/', $path) === 1
+            || preg_match('/\Aapi\/late-receipt-reviews\/[1-9][0-9]*\/decide\z/', $path) === 1;
         abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST' && $allowed, 403);
 
         try {
