@@ -1568,6 +1568,74 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(4940, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
                 $this->assertDatabaseCount('financial_posting_operations', 31);
                 $this->assertDatabaseCount('financial_posting_events', 36);
+
+                // Independent synthetic residual shortage after a partial
+                // physical recovery. The loss classification must not debit
+                // cash again or create an employee/subscriber receivable.
+                app('auth')->forgetGuards();
+                $lossAccount = array_replace($bank, ['code' => 'QA-JAN-LOSS-CASH',
+                    'name' => 'Synthetic January loss cash account', 'channel' => 'cash',
+                    'opening_amount' => '10.00', 'opening_reference' => 'QA-JAN-LOSS-OPEN',
+                    'operation_uuid' => '71000000-0000-4000-8000-000000000001']);
+                $lossAccountId = $this->postJson('/api/treasury/accounts', $lossAccount, $requestHeaders)
+                    ->assertOk()->json('account.id');
+                $lossFunding = ['collector_id' => $collector->id, 'amount' => '1.00',
+                    'reference' => 'QA-JAN-LOSS-FUND', 'evidence' => 'Synthetic independent cash funding evidence',
+                    'operation_uuid' => '71000000-0000-4000-8000-000000000002'];
+                $lossSessionId = $this->postJson('/api/treasury/accounts/'.$lossAccountId.'/fund-collector',
+                    $lossFunding, $requestHeaders)->assertOk()->json('cash_session.id');
+                $lossSessionPath = '/api/cash-sessions/'.$lossSessionId;
+                app('auth')->forgetGuards();
+                $lossCollectorHeaders = ['Authorization' => 'Bearer '.$collectorToken];
+                $this->postJson($lossSessionPath.'/close', ['counted_amount' => '0.40'],
+                    $lossCollectorHeaders)->assertOk()->assertJsonPath('cash_session.variance_amount', '-0.60');
+                app('auth')->forgetGuards();
+                $this->postJson($lossSessionPath.'/approve', ['approve' => true], $reviewHeaders)->assertOk();
+                app('auth')->forgetGuards();
+                $lossHandover = ['amount' => '0.40', 'reference' => 'QA-JAN-LOSS-HANDOVER',
+                    'received_on' => '2027-01-31', 'evidence' => 'Synthetic physical cash handover evidence',
+                    'treasury_account_id' => $lossAccountId, 'operation_uuid' => '71000000-0000-4000-8000-000000000003'];
+                $this->postJson($lossSessionPath.'/handovers', $lossHandover, $requestHeaders)->assertOk();
+                $lossPath = $lossSessionPath.'/shortage';
+                $partial = ['account_id' => $lossAccountId, 'amount' => '0.20',
+                    'reference' => 'QA-JAN-LOSS-RECOVERY', 'evidence' => 'Synthetic partial physical cash recovery',
+                    'operation_uuid' => '71000000-0000-4000-8000-000000000004'];
+                $this->postJson($lossPath.'/recovery-proposals', $partial, $requestHeaders)->assertOk();
+                app('auth')->forgetGuards();
+                $this->postJson($lossPath.'/recovery-approval', ['operation_uuid' => $partial['operation_uuid']],
+                    $reviewHeaders)->assertOk();
+                $this->assertSame(960, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
+                $this->assertDatabaseCount('financial_posting_operations', 35);
+                $this->assertDatabaseCount('financial_posting_events', 40);
+                $treasuryBeforeLoss = DB::table('treasury_postings')->count();
+                $ledgerBeforeLoss = DB::table('transactions')->count();
+                app('auth')->forgetGuards();
+                $lossPayload = ['reason' => 'Synthetic independently investigated residual loss',
+                    'evidence' => 'Synthetic physical count and partial recovery evidence'];
+                $this->postJson($lossPath.'/loss-proposal', $lossPayload + ['amount' => '0.01'], $requestHeaders)
+                    ->assertUnprocessable();
+                $proposalId = $this->postJson($lossPath.'/loss-proposal', $lossPayload, $requestHeaders)
+                    ->assertOk()->assertJsonPath('created', true)->json('proposal_id');
+                $this->postJson($lossPath.'/loss-proposal', $lossPayload, $requestHeaders)
+                    ->assertOk()->assertJsonPath('created', false)->assertJsonPath('proposal_id', $proposalId);
+                $this->postJson($lossPath.'/loss-approval', [], $requestHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $this->postJson($lossPath.'/loss-approval', ['amount' => '0.01'], $reviewHeaders)->assertUnprocessable();
+                $lossDecisionId = $this->postJson($lossPath.'/loss-approval', [], $reviewHeaders)->assertOk()
+                    ->assertJsonPath('confirmed_loss_minor', 40)->assertJsonPath('remaining_minor', 0)
+                    ->assertJsonPath('receivable_created', false)->assertJsonPath('closure_authorized', false)
+                    ->json('decision_id');
+                $this->postJson($lossPath.'/loss-approval', [], $reviewHeaders)->assertOk()
+                    ->assertJsonPath('created', false)->assertJsonPath('decision_id', $lossDecisionId);
+                app('auth')->forgetGuards();
+                $this->postJson($lossPath.'/recovery-proposals', array_replace($partial, [
+                    'reference' => 'QA-JAN-LOSS-REJECTED-RECOVERY',
+                    'operation_uuid' => '71000000-0000-4000-8000-000000000005']), $requestHeaders)->assertStatus(409);
+                $this->assertDatabaseCount('treasury_postings', $treasuryBeforeLoss);
+                $this->assertDatabaseCount('transactions', $ledgerBeforeLoss);
+                $this->assertSame(960, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
+                $this->assertDatabaseCount('financial_posting_operations', 35);
+                $this->assertDatabaseCount('financial_posting_events', 40);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {
