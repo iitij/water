@@ -1114,6 +1114,51 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $authorize = fn () => $held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
                 'QA-FULL-HELD-AUTH', 'Synthetic independent prior cash return authorization',
                 $payoutUuid, $date, $postingNow);
+            // Cancellation releases only reserved payout authority. It
+            // must never discharge the actual identified liability.
+            $cancelUuid = '10000029-1111-4111-8111-111111111111';
+            $cancelEvidence = 'Synthetic independent withdrawal of unused payout authorization';
+            $beforeCancel = $held->inspect($lotId);
+            $cancelTreasury = DB::table('treasury_postings')->count();
+            $cancelOps = DB::table('financial_posting_operations')->count();
+            $cancelEvents = DB::table('financial_posting_events')->count();
+            $this->assertTrue($held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
+                'QA-FULL-HELD-CANCEL-AUTH', 'Synthetic prior authorization to be withdrawn independently',
+                $cancelUuid, $date, $postingNow)['created']);
+            $this->assertSame(200, $held->inspect($lotId)['pending_authorized_minor']);
+            try {
+                $held->cancelPayoutAuthorization($surplusCollector, $cancelUuid, $cancelEvidence, $date, $postingNow);
+                $this->fail('Payout executor cancelled own authorization.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_cash_cancel_independence', $error->getMessage());
+            }
+            $this->assertTrue($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
+                $date, $postingNow)['created']);
+            $this->assertFalse($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
+                $date, $postingNow)['created']);
+            try {
+                $held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence.' changed', $date, $postingNow);
+                $this->fail('Cancellation replay changed its evidence.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_cash_cancel_conflict', $error->getMessage());
+            }
+            try {
+                $held->payout($surplusCollector, $assignmentUuid, 200, 'QA-FULL-CANCELLED-PAY',
+                    'Synthetic attempted payout of cancelled authorization', $cancelUuid, $date, $postingNow);
+                $this->fail('Cancelled authorization permitted payout.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_cash_payout_authorization_mismatch', $error->getMessage());
+            }
+            $this->assertSame(0, $held->inspect($lotId)['pending_authorized_minor']);
+            $this->assertSame($beforeCancel['outstanding_minor'], $held->inspect($lotId)['outstanding_minor']);
+            $this->assertDatabaseCount('treasury_postings', $cancelTreasury);
+            $this->assertDatabaseCount('financial_posting_operations', $cancelOps);
+            $this->assertDatabaseCount('financial_posting_events', $cancelEvents);
+            $this->assertDatabaseMissing('treasury_held_cash_payouts', ['operation_uuid' => $cancelUuid]);
+            $this->assertDatabaseHas('treasury_held_cash_payout_cancellations', [
+                'operation_uuid' => $cancelUuid, 'cancelled_by' => $shortCollector->id, 'evidence' => $cancelEvidence]);
+            $this->assertSame(1, DB::table('audit_events')->where('event', 'treasury.held_cash_payout_cancelled')
+                ->where('entity_id', $cancelUuid)->count());
             $this->assertTrue($authorize()['created']);
             $this->assertFalse($authorize()['created']);
             $paid = $pay();
