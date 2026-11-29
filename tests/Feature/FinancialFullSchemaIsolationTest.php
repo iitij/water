@@ -2306,6 +2306,56 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame($januaryCoverage['expected_legs'], $januaryCoverage['matched_legs']);
                 $this->assertSame($januaryCoverage['registry_events'], $januaryCoverage['matched_legs']);
                 $this->assertFalse($januaryCoverage['closure_authorized']);
+                // Preserve one pending claim at the cutoff; it is evidence
+                // only, never part of the subscriber or treasury movements.
+                $pendingAtCutoff = array_replace($claim, [
+                    'sync_uuid' => '75000000-0000-4000-8000-000000000003',
+                    'instrument_reference' => 'QA-JAN-PENDING-AT-CUTOFF',
+                ]);
+                app('auth')->forgetGuards();
+                $pendingAtCutoffId = $this->postJson('/api/noncash-claims', $pendingAtCutoff, $requestHeaders)
+                    ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
+                $this->travelTo(\Carbon\Carbon::parse('2027-02-01T00:00:00+03:00'));
+                $cutoffEvidence = DB::transaction(fn () =>
+                    app(\App\Services\FinancialCollectionPeriodEvidence::class)->inspect($januaryId));
+                $this->assertTrue($cutoffEvidence['period_ended']);
+                $this->assertSame('2027-01-31 21:00:00', $cutoffEvidence['cutoff_utc']);
+                $this->assertTrue($cutoffEvidence['recorded_evidence_matched'], json_encode($cutoffEvidence));
+                $this->assertSame([], $cutoffEvidence['issues']);
+                $this->assertFalse($cutoffEvidence['closure_authorized']);
+                foreach ([
+                    ['noncash_collection_claim', $claimId, 'cleared', 30, 2],
+                    ['late_receipt_review', $lateId, 'approved', 13, 2],
+                    ['late_receipt_review', $lateBankId, 'approved', 10, 2],
+                    ['noncash_collection_claim', $rejectedClaimId, 'rejected', null, 0],
+                    ['late_receipt_review', $rejectedLateId, 'rejected', null, 0],
+                    ['noncash_collection_claim', $pendingAtCutoffId, 'pending', null, 0],
+                ] as [$type, $id, $status, $minor, $legCount]) {
+                    $row = collect($cutoffEvidence['rows'])->where('source_type', $type)->where('id', (int) $id)->sole();
+                    $this->assertSame($status, $row['status_at_cutoff']);
+                    $this->assertSame($minor, $row['decision']['posting']['amount_minor'] ?? null);
+                    $this->assertCount($legCount, $row['decision']['posting']['legs'] ?? []);
+                    if ($status === 'pending') $this->assertNull($row['decision']);
+                }
+                $this->assertGreaterThanOrEqual(1, $cutoffEvidence['pending_count']);
+                $movementEvidence = DB::transaction(fn () =>
+                    app(\App\Services\FinancialPeriodMovementDiagnostic::class)->inspect($januaryId));
+                $this->assertTrue($movementEvidence['recorded_movements_verified'], json_encode($movementEvidence));
+                $this->assertSame($januaryCoverage['registry_events'], $movementEvidence['registry_events']);
+                $this->assertMatchesRegularExpression('/\\A[0-9a-f]{64}\\z/', $movementEvidence['movement_hash']);
+                foreach ([
+                    ['bank', $collectionBankId, 5000, 40, 0, 40],
+                    ['cash', $lossAccountId, 1000, 80, 100, -20],
+                ] as [$sector, $id, $opening, $incoming, $outgoing, $net]) {
+                    $row = collect($movementEvidence['rows'])->where('sector', $sector)->where('key', (string) $id)->sole();
+                    $this->assertSame($opening, $row['recorded_opening_document_minor']);
+                    $this->assertSame($incoming, $row['incoming_minor']);
+                    $this->assertSame($outgoing, $row['outgoing_minor']);
+                    $this->assertSame($net, $row['net_movement_minor']);
+                }
+                $this->assertFalse($movementEvidence['closure_authorized']);
+                $this->assertDatabaseMissing('payments', ['sync_uuid' => $pendingAtCutoff['sync_uuid']]);
+                $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $pendingAtCutoff['sync_uuid']]);
                 $this->assertEquals($beforeRejections, $rejectionSnapshot());
                 $this->assertSame($rejectionBalance, $ledger->accountBalanceMinor($autoSubscriber));
                 $this->assertSame(5040, $register->inspect($actor, (int) $collectionBankId)['provisional_recorded_balance_minor']);
