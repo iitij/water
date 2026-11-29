@@ -65,6 +65,10 @@ jobs:
           mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
           composer install --no-interaction --no-progress --prefer-dist
           git diff --exit-code -- composer.lock
+      - name: Lint sequence protection and isolation test
+        run: |
+          php -l app/Services/FinancialDocumentSequenceProtection.php
+          php -l tests/Feature/FinancialFullSchemaIsolationTest.php
       - name: Migrate disposable real schema and install protection
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
