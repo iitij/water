@@ -47,6 +47,7 @@ final class DocumentSequenceService
             throw new RuntimeException('Document sequences require 64-bit integers.');
         }
 
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $db = DB::connection();
         $key = ['kind' => $kind, 'period' => $period];
         $prefix = $kind.'-'.$period.'-';

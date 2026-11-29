@@ -36,6 +36,21 @@ final class FinancialWriteGate
         return self::$current['role'] !== 'unbound';
     }
 
+    /** Bound deployments must not use ordinary helper transactions as
+     * substitutes for the financial gate. Unconfigured legacy fixtures
+     * keep their pre-cutover behavior. This is an application boundary,
+     * not a database-level capability against arbitrary SQL. */
+    public static function requireConfiguredRuntimeContext(): void
+    {
+        if (config('database.financial_runtime_identity') !== null
+            && config('database.financial_runtime_identity') !== '') {
+            if (self::$current === null || self::currentContext()['scope'] !== 'water'
+                || self::$current['role'] !== 'runtime') {
+                throw new DomainException('financial_bound_runtime_gate_required');
+            }
+        }
+    }
+
     /** Called after a successful registry savepoint. This is a transaction
      * completeness check, not a capability against arbitrary application code. */
     public static function recordRegistryWrite(array $context, string $uuid, string $hash, int $events): void

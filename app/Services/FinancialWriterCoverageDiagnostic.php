@@ -90,6 +90,13 @@ final class FinancialWriterCoverageDiagnostic
             'runtime_authority_issues' => $grantReport['authority_issues'] ?? $grantReport['issues'] ?? ['runtime_grants_unverifiable'],
             'runtime_append_only_write_isolated' => ($grantReport['append_only_write_isolated'] ?? false) === true,
             'runtime_append_only_issues' => $grantReport['append_only_issues'] ?? ['runtime_grants_unverifiable'],
+            'runtime_posting_manifest_accepted' => ($grantReport['posting_manifest_accepted'] ?? false) === true,
+            'runtime_posting_manifest_issues' => $grantReport['posting_manifest_issues'] ?? ['runtime_manifest_unobserved'],
+            // Table-level INSERT/UPDATE rights are still needed by the current
+            // PHP posting worker. A valid grant manifest and a verified gate
+            // do not prove provenance of SQL executed outside that worker.
+            'raw_sql_exclusivity_verified' => false,
+            'raw_sql_exclusivity_blocker' => 'posting_identity_retains_direct_dml',
             'exclusive_entrypoints_verified' => false, 'runtime_privileges_verified' => false,
             'complete_writer_coverage_verified' => false, 'closure_authorized' => false];
     }

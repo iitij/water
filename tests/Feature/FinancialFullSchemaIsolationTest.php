@@ -524,6 +524,32 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($readingLinksBefore, DB::table('readings')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
             }
             $sequenceBefore = DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all();
+            $directCacheBefore = DB::table('subscribers')->where('id', $subscriber->id)->sole();
+            $directMeter = \App\Models\Meter::query()->findOrFail($invoice['invoice']->meter_id);
+            $directMeterBefore = DB::table('meters')->where('id', $directMeter->id)->sole();
+            foreach ([
+                fn () => app(\App\Services\DocumentSequenceService::class)->next('INV', '202611'),
+                fn () => DB::transaction(fn () => app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', '202611')),
+                fn () => app(\App\Services\TransactionService::class)->updateSubscriberBalance($subscriber),
+                fn () => DB::transaction(fn () => app(\App\Services\TransactionService::class)->updateMeterBalance($directMeter)),
+            ] as $directHelper) {
+                try {
+                    $directHelper();
+                    $this->fail('Configured runtime helper bypassed the financial gate.');
+                } catch (DomainException $error) {
+                    $this->assertSame('financial_bound_runtime_gate_required', $error->getMessage());
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+                $this->assertEquals($directCacheBefore, DB::table('subscribers')->where('id', $subscriber->id)->sole());
+                $this->assertEquals($directMeterBefore, DB::table('meters')->where('id', $directMeter->id)->sole());
+            }
+            $writerInventory = DB::transaction(fn () => app(\App\Services\FinancialWriterCoverageDiagnostic::class)->inspect());
+            $this->assertTrue($writerInventory['runtime_posting_manifest_accepted']);
+            $this->assertFalse($writerInventory['raw_sql_exclusivity_verified']);
+            $this->assertSame('posting_identity_retains_direct_dml', $writerInventory['raw_sql_exclusivity_blocker']);
+            $this->assertFalse($writerInventory['complete_writer_coverage_verified']);
+            $this->assertFalse($writerInventory['closure_authorized']);
             foreach ([
                 fn () => DB::table('document_sequences')->where('kind', 'INV')->where('period', '202611')->increment('last_number'),
                 fn () => app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', '202611'),

@@ -277,6 +277,7 @@ class TransactionService
      */
     public function updateSubscriberBalance(Subscriber $subscriber): void
     {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $totalBalance = FinancialAmount::storageDecimal(
             $this->ledgerMinor(Transaction::where('subscriber_id', $subscriber->id)->whereNull('meter_id')),
             'subscriber_balance'
@@ -292,6 +293,7 @@ class TransactionService
      */
     public function updateMeterBalance(\App\Models\Meter $meter): void
     {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $totalBalance = FinancialAmount::storageDecimal(
             $this->ledgerMinor(Transaction::where('meter_id', $meter->id)),
             'meter_balance',
