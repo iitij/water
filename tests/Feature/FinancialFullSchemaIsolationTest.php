@@ -252,6 +252,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $deny("UPDATE readings SET {$column} = {$column} WHERE 1 = 0");
                     }
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
+                    $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
                         'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings', 'cash_handovers',
@@ -585,9 +586,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertNotContains('document_sequences', array_column($surface['writes'], 'table'));
             $this->assertNotContains('meters', array_column($surface['writes'], 'table'));
             $this->assertNotContains(['table' => 'subscribers', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
-            $this->assertContains(['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']], $surface['writes']);
+            $this->assertNotContains('transactions', array_column($surface['writes'], 'table'));
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
+            $ledgerBefore = DB::table('transactions')->orderBy('id')->get()->all();
+            $periodForAppend = DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+            foreach ([['invoice', $invoice['invoice']->id], ['payment', $receiptId], ['invoice', 0]] as [$type, $source]) {
+                try {
+                    DB::statement('CALL financial_append_source_ledger(?, ?, ?, ?, ?)',
+                        [$type, $source, 'QA duplicate or missing source', '2026-11-25 08:30:00', $periodForAppend]);
+                    $this->fail('Duplicate or missing ledger source was accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame('Ledger append source missing or already posted', $error->errorInfo[2]);
+                }
+                $this->assertEquals($ledgerBefore, DB::table('transactions')->orderBy('id')->get()->all());
+            }
             $this->assertFalse($writerInventory['complete_writer_coverage_verified']);
             $this->assertFalse($writerInventory['closure_authorized']);
             $deny("UPDATE document_sequences SET last_number = last_number + 1 WHERE kind = 'INV' AND period = '202611'");

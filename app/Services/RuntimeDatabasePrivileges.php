@@ -123,7 +123,7 @@ final class RuntimeDatabasePrivileges
     public function evaluatePostingWriteManifest(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
-        $insertOnly = ['readings', 'subscribers', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines', 'transactions',
+        $insertOnly = ['readings', 'subscribers', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events',
             'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
             'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
@@ -316,7 +316,7 @@ final class RuntimeDatabasePrivileges
                 $issues[] = 'runtime_activity_columns_forbidden';
                 continue;
             }
-            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_refresh_(?:meter|subscriber)_balance\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
+            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_refresh_(?:meter|subscriber)_balance|financial_append_source_ledger)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                 continue;
             }
             if (is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_read_trigger_metadata\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {

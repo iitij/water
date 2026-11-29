@@ -194,7 +194,10 @@ class TransactionService
             if ($reference instanceof Invoice || $reference instanceof Payment) {
                 $transaction->forceFill(['retired_meter_id' => $reference->retired_meter_id, 'retired_meter_code' => $reference->retired_meter_code]);
             }
-            if (! $transaction->save(['financial_invoice_writer' => $invoiceWriter, 'financial_receipt_service' => $receiptService, 'financial_receipt_reversal_writer' => $reversalWriter, 'financial_correction_writer' => $correctionWriter, 'financial_held_credit_writer' => $heldCreditWriter]) || ! $transaction->exists || $transaction->getKey() === null) {
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                // All document and writer authorization checks above remain mandatory.
+                $transaction = app(FinancialLedgerInsertRoutine::class)->append($transaction);
+            } elseif (! $transaction->save(['financial_invoice_writer' => $invoiceWriter, 'financial_receipt_service' => $receiptService, 'financial_receipt_reversal_writer' => $reversalWriter, 'financial_correction_writer' => $correctionWriter, 'financial_held_credit_writer' => $heldCreditWriter]) || ! $transaction->exists || $transaction->getKey() === null) {
                 throw new \RuntimeException('Ledger posting was not persisted.');
             }
 
