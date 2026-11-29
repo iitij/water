@@ -15,6 +15,8 @@ final class FinancialDocumentSequenceProtection
     {
         $definitions = [];
         foreach (['INV' => ['invoices', 'bill_number'], 'REC' => ['payments', 'receipt_number']] as $kind => [$table, $column]) {
+            // Compare ASCII sequence keys bytewise: stored-program variables
+            // inherit database defaults, which can differ from table collations.
             $body = "BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE issuance_month CHAR(6);
@@ -29,12 +31,12 @@ final class FinancialDocumentSequenceProtection
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Document sequence exceeds supported range';
                     END IF;
                     SET proposed = CAST(SUBSTRING(NEW.{$column}, 12) AS DECIMAL(65,0));
-                    SELECT last_number INTO prior_number FROM document_sequences WHERE kind = '{$kind}' AND period = issuance_month FOR UPDATE;
+                    SELECT last_number INTO prior_number FROM document_sequences WHERE kind = '{$kind}' AND BINARY period = BINARY issuance_month FOR UPDATE;
                     IF prior_number IS NULL OR prior_number = 0 THEN
                         SELECT COALESCE(MAX(CASE WHEN CHAR_LENGTH(TRIM(LEADING '0' FROM SUBSTRING({$column}, 12))) > 15
                             THEN 999999999999999 ELSE CAST(SUBSTRING({$column}, 12) AS DECIMAL(65,0)) END), 0)
                             INTO prior_number FROM {$table}
-                            WHERE UPPER(LEFT({$column}, 11)) = prefix
+                            WHERE BINARY UPPER(LEFT({$column}, 11)) = BINARY prefix
                             AND REGEXP_LIKE(SUBSTRING({$column}, 12), '^[0-9]+$', 'c');
                     END IF;
                     IF proposed <> prior_number + 1 OR proposed > 999999999999999
