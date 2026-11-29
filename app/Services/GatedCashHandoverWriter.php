@@ -118,13 +118,13 @@ final class GatedCashHandoverWriter
                 $this->need($leg['amount_minor'] > 0, 'gated_handover_count_mismatch');
                 if ($payment->isVoided()) {
                     $this->need(in_array($payment->voided_via, ['gated', 'approval'], true)
-                        && $payment->voided_at >= $payment->payment_date->copy()->startOfDay()
+                        && $payment->voided_at->copy()->setTimezone('Asia/Aden')->toDateString() >= $payment->payment_date->toDateString()
                         && $payment->voided_at <= $session->closed_at, 'gated_handover_void_unverified');
                     $reversal = Transaction::query()->where('reference_type', Payment::class)->where('reference_id', $payment->id)
                         ->where('type', 'payment_reversal')->lockForUpdate()->sole();
                     $reverseLeg = $this->ledger->leg((int) $reversal->id);
                     $this->need($reverseLeg['amount_minor'] === -$leg['amount_minor'], 'gated_handover_void_unverified');
-                    $this->registered($reverseLeg, $payment->voided_at->toDateString());
+                    $this->registered($reverseLeg, $payment->voided_at->copy()->setTimezone('Asia/Aden')->toDateString());
                     continue;
                 }
                 $total = SignedMinor::add($total, $leg['amount_minor']);
