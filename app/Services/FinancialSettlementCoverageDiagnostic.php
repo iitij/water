@@ -179,6 +179,45 @@ final class FinancialSettlementCoverageDiagnostic
             : null;
     }
 
+    /** Verify the independent audit for the exact match, regardless of
+     * whether the match was created manually or by a registered bank writer. */
+    private function bankMatchProof(object $posting, array $statements): ?array
+    {
+        $matches = DB::table('bank_statement_matches')->where('treasury_posting_id', $posting->id)
+            ->lockForUpdate()->get();
+        if ($matches->count() !== 1) return null;
+        $match = $matches->sole();
+        $line = DB::table('bank_statement_lines')->where('id', $match->bank_statement_line_id)
+            ->lockForUpdate()->first();
+        if (! $line || ! in_array((int) $line->bank_statement_id, array_column($statements, 'id'), true)) return null;
+        $automatic = in_array($posting->kind, ['bank_fee', 'bank_collection'], true);
+        [$event, $entity, $id] = match ($posting->kind) {
+            'bank_fee' => ['treasury.bank_fee_recorded', 'treasury_bank_fee', $posting->treasury_bank_fee_id],
+            'bank_collection' => ['treasury.bank_collection_confirmed', 'treasury_bank_collection', $posting->treasury_bank_collection_id],
+            default => ['bank_statement.matched', 'bank_statement_match', $match->id],
+        };
+        if ($id === null) return null;
+        $audits = AuditEvent::query()->where('event', $event)->where('entity_type', $entity)
+            ->where('entity_id', (string) $id)->lockForUpdate()->get();
+        if ($audits->count() !== 1) return null;
+        $audit = $audits->sole();
+        $after = $audit->after;
+        if (! is_array($after) || (int) $audit->actor_user_id !== (int) $match->matched_by
+            || (int) ($after['bank_statement_line_id'] ?? 0) !== (int) $line->id
+            || ($after['evidence'] ?? null) !== $match->evidence
+            || $audit->getRawOriginal('occurred_at') < $match->created_at) return null;
+        if ($automatic) {
+            if ((int) ($after['match_id'] ?? 0) !== (int) $match->id
+                || (int) ($after['posting_id'] ?? 0) !== (int) $posting->id
+                || (int) ($after['approved_by'] ?? 0) !== (int) $match->matched_by) return null;
+        } elseif ((int) ($after['treasury_posting_id'] ?? 0) !== (int) $posting->id
+            || (int) ($after['matched_by'] ?? 0) !== (int) $match->matched_by) return null;
+        return ['match_id' => (int) $match->id, 'line_id' => (int) $line->id,
+            'posting_id' => (int) $posting->id, 'matched_by' => (int) $match->matched_by,
+            'audit_id' => (int) $audit->id, 'audit_event' => $event,
+            'evidence_hash' => hash('sha256', $match->evidence)];
+    }
+
     /** Called only with statement candidates derived above under the scope lock.
      * The statement opening is independent documentary evidence for the
      * inspected interval, not an adopted historical balance or predecessor.
@@ -204,6 +243,7 @@ final class FinancialSettlementCoverageDiagnostic
             $movements = 0;
             $openingDocument = 0;
             $proofs = [];
+            $matchProofs = [];
             $valid = true;
             $registered = static function (string $type, string $source, string $leg, string $date, int $minor) use ($period, $end): ?object {
                 $rows = DB::table('financial_posting_events as e')
@@ -241,6 +281,16 @@ final class FinancialSettlementCoverageDiagnostic
                     $valid = false;
                     continue;
                 }
+                // A matching amount is not itself independent approval
+                // evidence. Bind the exact immutable match and its audit.
+                $matchProof = $this->bankMatchProof($posting, $candidate['statements']);
+                if ($matchProof === null) {
+                    $issues[] = ['code' => 'bank_period_match_audit_unverified', 'account_id' => $id,
+                        'posting_id' => (int) $posting->id];
+                    $valid = false;
+                    continue;
+                }
+                $matchProofs[] = $matchProof;
                 $movements = \App\Support\SignedMinor::add($movements, $minor);
                 $proofs[] = [$event->operation_uuid, $event->source_type, $event->source_id, $event->source_hash];
             }
@@ -254,7 +304,7 @@ final class FinancialSettlementCoverageDiagnostic
                 'registered_opening_document_minor' => $openingDocument,
                 'registered_movement_minor' => $movements, 'movement_minor' => $periodMovement,
                 'closing_minor' => $closing, 'statements' => $candidate['statements'],
-                'registry_sources' => $proofs, 'predecessor_verified' => false];
+                'registry_sources' => $proofs, 'match_proofs' => $matchProofs, 'predecessor_verified' => false];
             if (! $openedInPeriod && $requirePrior) {
                 $prior = DB::table('financial_periods')->where('scope_key', 'water')
                     ->where('next_on', $period->start_on)->lockForUpdate()->get();

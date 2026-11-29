@@ -2387,6 +2387,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertTrue($bankEvidence['all_accounts_matched'], json_encode($bankEvidence));
                     $this->assertSame(4940, collect($bankEvidence['rows'])->firstWhere('account_id', $bankId)['closing_minor']);
                     $this->assertSame(5040, collect($bankEvidence['rows'])->firstWhere('account_id', $collectionBankId)['closing_minor']);
+                    $refundBankProofs = collect($bankEvidence['rows'])->firstWhere('account_id', $bankId)['match_proofs'];
+                    $this->assertCount(2, $refundBankProofs);
+                    $this->assertEqualsCanonicalizing(['treasury.bank_fee_recorded', 'bank_statement.matched'],
+                        array_column($refundBankProofs, 'audit_event'));
+                    $collectionBankProofs = collect($bankEvidence['rows'])->firstWhere('account_id', $collectionBankId)['match_proofs'];
+                    $this->assertCount(2, $collectionBankProofs);
+                    $this->assertSame(['treasury.bank_collection_confirmed', 'treasury.bank_collection_confirmed'],
+                        array_column($collectionBankProofs, 'audit_event'));
                     $cashEvidence = $januaryReport['cash_period_evidence'];
                     $this->assertTrue($cashEvidence['all_accounts_matched'], json_encode($cashEvidence));
                     foreach ([$fromId => 7725, $toId => 12825] as $accountId => $amount) {
