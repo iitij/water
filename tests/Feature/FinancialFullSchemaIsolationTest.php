@@ -642,6 +642,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($allocationBefore, $allocationSnapshot());
                 $this->assertSame(0, DB::transactionLevel());
             }
+            $rawRevision = (array) DB::table('payment_allocation_revisions')->where('subscriber_id', $subscriber->id)
+                ->orderByDesc('revision')->first();
+            unset($rawRevision['id']);
+            $rawRevision['revision']++;
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    fn () => DB::table('payment_allocation_revisions')->insert($rawRevision));
+                $this->fail('Untracked allocation revision committed.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_allocation_mismatch', $error->getMessage());
+            }
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertEquals($allocationBefore, $allocationSnapshot());
             $plan = DB::transaction(function () use ($subscriber, $paymentService): array {
                 \App\Models\Subscriber::query()->lockForUpdate()->findOrFail($subscriber->id);
                 return $paymentService->allocationPlanLocked($subscriber);

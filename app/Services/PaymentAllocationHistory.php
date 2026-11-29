@@ -78,6 +78,7 @@ class PaymentAllocationHistory
                 $chunk, array_keys($chunk)
             ));
         }
+        FinancialWriteGate::recordAllocationRevision((int) $id);
         return $id;
     }
 }

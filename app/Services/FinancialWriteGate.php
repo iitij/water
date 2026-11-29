@@ -495,6 +495,68 @@ final class FinancialWriteGate
         }
     }
 
+    /** Track immutable allocation revisions, including the exact row count.
+     * Reconstruct the final revision for each affected account from its
+     * persisted invoices, receipts, refunds, transfers and held credits. */
+    public static function recordAllocationRevision(int $id): void
+    {
+        if (self::$current === null) return;
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        if ($id <= 0 || isset(self::$current['allocation_revisions'][$id])) {
+            throw new DomainException('financial_gate_allocation_mismatch');
+        }
+        $revision = DB::table('payment_allocation_revisions')->where('id', $id)->lockForUpdate()->sole();
+        self::$current['allocation_revisions'][$id] = [
+            'revision' => (array) $revision,
+            'rows' => DB::table('payment_allocations')->where('revision_id', $id)->orderBy('position')
+                ->lockForUpdate()->get()->all(),
+        ];
+    }
+
+    private function allocationWatermarks(): array
+    {
+        $result = [];
+        foreach (['payment_allocation_revisions', 'payment_allocations'] as $table) {
+            $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
+            $result[$table] = ['count' => $this->counter($row->row_count),
+                'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
+        }
+        return $result;
+    }
+
+    private function assertAllocationWrites(array $before): void
+    {
+        $after = $this->allocationWatermarks();
+        $writes = self::$current['allocation_revisions'];
+        $fail = static fn () => throw new DomainException('financial_gate_allocation_mismatch');
+        if ($after['payment_allocation_revisions']['count'] !== $before['payment_allocation_revisions']['count'] + count($writes)) $fail();
+        $integrity = app(AllocationSnapshotIntegrity::class);
+        $last = [];
+        $count = 0;
+        foreach ($writes as $id => $write) {
+            $revision = DB::table('payment_allocation_revisions')->where('id', $id)->lockForUpdate()->first();
+            $rows = DB::table('payment_allocations')->where('revision_id', $id)->orderBy('position')->lockForUpdate()->get();
+            if ($id <= $before['payment_allocation_revisions']['max'] || ! $revision
+                || (array) $revision !== $write['revision'] || $rows->all() != $write['rows']
+                || $rows->contains(fn ($row) => (int) $row->id <= $before['payment_allocations']['max'])
+                || ! $integrity->valid($revision)) $fail();
+            $count += $rows->count();
+            $last[(int) $revision->subscriber_id] = $id;
+        }
+        if ($after['payment_allocations']['count'] !== $before['payment_allocations']['count'] + $count) $fail();
+        foreach ($last as $subscriberId => $id) {
+            $subscriber = \App\Models\Subscriber::query()->lockForUpdate()->findOrFail($subscriberId);
+            $plan = app(PaymentService::class)->allocationPlanLocked($subscriber);
+            $allocated = \App\Support\SignedMinor::sum($plan['paid']);
+            $unallocated = \App\Support\SignedMinor::subtract($plan['available'], $allocated);
+            $expected = $integrity->fingerprint($subscriberId, $plan['available'], $allocated, $unallocated, $plan['rows']);
+            $latest = DB::table('payment_allocation_revisions')->where('subscriber_id', $subscriberId)
+                ->orderByDesc('revision')->lockForUpdate()->first();
+            if (! $latest || (int) $latest->id !== $id || ! hash_equals($expected, $latest->allocation_hash)) $fail();
+        }
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -889,8 +951,9 @@ final class FinancialWriteGate
             $sessionBefore = $role === 'runtime' ? $this->cashSessionState() : null;
             $shortageBefore = $role === 'runtime' ? $this->shortageDocumentWatermark() : null;
             $refundBefore = $role === 'runtime' ? $this->refundDocumentWatermark() : null;
+            $allocationBefore = $role === 'runtime' ? $this->allocationWatermarks() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -906,6 +969,7 @@ final class FinancialWriteGate
                     $this->assertCashSessionWrites($sessionBefore);
                     $this->assertShortageDocuments($context, $shortageBefore);
                     $this->assertRefundDocuments($context, $refundBefore);
+                    $this->assertAllocationWrites($allocationBefore);
                 }
                 return $result;
             } finally {
