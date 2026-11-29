@@ -688,15 +688,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $next = $kind.'-202611-'.str_pad((string) ($last + 1), 4, '0', STR_PAD_LEFT);
                 $before = DB::table($table)->orderBy('id')->get()->all();
                 foreach ([
-                    [[$numberColumn => 'QA-UNREGISTERED-'.$kind], 'Document number must be canonical'],
-                    [[$numberColumn => $next, $dateColumn => '2026-10-25'], 'Document requires an open accounting period'],
-                ] as [$invalid, $message]) {
+                    [[$numberColumn => 'QA-UNREGISTERED-'.$kind], ['Document number must be canonical']],
+                    // Either installed period trigger may reject first. Only
+                    // the two exact reviewed database messages are accepted.
+                    [[$numberColumn => $next, $dateColumn => '2026-10-25'],
+                        ['Document requires an open accounting period', 'Financial source period is fenced']],
+                ] as [$invalid, $messages]) {
                     try {
                         DB::table($table)->insert(array_replace($copy, $extra, $invalid));
                         $this->fail('Invalid source document accepted by database: '.$table);
                     } catch (QueryException $error) {
                         $this->assertSame(1644, (int) $error->errorInfo[1]);
-                        $this->assertStringContainsString($message, $error->getMessage());
+                        $this->assertContains($error->errorInfo[2] ?? null, $messages);
                     }
                     $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                     $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
