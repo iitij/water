@@ -179,6 +179,38 @@ final class GatedCashReceiptWriterTest extends TestCase
         $this->assertDatabaseCount('financial_posting_operations', 1);
     }
 
+    public function test_receipt_issuance_sequence_uses_aden_month_at_utc_month_boundary(): void
+    {
+        $originalTimezone = date_default_timezone_get();
+        try {
+            date_default_timezone_set('UTC');
+            $instant = new DateTimeImmutable('2026-10-31T21:30:00Z');
+            $this->travelTo(\Carbon\Carbon::instance($instant));
+            $actor = $this->actor();
+            $subscriber = $this->subscriber();
+            $writer = app(GatedCashReceiptWriter::class);
+            $post = fn () => $writer->collect($actor, $subscriber->id, '10.25', self::UUID, $instant);
+            $first = $post();
+            $this->assertTrue($first['registry_created']);
+            $this->assertSame('2026-11-01', $first['payment']->payment_date->toDateString());
+            $this->assertStringStartsWith('REC-202611-', $first['payment']->receipt_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'REC', 'period' => '202611', 'last_number' => 1]);
+            $this->assertDatabaseMissing('document_sequences', ['kind' => 'REC', 'period' => '202610']);
+            $again = $post();
+            $this->assertFalse($again['registry_created']);
+            $this->assertSame($first['payment']->id, $again['payment']->id);
+            $this->assertSame($first['payment']->receipt_number, $again['payment']->receipt_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'REC', 'period' => '202611', 'last_number' => 1]);
+            foreach (['payments', 'transactions', 'financial_posting_operations', 'financial_posting_events'] as $table) {
+                $this->assertDatabaseCount($table, 1);
+            }
+            $this->assertSame(1025, $subscriber->fresh()->getAccountBalanceMinor());
+        } finally {
+            $this->travelBack();
+            date_default_timezone_set($originalTimezone);
+        }
+    }
+
     public function test_direct_cash_receipt_and_exact_replay_register_only_subscriber_effect(): void
     {
         $actor = $this->actor();

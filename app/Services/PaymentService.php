@@ -723,7 +723,8 @@ class PaymentService
             }
 
             // 1. إنشاء سجل الدفع
-            $issuedAt = now();
+            // Number by actual issuance month in Aden, not the server's UTC month or a backdated receipt date.
+            $issuedAt = now()->setTimezone('Asia/Aden');
             $payment = new Payment([
                 'subscriber_id' => $subscriber->id,
                 'meter_id' => $meterId,
