@@ -160,6 +160,7 @@ class CashSessionService
             'actor_user_id' => $actor->id,
             'after' => $this->summary($session->fresh()),
         ]);
+        FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'opened', (int) $actor->id);
     }
 
     /** Records cash already delivered, not authorization to disburse it. */
@@ -355,6 +356,7 @@ class CashSessionService
                 'before' => $before,
                 'after' => $this->summary($session),
             ]);
+            if ($actor !== null) FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'closed', (int) $actor->id);
 
             return $session->fresh();
         });
@@ -415,6 +417,7 @@ class CashSessionService
                     'actor_user_id' => $approver->id,
                 ],
             );
+            FinancialWriteGate::recordCashSessionWrite((int) $session->id, $approve ? 'approved' : 'rejected', (int) $approver->id);
 
             return $session->fresh();
         });

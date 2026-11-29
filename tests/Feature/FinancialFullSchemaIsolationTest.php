@@ -830,6 +830,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', 7);
             $this->assertSame(0, DB::transactionLevel());
             $sessions = app(\App\Services\CashSessionService::class);
+            $rawSessionId = (int) $funded['session']->id;
+            $rawSessionBefore = DB::table('cash_sessions')->where('id', $rawSessionId)->sole();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    fn () => DB::table('cash_sessions')->where('id', $rawSessionId)
+                        ->update(['opening_notes' => 'Untracked synthetic till rewrite']));
+                $this->fail('Untracked cash session update committed.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_cash_session_mismatch', $error->getMessage());
+            }
+            $this->assertSame(0, DB::transactionLevel());
+            $this->assertEquals($rawSessionBefore, DB::table('cash_sessions')->where('id', $rawSessionId)->sole());
             $sessionPath = '/api/cash-sessions/'.$funded['session']->id;
             $treasuryHttp($sessionPath.'/close', ['counted_amount' => '10.25',
                 'notes' => 'Synthetic physical count'], $collectorToken)->assertOk()

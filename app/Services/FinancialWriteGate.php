@@ -317,6 +317,76 @@ final class FinancialWriteGate
         }
     }
 
+    /** A till lifecycle decision is documentary evidence even when it
+     * has no monetary registry leg. Bind the exact row and audit actor. */
+    public static function recordCashSessionWrite(int $id, string $action, int $actor): void
+    {
+        if (self::$current === null) return;
+        self::currentContext();
+        if (self::$current['role'] !== 'runtime') return;
+        if ($id <= 0 || $actor <= 0 || ! in_array($action, ['opened', 'closed', 'approved', 'rejected'], true)
+            || isset(self::$current['session_writes'][$id])) {
+            throw new DomainException('financial_gate_cash_session_mismatch');
+        }
+        $row = DB::table('cash_sessions')->where('id', $id)->lockForUpdate()->sole();
+        self::$current['session_writes'][$id] = ['action' => $action, 'actor' => $actor, 'row' => (array) $row];
+    }
+
+    private function cashSessionState(): array
+    {
+        $rows = [];
+        foreach (DB::table('cash_sessions')->orderBy('id')->get() as $row) {
+            $rows[(int) $row->id] = (array) $row;
+        }
+        return $rows;
+    }
+
+    private function assertCashSessionWrites(array $before): void
+    {
+        $after = $this->cashSessionState();
+        $fail = static fn () => throw new DomainException('financial_gate_cash_session_mismatch');
+        foreach (self::$current['session_writes'] as $id => $write) {
+            $row = $after[$id] ?? null;
+            $old = $before[$id] ?? null;
+            $action = $write['action'];
+            $actor = $write['actor'];
+            if ($row === null || $row !== $write['row'] || $row['state'] !== ($action === 'opened' ? 'open' : $action)) $fail();
+            if ($action === 'opened') {
+                if ($old !== null || $row['closed_at'] !== null || $row['approved_by'] !== null
+                    || $row['opened_at'] === null) $fail();
+                $funding = DB::table('cash_session_fundings')->where('cash_session_id', $id)->lockForUpdate()->first();
+                if ($funding) {
+                    if ((int) $funding->issued_by !== $actor || $actor === (int) $row['user_id']) $fail();
+                } elseif ($actor !== (int) $row['user_id'] || (string) $row['opening_amount'] !== '0.00') {
+                    $fail();
+                }
+            } else {
+                $allowed = $action === 'closed'
+                    ? ['settlement_basis', 'expected_amount', 'counted_amount', 'variance_amount', 'state', 'closed_at', 'closing_notes', 'updated_at']
+                    : ['state', 'approved_at', 'approved_by', 'approval_notes', 'updated_at'];
+                if ($old === null || $old['state'] !== ($action === 'closed' ? 'open' : 'closed')
+                    || array_diff_key($old, array_flip($allowed)) !== array_diff_key($row, array_flip($allowed))) $fail();
+                if ($action !== 'closed' && ((int) $row['approved_by'] !== $actor || $actor === (int) $row['user_id']
+                    || ($action === 'approved') !== ($row['approved_at'] !== null))) $fail();
+                if ($row['closed_at'] === null) $fail();
+            }
+            $audits = \App\Models\AuditEvent::query()->where('entity_type', \App\Models\CashSession::class)
+                ->where('entity_id', (string) $id)->where('event', 'cash_session.'.$action)->lockForUpdate()->get();
+            if ($audits->count() !== 1 || (int) $audits->first()->actor_user_id !== $actor) $fail();
+            $data = $audits->first()->after;
+            if (! is_array($data)) $fail();
+            foreach (['id', 'state', 'session_date', 'opening_amount', 'settlement_basis', 'counted_amount', 'variance_amount',
+                'closing_notes', 'approval_notes'] as $field) {
+                $value = $data[$field] ?? null;
+                $stored = $row[$field];
+                if ($stored === null || $value === null ? $stored !== $value : (string) $stored !== (string) $value) $fail();
+            }
+            if ($action !== 'opened' && (string) ($data['expected_amount'] ?? '') !== (string) $row['expected_amount']) $fail();
+            unset($before[$id], $after[$id]);
+        }
+        if ($before !== $after) $fail();
+    }
+
     private function registryCounts(string $scope): array
     {
         return [
@@ -708,8 +778,9 @@ final class FinancialWriteGate
             $cashBefore = $role === 'runtime' ? $this->cashObservationWatermarks() : null;
             $bankBefore = $role === 'runtime' ? $this->bankEvidenceWatermarks() : null;
             $collectionBefore = $role === 'runtime' ? $this->collectionEvidenceState() : null;
+            $sessionBefore = $role === 'runtime' ? $this->cashSessionState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -722,6 +793,7 @@ final class FinancialWriteGate
                     $this->assertCashObservationWrites($context, $cashBefore);
                     $this->assertBankEvidenceWrites($context, $bankBefore);
                     $this->assertCollectionWrites($collectionBefore);
+                    $this->assertCashSessionWrites($sessionBefore);
                 }
                 return $result;
             } finally {
