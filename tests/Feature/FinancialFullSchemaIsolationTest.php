@@ -2150,6 +2150,52 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_posting_events', ['operation_uuid' => $handover['operation_uuid'],
                     'source_type' => 'treasury_posting', 'source_id' => (string) $received['posting']['id'], 'amount_minor' => 7]);
                 $this->assertDatabaseCount('transactions', $beforeBankLedger + 1);
+
+                // A late receipt from the till closed just after local
+                // midnight must use Aden's date, not the UTC calendar day.
+                $originalTill = DB::table('cash_sessions')->where('id', $newSessionId)->sole();
+                $originalTillReceipts = DB::table('payments')->where('cash_session_id', $newSessionId)->orderBy('id')->get()->all();
+                $lateBefore = $ledger->accountBalanceMinor($autoSubscriber);
+                $lateLedgerBefore = DB::table('transactions')->count();
+                $latePostingBefore = DB::table('treasury_postings')->count();
+                $late = ['sync_uuid' => '74000000-0000-4000-8000-000000000001',
+                    'subscriber_id' => $autoSubscriber->id, 'cash_session_id' => $newSessionId,
+                    'amount' => '0.13', 'payment_method' => 'cash', 'payment_date' => '2027-01-31'];
+                app('auth')->forgetGuards();
+                $lateId = $this->postJson('/api/late-receipt-reviews', $late, $lossCollectorHeaders)
+                    ->assertOk()->assertJsonPath('review.status', 'pending')->json('review.id');
+                $this->postJson('/api/late-receipt-reviews', $late, $lossCollectorHeaders)
+                    ->assertOk()->assertJsonPath('review.id', $lateId);
+                $latePath = '/api/late-receipt-reviews/'.$lateId.'/clear-cash';
+                $lateClear = ['treasury_account_id' => $lossAccountId, 'received_on' => '2027-01-31',
+                    'evidence_reference' => 'QA-JAN-LATE-CASH', 'evidence' => 'Synthetic independently received late cash evidence'];
+                $this->postJson($latePath, $lateClear, $lossCollectorHeaders)->assertForbidden();
+                app('auth')->forgetGuards();
+                $this->postJson($latePath, $lateClear + ['amount' => '0.14'], $reviewHeaders)->assertUnprocessable();
+                $this->postJson($latePath, array_replace($lateClear, ['received_on' => '2027-01-30']),
+                    $reviewHeaders)->assertStatus(409);
+                $this->assertDatabaseHas('late_receipt_reviews', ['id' => $lateId, 'status' => 'pending', 'payment_id' => null]);
+                $this->assertDatabaseMissing('payments', ['sync_uuid' => $late['sync_uuid']]);
+                $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $late['sync_uuid']]);
+                $this->assertSame($lateBefore, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertDatabaseCount('transactions', $lateLedgerBefore);
+                $this->assertDatabaseCount('treasury_postings', $latePostingBefore);
+                $lateResult = $this->postJson($latePath, $lateClear, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('review.status', 'approved')->assertJsonPath('review.settlement_method', 'separate_handover')->json();
+                $this->postJson($latePath, $lateClear, $reviewHeaders)->assertOk()
+                    ->assertJsonPath('receipt.id', $lateResult['receipt']['id'])->assertJsonPath('posting.id', $lateResult['posting']['id']);
+                $this->assertDatabaseHas('payments', ['sync_uuid' => $late['sync_uuid'], 'amount' => '0.13',
+                    'payment_date' => '2027-01-31', 'cash_session_id' => null]);
+                $this->assertSame($lateBefore + 13, $ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertSame(980, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
+                $this->assertEquals($originalTill, DB::table('cash_sessions')->where('id', $newSessionId)->sole());
+                $this->assertEquals($originalTillReceipts, DB::table('payments')->where('cash_session_id', $newSessionId)->orderBy('id')->get()->all());
+                $this->assertDatabaseCount('transactions', $lateLedgerBefore + 1);
+                $this->assertDatabaseCount('treasury_postings', $latePostingBefore + 1);
+                $this->assertDatabaseCount('treasury_late_cash_receipts', 1);
+                $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $late['sync_uuid'])->count());
+                $this->assertDatabaseCount('financial_posting_operations', 40);
+                $this->assertDatabaseCount('financial_posting_events', 47);
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
             } finally {

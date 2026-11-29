@@ -72,7 +72,7 @@ final class GatedCountedCashWriter
                 $this->need((int) $session->user_id === (int) $review->collector_id
                     && $session->closed_at !== null
                     && $review->payment_date >= $session->session_date->toDateString()
-                    && $review->payment_date <= $session->closed_at->toDateString(), 'gated_counted_session_unverified');
+                    && $review->payment_date <= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString(), 'gated_counted_session_unverified');
                 [$variance, $allocated, $approval, $sessionBytes, $receiptBytes] = $this->sessionProof($session);
                 $replay = $review->status === 'approved';
                 $operation = DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->lockForUpdate()->first();
@@ -397,7 +397,7 @@ final class GatedCountedCashWriter
             && (int) $row->collector_id === (int) $session->user_id
             && (int) $row->decided_by > 0 && (int) $row->decided_by !== (int) $row->collector_id
             && $row->payment_date >= $session->session_date->toDateString()
-            && $row->payment_date <= $session->closed_at->toDateString()
+            && $row->payment_date <= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString()
             && $row->bank_clearance_reference === null && (int) $row->payment_id > 0
             && ! DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $row->id)->exists(),
             'gated_counted_allocation_identity');

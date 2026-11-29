@@ -72,7 +72,7 @@ final class LateReceiptReviewService
             abort_unless((int) $session->user_id === (int) $collector->id, 403);
             abort_if($session->isOpen() || ! $session->closed_at, 409, 'الصندوق ليس مغلقاً.');
             abort_if($claim['payment_date'] < $session->session_date->toDateString()
-                || $claim['payment_date'] > $session->closed_at->toDateString(), 409, 'تاريخ التحصيل خارج فترة الصندوق.');
+                || $claim['payment_date'] > $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString(), 409, 'تاريخ التحصيل خارج فترة الصندوق.');
             if ($claim['invoice_id']) {
                 Invoice::query()->where('subscriber_id', $claim['subscriber_id'])->findOrFail($claim['invoice_id']);
             }
@@ -245,7 +245,7 @@ final class LateReceiptReviewService
         if (mb_strlen($reference) < 3 || mb_strlen($reference) > 150 || mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000
             || ! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $receivedOn)
             || ! checkdate((int) substr($receivedOn, 5, 2), (int) substr($receivedOn, 8, 2), (int) substr($receivedOn, 0, 4))
-            || $receivedOn > today()->toDateString()) {
+            || $receivedOn > today('Asia/Aden')->toDateString()) {
             throw ValidationException::withMessages(['received_on' => 'يلزم تاريخ استلام فعلي ومرجع ودليل صالح.']);
         }
         $candidate = DB::table('late_receipt_reviews')->find($id);
@@ -266,7 +266,7 @@ final class LateReceiptReviewService
             if ($review->payment_method !== 'cash' || ! $session->isApproved() || ! $session->closed_at
                 || (int) $session->user_id !== (int) $review->collector_id
                 || $account->channel !== 'cash' || $receivedOn < $account->opening_on
-                || $receivedOn < $session->closed_at->toDateString() || $receivedOn < $review->payment_date) {
+                || $receivedOn < $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString() || $receivedOn < $review->payment_date) {
                 throw ValidationException::withMessages(['account_id' => 'يلزم صندوق أصلي معتمد وخزينة نقدية وتاريخ استلام لا يسبق الإغلاق والافتتاح.']);
             }
             $existing = DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $id)->lockForUpdate()->first();
@@ -335,8 +335,8 @@ final class LateReceiptReviewService
             || $receipt->reference !== $review->evidence_reference || $receipt->reference !== $posting->evidence_reference
             || $receipt->evidence !== $review->evidence || mb_strlen(trim($receipt->evidence)) < 10
             || $receipt->received_on !== $posting->effective_on || $receipt->received_on < $account->opening_on
-            || $receipt->received_on < $session->closed_at->toDateString() || $receipt->received_on < $review->payment_date
-            || $receipt->received_on > today()->toDateString()) return false;
+            || $receipt->received_on < $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString() || $receipt->received_on < $review->payment_date
+            || $receipt->received_on > today('Asia/Aden')->toDateString()) return false;
         $entries = \App\Models\Transaction::where('reference_type', Payment::class)->where('reference_id', $payment->id)
             ->where('type', 'payment')->get();
         return $entries->count() === 1 && (int) $entries->first()->subscriber_id === (int) $payment->subscriber_id

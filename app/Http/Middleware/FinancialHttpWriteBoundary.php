@@ -40,7 +40,7 @@ final class FinancialHttpWriteBoundary
             || preg_match('/\Aapi\/treasury\/cash-counts\/[1-9][0-9]*\/(?:review|adjustment)\z/', $path) === 1
             || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval)\z/', $path) === 1
             || preg_match('/\Aapi\/noncash-claims\/[1-9][0-9]*\/clear\z/', $path) === 1
-            || preg_match('/\Aapi\/late-receipt-reviews\/[1-9][0-9]*\/decide\z/', $path) === 1
+            || preg_match('/\Aapi\/late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-cash)\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/bank-statements\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/bank-statements\/[1-9][0-9]*\/(?:fees|matches)\z/', $path) === 1;
         abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST' && $allowed, 403);
