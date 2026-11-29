@@ -502,21 +502,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow)['registry_created']);
             $this->assertFalse($receiptWriter->collect($actor, (int) $subscriber->id, '0.04', $receiptUuid, $postingNow, invoiceId: (int) $invoice['invoice']->id)['registry_created']);
             $this->assertSame('0.04', $invoice['invoice']->fresh()->amount_paid);
-            // The posting identity has UPDATE permission for live projections,
-            // but must not be able to change original money or source dates.
+            // Original financial values are denied by column grants before
+            // triggers run. Permitted projection columns still require evidence.
             foreach ([
-                ['invoices', (int) $invoice['invoice']->id, ['total_amount' => '0.11'], 'Registered financial document is immutable'],
-                ['invoices', (int) $invoice['invoice']->id, ['bill_date' => '2026-11-24'], 'Registered financial document is immutable'],
-                ['payments', (int) $receiptId, ['amount' => '0.05'], 'Registered financial document is immutable'],
-                ['payments', (int) $receiptId, ['payment_date' => '2026-11-24'], 'Registered financial document is immutable'],
-                ['invoices', (int) $invoice['invoice']->id, ['amount_paid' => '0.05'], 'Registered invoice projection requires financial evidence'],
-            ] as [$table, $sourceId, $change, $message]) {
+                ['invoices', (int) $invoice['invoice']->id, ['total_amount' => '0.11'], 1143, 'UPDATE command denied'],
+                ['invoices', (int) $invoice['invoice']->id, ['bill_date' => '2026-11-24'], 1143, 'UPDATE command denied'],
+                ['payments', (int) $receiptId, ['amount' => '0.05'], 1143, 'UPDATE command denied'],
+                ['payments', (int) $receiptId, ['payment_date' => '2026-11-24'], 1143, 'UPDATE command denied'],
+                ['invoices', (int) $invoice['invoice']->id, ['amount_paid' => '0.05'], 1644, 'Registered invoice projection requires financial evidence'],
+            ] as [$table, $sourceId, $change, $expectedCode, $message]) {
                 $before = DB::table($table)->where('id', $sourceId)->sole();
                 try {
                     DB::table($table)->where('id', $sourceId)->update($change);
                     $this->fail('Registered financial values mutated: '.$table);
                 } catch (QueryException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame($expectedCode, (int) $error->errorInfo[1]);
                     $this->assertStringContainsString($message, $error->getMessage());
                 }
                 $this->assertEquals($before, DB::table($table)->where('id', $sourceId)->sole());
