@@ -93,7 +93,8 @@ final class FinancialWriteGate
         foreach (['transactions', 'treasury_postings', 'treasury_accounts', 'invoices', 'payments',
             'payment_refunds', 'payment_account_transfers', 'treasury_transfers', 'treasury_transfer_receipts',
             'cash_session_fundings', 'cash_handovers', 'treasury_bank_fees', 'treasury_cash_adjustments',
-            'treasury_held_cash_credits'] as $table) {
+            'treasury_held_cash_credits', 'treasury_held_cash_liabilities',
+            'treasury_bank_collections', 'treasury_late_cash_receipts'] as $table) {
             $row = DB::table($table)->selectRaw('COUNT(*) AS row_count, MAX(id) AS max_id')->first();
             $result[$table] = ['count' => $this->counter($row->row_count),
                 'max' => $row->max_id === null ? 0 : $this->counter($row->max_id)];
@@ -157,6 +158,8 @@ final class FinancialWriteGate
                         'cash_handovers' => 'cash_handover_id',
                         'treasury_bank_fees' => 'treasury_bank_fee_id',
                         'treasury_cash_adjustments' => 'treasury_cash_adjustment_id',
+                        'treasury_bank_collections' => 'treasury_bank_collection_id',
+                        'treasury_late_cash_receipts' => 'treasury_late_cash_receipt_id',
                     ] as $documentTable => $column) {
                         if ($posting->{$column} === null) continue;
                         $documentId = $this->counter($posting->{$column});
@@ -166,6 +169,27 @@ final class FinancialWriteGate
                             throw new DomainException('financial_gate_source_write_mismatch');
                         }
                         $expected[$documentTable][$documentId] = true;
+                    }
+                    // A confirmed unattributed surplus creates a liability
+                    // in the same operation. Cash alone is not the complete
+                    // effect, and an earlier lot cannot satisfy this check.
+                    if ($posting->treasury_cash_adjustment_id !== null) {
+                        $adjustment = DB::table('treasury_cash_adjustments')
+                            ->where('id', $posting->treasury_cash_adjustment_id)->lockForUpdate()->sole();
+                        if ($adjustment->classification === 'unattributed_cash_held') {
+                            $lot = DB::table('treasury_held_cash_liabilities')
+                                ->where('treasury_cash_adjustment_id', $adjustment->id)->lockForUpdate()->first();
+                            $lotTable = 'treasury_held_cash_liabilities';
+                            if (! $lot || $this->counter($lot->id) <= $before[$lotTable]['max']
+                                || isset($expected[$lotTable][$lot->id])
+                                || (string) $lot->treasury_posting_id !== (string) $posting->id
+                                || $lot->operation_uuid !== $uuid
+                                || (string) $lot->amount_minor !== (string) $event->amount_minor
+                                || ! hash_equals($event->source_hash, $lot->source_hash)) {
+                                throw new DomainException('financial_gate_source_write_mismatch');
+                            }
+                            $expected[$lotTable][$lot->id] = true;
+                        }
                     }
                 }
                 if ($table === 'transactions') {

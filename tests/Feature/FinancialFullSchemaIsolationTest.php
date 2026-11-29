@@ -844,6 +844,44 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'operation_uuid' => '10000006-1111-4111-8111-111111111111'];
             $treasuryHttp($adjustmentPath, array_diff_key($adjustmentPayload, ['operation_uuid' => true]),
                 $treasuryReceiverToken)->assertUnprocessable();
+            // A registered cash surplus without its matching liability
+            // must roll back, even when the count and review already exist.
+            $missingLotUuid = '10000018-1111-4111-8111-111111111111';
+            $reviewId = DB::table('treasury_cash_count_reviews')->where('treasury_cash_count_id', $countId)->value('id');
+            $before = DB::table('treasury_postings')->count();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function (array $context) use ($countId, $reviewId, $toId, $receiver, $missingLotUuid, $postingNow): void {
+                        $id = DB::table('treasury_cash_adjustments')->insertGetId([
+                            'treasury_account_id' => $toId, 'treasury_cash_count_id' => $countId,
+                            'treasury_cash_count_review_id' => $reviewId, 'amount_minor' => 500,
+                            'classification' => 'unattributed_cash_held', 'reference' => 'QA-MISSING-LOT',
+                            'reason' => 'Synthetic missing liability probe', 'evidence' => 'Synthetic physical count evidence',
+                            'approved_by' => $receiver->id, 'adjusted_on' => $context['effective_on'],
+                            'created_at' => now(), 'updated_at' => now(),
+                        ]);
+                        $postingId = DB::table('treasury_postings')->insertGetId([
+                            'treasury_account_id' => $toId, 'treasury_cash_adjustment_id' => $id,
+                            'kind' => 'cash_count_adjustment', 'amount_minor' => 500,
+                            'effective_on' => $context['effective_on'], 'evidence_reference' => 'QA-MISSING-LOT',
+                            'posted_by' => $receiver->id, 'created_at' => now(), 'updated_at' => now(),
+                        ]);
+                        $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)->record(
+                            $context, $missingLotUuid, [[
+                                'source_type' => 'treasury_posting', 'source_id' => (string) $postingId,
+                                'leg' => 'treasury', 'amount_minor' => 500, 'currency' => 'YER',
+                                'source_hash' => str_repeat('a', 64),
+                            ]], $postingNow));
+                    });
+                $this->fail('Cash surplus committed without a liability.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseMissing('treasury_cash_adjustments', ['reference' => 'QA-MISSING-LOT']);
+            $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $missingLotUuid]);
+            $this->assertDatabaseCount('treasury_postings', $before);
+            $this->assertDatabaseCount('treasury_held_cash_liabilities', 0);
+            $this->assertSame(0, DB::transactionLevel());
             $adjusted = $treasuryHttp($adjustmentPath, $adjustmentPayload, $treasuryReceiverToken)->assertOk()->json();
             $lotId = (int) $adjusted['held_liability_id'];
             $this->assertGreaterThan(0, $lotId);
