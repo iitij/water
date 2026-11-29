@@ -1608,6 +1608,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 // physical recovery. The loss classification must not debit
                 // cash again or create an employee/subscriber receivable.
                 app('auth')->forgetGuards();
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-30T21:30:00Z'));
                 $lossAccount = array_replace($bank, ['code' => 'QA-JAN-LOSS-CASH',
                     'name' => 'Synthetic January loss cash account', 'channel' => 'cash',
                     'opening_amount' => '10.00', 'opening_reference' => 'QA-JAN-LOSS-OPEN',
@@ -1619,6 +1620,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'operation_uuid' => '71000000-0000-4000-8000-000000000002'];
                 $lossSessionId = $this->postJson('/api/treasury/accounts/'.$lossAccountId.'/fund-collector',
                     $lossFunding, $requestHeaders)->assertOk()->json('cash_session.id');
+                $this->assertDatabaseHas('cash_session_fundings', ['cash_session_id' => $lossSessionId, 'issued_on' => '2027-01-31']);
+                $this->assertDatabaseHas('cash_sessions', ['id' => $lossSessionId, 'session_date' => '2027-01-31']);
                 $lossSessionPath = '/api/cash-sessions/'.$lossSessionId;
                 app('auth')->forgetGuards();
                 $lossCollectorHeaders = ['Authorization' => 'Bearer '.$collectorToken];
@@ -1689,7 +1692,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('cash_sessions', $sessionsBeforeOpening);
                 $newSessionId = $this->postJson('/api/cash-sessions', ['opening_amount' => '0.00'], $lossCollectorHeaders)
                     ->assertCreated()->json('cash_session.id');
-                $this->assertDatabaseHas('cash_sessions', ['id' => $newSessionId, 'user_id' => $collector->id, 'state' => 'open']);
+                $this->assertDatabaseHas('cash_sessions', ['id' => $newSessionId, 'user_id' => $collector->id, 'state' => 'open', 'session_date' => '2027-01-31']);
                 $this->assertDatabaseHas('audit_events', ['event' => 'cash_session.opened', 'entity_id' => (string) $newSessionId,
                     'actor_user_id' => $collector->id]);
                 $this->postJson('/api/cash-sessions', [], $lossCollectorHeaders)

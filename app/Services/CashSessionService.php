@@ -57,7 +57,7 @@ class CashSessionService
                         throw new \DomainException('cash_session_write_protection_missing');
                     }
                     // Also cover the stored session calendar (legacy UTC dates).
-                    $origin = $session?->session_date->toDateString() ?? now()->toDateString();
+                    $origin = $session?->session_date->toDateString() ?? $date;
                     $periods = DB::table('financial_periods')->where('scope_key', 'water')
                         ->where('start_on', '<=', $origin)->where('next_on', '>', $origin)
                         ->lockForUpdate()->get();
@@ -90,7 +90,7 @@ class CashSessionService
                     abort_unless($current->isAdmin() || $current->can('cash_sessions.manage')
                         || $current->can('Create:Payment') || $current->can('create_payment')
                         || $current->isCollector(), 403);
-                    return $work($current, null);
+                    return $work($current, null, $date);
                 });
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
@@ -121,14 +121,14 @@ class CashSessionService
         if ($openingMinor !== 0) {
             throw ValidationException::withMessages(['opening_amount' => 'الافتتاح بمبلغ موجب يتطلب سند تمويل مثبتاً من الخزينة.']);
         }
-        return $this->lifecycle($user, null, 'open', function (User $user) use ($squareId, $notes): CashSession {
-            $session = $this->createOpenSession($user, 0, $squareId, $notes);
+        return $this->lifecycle($user, null, 'open', function (User $user, ?CashSession $unused, ?string $effectiveOn = null) use ($squareId, $notes): CashSession {
+            $session = $this->createOpenSession($user, 0, $squareId, $notes, $effectiveOn ?? now()->toDateString());
             $this->auditOpening($session, $user);
             return $session->fresh();
         });
     }
 
-    private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes): CashSession
+    private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes, string $effectiveOn): CashSession
     {
         User::query()->lockForUpdate()->findOrFail($user->id);
         if ($this->openSessionFor($user)) {
@@ -139,7 +139,7 @@ class CashSessionService
         $session = CashSession::create([
             'user_id' => $user->id,
             'square_id' => $squareId,
-            'session_date' => now()->toDateString(),
+            'session_date' => $effectiveOn,
             'opening_amount' => Cash::sessionDecimal($openingMinor),
             'settlement_basis' => 'physical_cash',
             'state' => CashSession::STATE_OPEN,
@@ -216,7 +216,7 @@ class CashSessionService
                     && $this->sessionMinor($session, 'opening_amount') === $minor, 409, 'سجل التمويل غير متطابق؛ يلزم التدقيق.');
                 return $session;
             }
-            $today = now()->toDateString();
+            $today = $gatedWriter === null ? now()->toDateString() : FinancialWriteGate::currentContext()['effective_on'];
             if ($account->channel !== 'cash' || $account->opening_on > $today) {
                 throw ValidationException::withMessages(['treasury_account_id' => 'يلزم حساب خزينة نقدية مفتوح.']);
             }
@@ -227,7 +227,7 @@ class CashSessionService
                 || DB::table('late_receipt_reviews')->where('evidence_reference', $reference)->exists(),
                 409, 'مرجع الإثبات مستخدم مسبقاً.');
             app(HeldCashReservation::class)->assertOrdinaryOutflow($accountId, $minor, $today);
-            $session = $this->createOpenSession($collector, $minor, $squareId, $notes);
+            $session = $this->createOpenSession($collector, $minor, $squareId, $notes, $today);
             $funding = [
                 'cash_session_id' => $session->id, 'treasury_account_id' => $accountId,
                 'amount_minor' => $minor, 'reference' => $reference, 'evidence' => $evidence,
