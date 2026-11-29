@@ -1621,6 +1621,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($lossPath.'/loss-approval', [], $requestHeaders)->assertStatus(409);
                 app('auth')->forgetGuards();
                 $this->postJson($lossPath.'/loss-approval', ['amount' => '0.01'], $reviewHeaders)->assertUnprocessable();
+                app('auth')->forgetGuards();
+                $this->postJson($lossPath.'/loss-approval', [])->assertUnauthorized();
+                $this->postJson($lossPath.'/loss-approval', [], $lossCollectorHeaders)->assertForbidden();
+                $this->assertDatabaseCount('treasury_postings', $treasuryBeforeLoss);
+                $this->assertDatabaseCount('transactions', $ledgerBeforeLoss);
+                app('auth')->forgetGuards();
                 $lossDecisionId = $this->postJson($lossPath.'/loss-approval', [], $reviewHeaders)->assertOk()
                     ->assertJsonPath('confirmed_loss_minor', 40)->assertJsonPath('remaining_minor', 0)
                     ->assertJsonPath('receivable_created', false)->assertJsonPath('closure_authorized', false)
