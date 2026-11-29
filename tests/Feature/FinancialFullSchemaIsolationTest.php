@@ -1682,6 +1682,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($lossPath.'/recovery-proposals', array_replace($partial, [
                     'reference' => 'QA-JAN-LOSS-REJECTED-RECOVERY',
                     'operation_uuid' => '71000000-0000-4000-8000-000000000005']), $requestHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $sessionsBeforeOpening = DB::table('cash_sessions')->count();
+                $this->postJson('/api/cash-sessions', ['opening_amount' => '1.00'], $lossCollectorHeaders)
+                    ->assertUnprocessable()->assertJsonValidationErrors('opening_amount');
+                $this->assertDatabaseCount('cash_sessions', $sessionsBeforeOpening);
+                $newSessionId = $this->postJson('/api/cash-sessions', ['opening_amount' => '0.00'], $lossCollectorHeaders)
+                    ->assertCreated()->json('cash_session.id');
+                $this->assertDatabaseHas('cash_sessions', ['id' => $newSessionId, 'user_id' => $collector->id, 'state' => 'open']);
+                $this->assertDatabaseHas('audit_events', ['event' => 'cash_session.opened', 'entity_id' => (string) $newSessionId,
+                    'actor_user_id' => $collector->id]);
+                $this->postJson('/api/cash-sessions', [], $lossCollectorHeaders)
+                    ->assertUnprocessable()->assertJsonValidationErrors('cash_session');
+                $this->assertDatabaseCount('cash_sessions', $sessionsBeforeOpening + 1);
                 $this->assertDatabaseCount('treasury_postings', $treasuryBeforeLoss);
                 $this->assertDatabaseCount('transactions', $ledgerBeforeLoss);
                 $this->assertSame(960, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
