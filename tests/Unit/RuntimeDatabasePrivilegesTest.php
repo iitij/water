@@ -129,6 +129,31 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         }
     }
 
+    public function test_bound_posting_manifest_rejects_unreviewed_table_writes(): void
+    {
+        $service = new RuntimeDatabasePrivileges();
+        $safe = [self::USAGE,
+            "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT ON \x60water_test\x60.\x60treasury_held_cash_payout_cancellations\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE ON \x60water_test\x60.\x60meters\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
+        self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
+        foreach (['squares' => 'UPDATE', 'historical_invoice_corrections' => 'INSERT',
+            'held_cash_release_journal' => 'INSERT', 'settings' => 'UPDATE',
+            'transactions' => 'UPDATE', 'meters' => 'INSERT', 'payments' => 'DELETE',
+            'treasury_held_cash_payout_cancellations' => 'UPDATE'] as $table => $right) {
+            $grant = "GRANT {$right} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            self::assertTrue($service->evaluate('water_test', [...$safe, $grant], true)['accepted']);
+            $result = $service->evaluatePostingWriteManifest('water_test', [...$safe, $grant]);
+            self::assertFalse($result['accepted']);
+            self::assertContains('runtime_manifest_forbidden:'.$table.':'.strtolower($right), $result['issues']);
+        }
+        $broad = "GRANT INSERT ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
+        self::assertContains('runtime_manifest_schema_write',
+            $service->evaluatePostingWriteManifest('water_test', [...$safe, $broad])['issues']);
+    }
+
     public function test_posting_worker_cannot_mutate_authority_or_credentials(): void
     {
         $service = new RuntimeDatabasePrivileges();

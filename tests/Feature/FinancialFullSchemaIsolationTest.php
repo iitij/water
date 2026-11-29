@@ -216,6 +216,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->artisan('financial:database-preflight', ['--append-only' => true])
                     ->assertExitCode($role === 'runtime' ? 0 : 1);
                 if ($role === 'runtime') {
+                    $this->assertTrue($report[$role]['posting_manifest_accepted'], json_encode($report));
+                    $this->assertSame([], $report[$role]['posting_manifest_issues']);
+                    $deny('UPDATE squares SET id = id WHERE 1 = 0');
+                    $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
+                    $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
                         'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings', 'cash_handovers',
