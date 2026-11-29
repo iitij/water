@@ -220,7 +220,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame([], $report[$role]['posting_manifest_issues']);
                     $deny('UPDATE squares SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
-                    foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at'] as $column) {
+                    foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at', 'balance', 'updated_at'] as $column) {
                         $deny("UPDATE meters SET {$column} = {$column} WHERE 1 = 0");
                     }
                     foreach (['id', 'name', 'square_id', 'subscription_start_date'] as $column) {
@@ -580,7 +580,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($surface['observed']);
             $this->assertSame([], $surface['issues']);
             $this->assertContains(['table' => 'document_sequences', 'right' => 'UPDATE', 'columns' => ['kind', 'last_number']], $surface['writes']);
-            $this->assertContains(['table' => 'meters', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
+            $this->assertNotContains('meters', array_column($surface['writes'], 'table'));
             $this->assertContains(['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']], $surface['writes']);
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
@@ -599,8 +599,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
             }
-            // Cache columns are writable by the runtime, but their final
-            // values must be exact projections of the matching ledger scope.
+            // Subscriber cache still has direct grants; the meter projection
+            // now has no direct UPDATE grant. Both must remain unchanged.
             $cacheSubscriberId = (int) $subscriber->id;
             $cacheMeterId = (int) $invoice['invoice']->meter_id;
             foreach (['subscribers' => $cacheSubscriberId, 'meters' => $cacheMeterId] as $cacheTable => $cacheId) {
@@ -610,11 +610,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         fn () => DB::table($cacheTable)->where('id', $cacheId)->update(['balance' => '999.99']));
                     $this->fail('Unsupported balance projection committed.');
                 } catch (DomainException $error) {
+                    $this->assertSame('subscribers', $cacheTable);
                     $this->assertSame('financial_gate_balance_projection_mismatch', $error->getMessage());
+                } catch (QueryException $error) {
+                    $this->assertSame('meters', $cacheTable);
+                    $this->assertContains((int) $error->errorInfo[1], [1142, 1143]);
                 }
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($cacheBefore, DB::table($cacheTable)->where('id', $cacheId)->sole());
             }
+            $beforeRoutine = DB::table('meters')->where('id', $cacheMeterId)->sole();
+            try {
+                DB::statement('CALL financial_refresh_meter_balance(?, ?)', [$cacheMeterId, 0]);
+                $this->fail('Meter refresh accepted a missing accounting period.');
+            } catch (QueryException $error) {
+                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                $this->assertStringContainsString('Meter projection period is not open', $error->getMessage());
+            }
+            $this->assertEquals($beforeRoutine, DB::table('meters')->where('id', $cacheMeterId)->sole());
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);

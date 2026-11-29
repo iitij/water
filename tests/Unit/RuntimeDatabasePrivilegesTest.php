@@ -157,7 +157,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT INSERT, UPDATE (\x60amount_paid\x60, \x60status\x60, \x60voided_at\x60, \x60void_reason\x60, \x60voided_by\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60invoices\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60voided_at\x60, \x60void_reason\x60, \x60voided_by\x60, \x60voided_via\x60, \x60void_requested_at\x60, \x60void_requested_by\x60, \x60void_request_reason\x60, \x60void_decision_notes\x60, \x60void_decided_by\x60, \x60void_decided_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60treasury_held_cash_payout_cancellations\x60 TO 'runtime'@'localhost'",
-            "GRANT UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60meters\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_meter_balance\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60kind\x60, \x60last_number\x60) ON \x60water_test\x60.\x60document_sequences\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60settlement_basis\x60, \x60expected_amount\x60, \x60counted_amount\x60, \x60variance_amount\x60, \x60state\x60, \x60closed_at\x60, \x60closing_notes\x60, \x60approved_at\x60, \x60approved_by\x60, \x60approval_notes\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60cash_sessions\x60 TO 'runtime'@'localhost'",
@@ -182,6 +182,8 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             $badColumn = "GRANT UPDATE (\x60id\x60) ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             self::assertFalse($service->evaluatePostingWriteManifest('water_test', [...$safe, $badColumn])['accepted']);
         }
+        $directMeter = "GRANT UPDATE (\x60balance\x60) ON \x60water_test\x60.\x60meters\x60 TO 'runtime'@'localhost'";
+        self::assertFalse($service->evaluatePostingWriteManifest('water_test', [...$safe, $directMeter])['accepted']);
         $broad = "GRANT INSERT ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
         self::assertContains('runtime_manifest_schema_write',
             $service->evaluatePostingWriteManifest('water_test', [...$safe, $broad])['issues']);

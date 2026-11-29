@@ -294,7 +294,6 @@ final class RuntimeDatabasePrivileges
                 trim($grant), $activity)) {
                 $allowed = ['devices' => ['last_seen_at', 'updated_at'],
                     'personal_access_tokens' => ['last_used_at', 'updated_at'],
-                    'meters' => ['balance', 'updated_at'],
                     'subscribers' => ['balance', 'updated_at'],
                     'document_sequences' => ['kind', 'last_number'],
                     'cash_sessions' => ['settlement_basis', 'expected_amount', 'counted_amount',
@@ -317,6 +316,9 @@ final class RuntimeDatabasePrivileges
                     continue;
                 }
                 $issues[] = 'runtime_activity_columns_forbidden';
+                continue;
+            }
+            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_refresh_meter_balance\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                 continue;
             }
             if (is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_read_trigger_metadata\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {

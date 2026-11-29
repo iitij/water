@@ -300,6 +300,10 @@ class TransactionService
             FinancialAmount::METER_BALANCE_MAX
         );
         
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            app(FinancialMeterBalanceRoutine::class)->refresh($meter, $totalBalance);
+            return;
+        }
         if (! $meter->updateQuietly(['balance' => $totalBalance])) {
             throw new \RuntimeException('Meter balance cache was not persisted.');
         }
