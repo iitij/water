@@ -30,6 +30,40 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         self::assertSame([], $bad['writes']);
     }
 
+    public function test_operation_families_cover_the_entire_current_mysql_posting_manifest(): void
+    {
+        $service = new RuntimeDatabasePrivileges();
+        $workflow = file_get_contents(__DIR__.'/../../.github/workflows/financial-full-schema-isolation.yml');
+        preg_match_all("/^\s+GRANT (INSERT(?:, UPDATE \([^)]+\))?|UPDATE \([^)]+\)) ON water_test\.([a-z_]+) TO 'water_full_runtime'@'%';$/m", $workflow, $matches, PREG_SET_ORDER);
+        self::assertNotEmpty($matches);
+        $grants = [self::USAGE];
+        foreach ($matches as $match) {
+            $rights = preg_replace_callback('/\(([^)]+)\)/', static fn ($m) => '('.
+                implode(', ', array_map(static fn ($c) => chr(96).trim($c).chr(96), explode(',', $m[1]))).')', $match[1]);
+            $grants[] = "GRANT {$rights} ON \x60water_test\x60.\x60{$match[2]}\x60 TO 'runtime'@'localhost'";
+        }
+        self::assertTrue($service->evaluatePostingWriteManifest('water_test', $grants)['accepted']);
+        $surface = $service->directDmlSurface('water_test', $grants);
+        $report = \App\Services\FinancialPostingSurface::classify($surface);
+        self::assertTrue($report['observed']);
+        self::assertSame([], $report['unclassified']);
+        self::assertSame(count($surface['writes']), $report['financial_direct_rights'] + count($report['activity_rights']));
+        self::assertFalse($report['no_direct_financial_dml']);
+        $mapped = \App\Services\FinancialPostingSurface::insertTables();
+        self::assertSame(count($mapped), count(array_unique($mapped)));
+        $actual = array_column(array_filter($surface['writes'], static fn ($w) => $w['right'] === 'INSERT'), 'table');
+        sort($actual);
+        sort($mapped);
+        self::assertSame($mapped, $actual);
+        self::assertFalse(\App\Services\FinancialPostingSurface::classify(['observed' => false, 'writes' => [], 'issues' => []])['no_direct_financial_dml']);
+        self::assertFalse(\App\Services\FinancialPostingSurface::classify(['observed' => true, 'writes' => [
+            ['table' => 'future_table', 'right' => 'INSERT', 'columns' => ['*']],
+        ], 'issues' => []])['no_direct_financial_dml']);
+        self::assertTrue(\App\Services\FinancialPostingSurface::classify(['observed' => true, 'writes' => [
+            ['table' => 'devices', 'right' => 'UPDATE', 'columns' => ['last_seen_at']],
+        ], 'issues' => []])['no_direct_financial_dml']);
+    }
+
     public function test_active_or_unverifiable_session_roles_are_not_accepted(): void
     {
         $service = new RuntimeDatabasePrivileges();

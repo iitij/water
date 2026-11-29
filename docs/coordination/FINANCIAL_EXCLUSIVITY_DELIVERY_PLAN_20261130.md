@@ -1,0 +1,37 @@
+# Financial exclusivity — bounded delivery plan (2026-11-30)
+
+Status: approved direction; implementation and independent acceptance remain open.
+Stable reference: e49efc3534a368ae59f55d5095c150149264d2b0 (all three workflows successful: 46322986986, 46322986904, 46322986919).
+PR #202. Continue existing Laravel services and prospective financial logic. Synthetic historical data and opening balances are not a remediation project.
+
+## Fixed scope and inventory
+
+The full-schema QA grant fixture contains 38 INSERT tables and 8 UPDATE tables (including two activity-only tables). There are 44 financial table/right pairs, plus two activity-only UPDATE rights. The executable FinancialPostingSurface maps every current INSERT table exactly once to seven primary operation families:
+
+- billing_receipts_allocations (10): subscribers, readings, invoices, invoice_items, invoice_tariff_lines, payments, payment_allocation_revisions, payment_allocations, payment_refunds, payment_account_transfers.
+- treasury_custody_transfers (8): treasury_accounts, cash_sessions, cash_handovers, custody_shortage_recoveries, cash_session_fundings, treasury_transfers, treasury_transfer_receipts, treasury_postings.
+- cash_count_adjustments (3): treasury_cash_counts, treasury_cash_count_reviews, treasury_cash_adjustments.
+- held_cash (6): treasury_held_cash_liabilities, treasury_held_cash_assignments, treasury_held_cash_payout_authorizations, treasury_held_cash_payout_cancellations, treasury_held_cash_payouts, treasury_held_cash_credits.
+- collection_settlements (4): late_receipt_reviews, treasury_late_cash_receipts, noncash_collection_claims, treasury_bank_collections.
+- bank_reconciliation (4): bank_statements, bank_statement_lines, bank_statement_matches, treasury_bank_fees.
+- registry_audit (3): audit_events, financial_posting_operations, financial_posting_events.
+
+A family is a delivery grouping, not an exclusive list of dependencies. Cross-family registry and allocations participate in the same transaction. The ledger, meter and subscriber projections, and document sequence restrictions from the stable reference are retained.
+
+## Architectural decision
+
+Do not create one definer procedure per remaining table. Use an end-to-end operation boundary: authenticated business actor, explicit operation type and canonical input, one transaction and scope/period lock, source/ledger/allocation/registry invariants, idempotency, rollback, and independent review/close identities. Reuse existing Gated* services, FinancialWriteGate, posting registry and existing HTTP worker boundary. Never expose a generic SQL/CRUD executor or an endpoint that accepts arbitrary tables or statements. Establish deployment isolation of the posting worker from general web, queue and administrative credentials; cover Filament/API/CLI/queue entrypoints or explicitly deny them. Review and close workers remain distinct.
+
+A trusted isolated posting worker is a useful architecture, but is NOT equivalent to strict raw SQL exclusivity against compromise of its database identity. Keep the current raw_sql_exclusivity_verified and closure_authorized false unless actual proof supports them. If a strict database boundary remains required, use operation-level atomic procedures with validated authorization and no standalone financial DML, not table-sized wrappers. Do not treat EXECUTE as authorization. Do not silently relax the strict acceptance criterion. Verify hosting feasibility before committing to a deployment architecture.
+
+## Delivery gates (one consolidated implementation package)
+
+1. Freeze inventory and threat model; classify every live table/right, every mutating routine, and every entrypoint. Resolve unmapped paths before acceptance. This change adds the first executable classification and keeps the maximum grant allowlist aligned.
+2. Implement common operation authorization and transport, route all seven operation families through it, retain independent review/close roles. Eliminate direct financial writes from untrusted processes; for strict raw identity exclusivity remove direct rights and verify the actual installed operation routines. Bind authorization to operation, actor, scope, period, payload and replay protection. No schema-wide grants or generic mutation procedure.
+3. Targeted developer tests for changed shared boundaries: unauthorized actor, altered input, direct SQL, replay, rollback, closed/frozen period, role separation, concurrent posting and close. Record actual results once per package. Do not run unrelated suites manually after each table change.
+4. One acceptance run of full schema MySQL, review isolation and accounting integration (SQLite/MySQL as appropriate), plus entrypoint/worker deployment and performance checks with agreed representative synthetic volume. Require actual evidence; no guessed percentage or elapsed time estimates. Any failure must have a reproducible cause and narrowly scoped correction.
+5. Permanent close: only after all existing strict prerequisites pass. Verify continuity of consecutive closes, immutable snapshots, failed operation rollback and late documents. Then continue hosting deployment and production acceptance.
+
+## Stop rule
+
+No extra historical corrections, speculative hardening, new business features or perpetual diagnostics during this package. A new finding is in scope only if it breaks one of the frozen acceptance criteria. After the package passes, stop this phase and move to production preparation. If strict exclusivity is incompatible with the supported hosting or existing architecture, report that specific blocker and alternatives rather than claiming completion or adding isolated table wrappers indefinitely.

@@ -123,18 +123,7 @@ final class RuntimeDatabasePrivileges
     public function evaluatePostingWriteManifest(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
-        $insertOnly = ['readings', 'subscribers', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoices', 'payments', 'invoice_items', 'invoice_tariff_lines',
-            'payment_allocation_revisions', 'payment_allocations', 'audit_events',
-            'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
-            'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
-            'treasury_cash_count_reviews', 'treasury_cash_adjustments',
-            'treasury_held_cash_liabilities', 'treasury_held_cash_assignments',
-            'treasury_held_cash_payout_authorizations', 'treasury_held_cash_payout_cancellations',
-            'treasury_held_cash_payouts', 'treasury_held_cash_credits',
-            'treasury_late_cash_receipts', 'cash_session_fundings', 'treasury_transfers',
-            'treasury_transfer_receipts', 'treasury_postings', 'bank_statements',
-            'bank_statement_lines', 'bank_statement_matches', 'treasury_bank_fees',
-            'treasury_bank_collections', 'payment_refunds', 'payment_account_transfers'];
+        $insertOnly = FinancialPostingSurface::insertTables();
         foreach ($grants as $grant) {
             if (! is_string($grant) || ! preg_match('/\\AGRANT ([A-Z ,]+) ON (\\S+) TO /', trim($grant), $parts)) continue;
             $writes = array_intersect(array_map('trim', explode(',', $parts[1])), ['INSERT', 'UPDATE', 'DELETE']);
