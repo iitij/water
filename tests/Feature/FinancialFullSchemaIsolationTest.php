@@ -1728,7 +1728,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             // Separate synthetic January account: no change to already closed
             // November/December source documents or snapshot assertions.
             $reversalNow = new DateTimeImmutable('2027-01-31T15:00:00Z');
-            $this->travelTo(\Carbon\Carbon::instance($reversalNow));
+            // Create both accounts before the earliest synthetic collection
+            // at Aden midnight. The cutoff replay must reject entries before
+            // actual subscriber birth, even in an otherwise valid period.
+            $this->travelTo(\Carbon\Carbon::parse('2027-01-30T12:00:00Z'));
             $db->setDefaultConnection($admin);
             $reversalSubscriber = \App\Models\Subscriber::create([
                 'name' => 'Synthetic January reversal account', 'square_id' => $subscriber->square_id, 'status' => 'active']);
@@ -1743,6 +1746,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
             \App\Models\Setting::set('void_approval_threshold', '0.04');
             $reviewToken = \App\Models\User::findOrFail($receiver->id)->createToken('qa-reversal-review')->plainTextToken;
+            $this->travelTo(\Carbon\Carbon::instance($reversalNow));
             $use('runtime');
             config(['database.financial_http_write_worker' => true]);
             app('auth')->forgetGuards();
