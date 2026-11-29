@@ -134,7 +134,8 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         $service = new RuntimeDatabasePrivileges();
         $safe = [self::USAGE,
             "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
-            "GRANT INSERT, UPDATE ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE (\x60amount_paid\x60, \x60status\x60, \x60voided_at\x60, \x60void_reason\x60, \x60voided_by\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60invoices\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE (\x60voided_at\x60, \x60void_reason\x60, \x60voided_by\x60, \x60voided_via\x60, \x60void_requested_at\x60, \x60void_requested_by\x60, \x60void_request_reason\x60, \x60void_decision_notes\x60, \x60void_decided_by\x60, \x60void_decided_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60treasury_held_cash_payout_cancellations\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60meters\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
@@ -154,7 +155,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             self::assertFalse($result['accepted']);
             self::assertContains('runtime_manifest_forbidden:'.$table.':'.strtolower($right), $result['issues']);
         }
-        foreach (['meters', 'subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews'] as $table) {
+        foreach (['meters', 'subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews', 'invoices', 'payments'] as $table) {
             $broadUpdate = "GRANT UPDATE ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             self::assertContains('runtime_manifest_forbidden:'.$table.':update',
                 $service->evaluatePostingWriteManifest('water_test', [...$safe, $broadUpdate])['issues']);

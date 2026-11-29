@@ -237,6 +237,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                     $deny('UPDATE noncash_collection_claims SET amount_minor = amount_minor WHERE 1 = 0');
                     $deny('UPDATE late_receipt_reviews SET amount = amount WHERE 1 = 0');
+                    foreach (['invoices' => ['id', 'subscriber_id', 'meter_id', 'bill_number', 'bill_date', 'billing_period_start', 'billing_period_end', 'total_amount', 'consumption_fee', 'notes', 'retired_meter_id', 'deleted_at'],
+                        'payments' => ['id', 'subscriber_id', 'meter_id', 'invoice_id', 'user_id', 'receipt_number', 'amount', 'payment_date', 'payment_method', 'reference_number', 'sync_uuid', 'cash_session_id', 'notes', 'retired_meter_id', 'deleted_at']] as $documentTable => $immutableColumns) {
+                        foreach ($immutableColumns as $column) {
+                            $deny("UPDATE {$documentTable} SET {$column} = {$column} WHERE 1 = 0");
+                        }
+                    }
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
