@@ -140,6 +140,8 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT INSERT, UPDATE (\x60balance\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60kind\x60, \x60last_number\x60) ON \x60water_test\x60.\x60document_sequences\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60settlement_basis\x60, \x60expected_amount\x60, \x60counted_amount\x60, \x60variance_amount\x60, \x60state\x60, \x60closed_at\x60, \x60closing_notes\x60, \x60approved_at\x60, \x60approved_by\x60, \x60approval_notes\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60cash_sessions\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60, \x60decided_by\x60, \x60decision_evidence\x60, \x60decided_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60noncash_collection_claims\x60 TO 'runtime'@'localhost'",
+            "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60, \x60decided_by\x60, \x60decided_at\x60, \x60settlement_method\x60, \x60evidence_reference\x60, \x60bank_clearance_reference\x60, \x60evidence\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60late_receipt_reviews\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
         foreach (['squares' => 'UPDATE', 'historical_invoice_corrections' => 'INSERT',
@@ -152,7 +154,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             self::assertFalse($result['accepted']);
             self::assertContains('runtime_manifest_forbidden:'.$table.':'.strtolower($right), $result['issues']);
         }
-        foreach (['meters', 'subscribers', 'document_sequences', 'cash_sessions'] as $table) {
+        foreach (['meters', 'subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews'] as $table) {
             $broadUpdate = "GRANT UPDATE ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             self::assertContains('runtime_manifest_forbidden:'.$table.':update',
                 $service->evaluatePostingWriteManifest('water_test', [...$safe, $broadUpdate])['issues']);

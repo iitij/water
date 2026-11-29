@@ -76,9 +76,8 @@ final class RuntimeDatabasePrivileges
     public function evaluatePostingWriteManifest(string $database, array $grants): array
     {
         $issues = $this->evaluate($database, $grants, true)['issues'];
-        $insertUpdate = ['readings', 'invoices',
-            'payments', 'late_receipt_reviews', 'noncash_collection_claims'];
-        $insertOnly = ['subscribers', 'document_sequences', 'cash_sessions', 'invoice_items', 'invoice_tariff_lines', 'transactions',
+        $insertUpdate = ['readings', 'invoices', 'payments'];
+        $insertOnly = ['subscribers', 'document_sequences', 'cash_sessions', 'late_receipt_reviews', 'noncash_collection_claims', 'invoice_items', 'invoice_tariff_lines', 'transactions',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events',
             'financial_posting_operations', 'financial_posting_events', 'treasury_accounts',
             'cash_handovers', 'custody_shortage_recoveries', 'treasury_cash_counts',
@@ -255,12 +254,15 @@ final class RuntimeDatabasePrivileges
                     'document_sequences' => ['kind', 'last_number'],
                     'cash_sessions' => ['settlement_basis', 'expected_amount', 'counted_amount',
                         'variance_amount', 'state', 'closed_at', 'closing_notes', 'approved_at',
-                        'approved_by', 'approval_notes', 'updated_at']];
+                        'approved_by', 'approval_notes', 'updated_at'],
+                    'noncash_collection_claims' => ['status', 'payment_id', 'decided_by', 'decision_evidence', 'decided_at', 'updated_at'],
+                    'late_receipt_reviews' => ['status', 'payment_id', 'decided_by', 'decided_at', 'settlement_method',
+                        'evidence_reference', 'bank_clearance_reference', 'evidence', 'updated_at']];
                 $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[2]));
                 $table = $activity[3];
                 $insert = $activity[1] !== '';
                 if (isset($allowed[$table]) && array_diff($columns, $allowed[$table]) === []
-                    && (! $insert || in_array($table, ['subscribers', 'document_sequences', 'cash_sessions'], true))) {
+                    && (! $insert || in_array($table, ['subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews'], true))) {
                     $hasDml = true;
                     continue;
                 }
