@@ -34,6 +34,8 @@ return [
     'financial_front_read_identity' => env('FINANCIAL_FRONT_READ_IDENTITY'),
     'financial_http_write_worker' => env('FINANCIAL_HTTP_WRITE_WORKER', false),
     // Only the separate bank import process may receive executor credentials.
+    'financial_refund_verifier_worker' => env('FINANCIAL_REFUND_VERIFIER_WORKER', false),
+    'financial_refund_verifier_identity' => env('FINANCIAL_REFUND_VERIFIER_IDENTITY'),
     'financial_bank_import_worker' => env('FINANCIAL_BANK_IMPORT_WORKER', false),
     'financial_bank_authorizer_identity' => env('FINANCIAL_BANK_AUTHORIZER_IDENTITY'),
     'financial_bank_executor_identity' => env('FINANCIAL_BANK_EXECUTOR_IDENTITY'),
