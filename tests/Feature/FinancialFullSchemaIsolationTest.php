@@ -2543,6 +2543,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
                 $this->assertDatabaseCount('financial_posting_operations', 23);
                 $this->assertDatabaseCount('financial_posting_events', 26);
+                $voidProof = \App\Models\AuditEvent::query()->where('event', 'payment.voided')
+                    ->where('entity_type', \App\Models\Payment::class)->where('entity_id', (string) $reversalPayment->id)->sole();
+                $actualVoid = $reversalPayment->fresh();
+                $this->assertSame('approval', $voidProof->source);
+                $this->assertSame((int) $actualVoid->voided_by, (int) $voidProof->actor_user_id);
+                $this->assertSame($actualVoid->void_reason, $voidProof->after['void_reason']);
+                $this->assertSame($actualVoid->receipt_number, $voidProof->before['receipt_number']);
                 $this->assertSame(-10, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
 
                 app('auth')->forgetGuards();
