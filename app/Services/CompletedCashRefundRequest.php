@@ -39,6 +39,7 @@ final class CompletedCashRefundRequest
     public static function requireSignedNewSettlement(): void
     {
         if (app()->environment('testing')
+            && ! FinancialCashControlRoutine::enabled()
             && config('financial_candidate.qa_legacy_unsigned_refund_fixture') === true
             && ((DB::getDriverName() === 'sqlite' && DB::getDatabaseName() === ':memory:')
                 || (DB::getDriverName() === 'mysql' && DB::getDatabaseName() === 'water_test'))) {
@@ -1182,9 +1183,18 @@ final class CompletedCashRefundRequest
             'source_binding_sha256' => $plan['source_binding_sha256'],
             'approved_on' => $context['effective_on'], 'confirmation' => $confirmation,
             'financial_posting_created' => $plan['posting_required_minor'] > 0];
-        $group = $this->recordDocument(self::BATCH_APPROVED, [
-            'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
-            'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
+        if (FinancialCashControlRoutine::enabled()) {
+            $group = app(FinancialReceiptCorrectionRoutine::class)->approveSignedRefundBatch(
+                $accountId, $countId, (int) $reviewer->id, $ids, $binding, $confirmation);
+            if ($this->proposalHash($group->after) !== $this->proposalHash($proof)) {
+                throw new DomainException('completed_refund_batch_conflict');
+            }
+            FinancialWriteGate::recordRefundDocument($group);
+        } else {
+            $group = $this->recordDocument(self::BATCH_APPROVED, [
+                'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
+                'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
+        }
         foreach (array_keys($ids) as $uuid) {
             $request = $this->find($uuid, true);
             if ($this->verifiedResolution($request, $this->decision($request))?->id !== $group->id) {
