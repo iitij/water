@@ -38,6 +38,7 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
                 $this->assertSame(1142, (int) ($error->errorInfo[1] ?? 0));
             }
         };
+        $deny($runtime, 'INSERT INTO subscribers (id) VALUES (1)');
         foreach ([$runtime, $review] as $pdo) {
             $deny($pdo, 'UPDATE financial_scopes SET fence_epoch = 1 WHERE id = 1');
             $deny($pdo, "UPDATE financial_periods SET state = 'FROZEN' WHERE id = 1");

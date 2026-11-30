@@ -98,7 +98,6 @@ jobs:
           CREATE USER 'water_runtime'@'%' IDENTIFIED BY 'disposable_runtime_qa';
           CREATE USER 'water_review'@'%' IDENTIFIED BY 'disposable_review_qa';
           GRANT SELECT, LOCK TABLES ON reviewqa.* TO 'water_runtime'@'%';
-          GRANT INSERT ON reviewqa.subscribers TO 'water_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE reviewqa.financial_read_trigger_metadata TO 'water_runtime'@'%';
           GRANT SELECT, LOCK TABLES ON reviewqa.* TO 'water_review'@'%';
           GRANT INSERT ON reviewqa.financial_carry_terms TO 'water_review'@'%';

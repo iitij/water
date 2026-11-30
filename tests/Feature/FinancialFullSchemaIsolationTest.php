@@ -286,33 +286,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $deny('INSERT INTO financial_posting_operations (operation_uuid) SELECT operation_uuid FROM financial_posting_operations WHERE 1 = 0');
             $deny('UPDATE subscribers SET balance = balance WHERE 1 = 0');
             $deny('INSERT INTO subscribers (id) SELECT id FROM subscribers WHERE 1 = 0');
-            $birthBefore = DB::table('subscribers')->orderBy('id')->get()->all();
-            DB::beginTransaction();
             try {
-                foreach ([0, (int) $actor->id] as $birthActor) {
-                    $statement = DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?)');
-                    try {
-                        $statement->execute([$birthActor, $subscriber->square_id, 'QA isolated subscriber birth',
-                            null, null, 'active', null]);
-                        if ($birthActor === 0) $this->fail('Subscriber birth accepted missing actor.');
-                        $birthId = (int) $statement->fetchColumn();
-                    } catch (\PDOException $error) {
-                        if ($birthActor !== 0) throw $error;
-                        $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    } finally {
-                        $statement->closeCursor();
-                    }
-                }
-                $birth = \App\Models\Subscriber::query()->findOrFail($birthId);
-                $this->assertSame('0.00', (string) $birth->balance);
-                $this->assertSame((int) $subscriber->square_id, (int) $birth->square_id);
-                $this->assertSame('QA isolated subscriber birth', $birth->name);
-                $this->assertNotNull($birth->created_at);
-                $this->assertFalse($birth->transactions()->exists());
-            } finally {
-                DB::rollBack();
+                DB::statement('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?)',
+                    [$actor->id, $subscriber->square_id, 'QA denied front birth', null, null, 'active', null]);
+                $this->fail('Front identity gained subscriber birth procedure access.');
+            } catch (QueryException $error) {
+                $this->assertSame(1370, (int) $error->errorInfo[1]);
             }
-            $this->assertEquals($birthBefore, DB::table('subscribers')->orderBy('id')->get()->all());
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     fn () => $this->fail('Front-read identity reached financial mutation callback.'));
@@ -331,6 +311,33 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         ->assertExitCode($role === 'runtime' ? 0 : 1);
                 }
                 if ($role === 'runtime') {
+                    $birthBefore = DB::table('subscribers')->orderBy('id')->get()->all();
+                    DB::beginTransaction();
+                    try {
+                        foreach ([0, (int) $actor->id] as $birthActor) {
+                            $statement = DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?)');
+                            try {
+                                $statement->execute([$birthActor, $subscriber->square_id, 'QA isolated subscriber birth',
+                                    null, null, 'active', null]);
+                                if ($birthActor === 0) $this->fail('Subscriber birth accepted missing actor.');
+                                $birthId = (int) $statement->fetchColumn();
+                            } catch (\PDOException $error) {
+                                if ($birthActor !== 0) throw $error;
+                                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                            } finally {
+                                $statement->closeCursor();
+                            }
+                        }
+                        $birth = \App\Models\Subscriber::query()->findOrFail($birthId);
+                        $this->assertSame('0.00', (string) $birth->balance);
+                        $this->assertSame((int) $subscriber->square_id, (int) $birth->square_id);
+                        $this->assertSame('QA isolated subscriber birth', $birth->name);
+                        $this->assertNotNull($birth->created_at);
+                        $this->assertFalse($birth->transactions()->exists());
+                    } finally {
+                        DB::rollBack();
+                    }
+                    $this->assertEquals($birthBefore, DB::table('subscribers')->orderBy('id')->get()->all());
                     $identity = config('database.financial_runtime_identity');
                     try {
                         foreach ([null, 'different_runtime@%'] as $invalidIdentity) {
