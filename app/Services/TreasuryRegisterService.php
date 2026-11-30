@@ -105,7 +105,12 @@ final class TreasuryRegisterService
             abort_if(DB::table('treasury_accounts')->where('opening_reference', $record['opening_reference'])->exists()
                 || DB::table('treasury_postings')->where('evidence_reference', $record['opening_reference'])->exists(),
                 409, 'مرجع الافتتاح مستخدم مسبقاً.');
-            $id = DB::table('treasury_accounts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_treasury_opening_writer_required');
+                $id = app(FinancialTreasuryCustodyRoutine::class)->opening($record, $actor, $gatedWriter);
+            } else {
+                $id = DB::table('treasury_accounts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            }
             $this->requiredAudit('treasury.opened', [
                 'entity_type' => 'treasury_account', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
             ]);

@@ -118,14 +118,19 @@ final class CashHandoverService
             if ($before < 0 || $before > $target || $requested > SignedMinor::subtract($target, $before)) {
                 throw ValidationException::withMessages(['amount' => 'المبلغ يتجاوز النقد المعدود المتبقي للتسليم.']);
             }
-            $handover = CashHandover::create([
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_handover_writer_required');
+                $handover = app(FinancialTreasuryCustodyRoutine::class)->handover($session, $receiver, $requested, $reference, $date, $evidence, $gatedWriter);
+            } else {
+                $handover = CashHandover::create([
                 'cash_session_id' => $session->id,
                 'received_by' => $receiver->id,
                 'amount' => Cash::sessionDecimal($requested),
                 'reference' => $reference,
                 'received_on' => $date,
                 'evidence' => $evidence,
-            ]);
+                ]);
+            }
             if (! $handover->exists || $handover->getKey() === null) {
                 throw new \RuntimeException('Cash handover was not persisted.');
             }

@@ -16,11 +16,7 @@ final class FinancialPostingSurface
             'subscribers',
         ],
         'treasury_custody_transfers' => [
-            'treasury_accounts',
-            'cash_handovers',
             'custody_shortage_recoveries',
-            'treasury_transfers',
-            'treasury_transfer_receipts',
             'treasury_postings',
         ],
         'cash_count_adjustments' => [

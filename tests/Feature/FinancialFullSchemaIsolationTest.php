@@ -377,6 +377,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $deny('UPDATE cash_sessions SET state = state WHERE 1 = 0');
                     $deny('INSERT INTO cash_session_fundings (id) SELECT id FROM cash_session_fundings WHERE 1 = 0');
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
+                    $deny('INSERT INTO treasury_accounts (id) SELECT id FROM treasury_accounts WHERE 1 = 0');
+                    $deny('INSERT INTO treasury_transfers (id) SELECT id FROM treasury_transfers WHERE 1 = 0');
+                    $deny('INSERT INTO treasury_transfer_receipts (id) SELECT id FROM treasury_transfer_receipts WHERE 1 = 0');
+                    $deny('INSERT INTO cash_handovers (id) SELECT id FROM cash_handovers WHERE 1 = 0');
                     $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
                     $deny('INSERT INTO payment_refunds (id) SELECT id FROM payment_refunds WHERE 1 = 0');
                     $deny('INSERT INTO payment_account_transfers (id) SELECT id FROM payment_account_transfers WHERE 1 = 0');
@@ -1124,10 +1128,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             unset($unregistered['id']);
             $unregistered['code'] = 'QA-UNREGISTERED';
             $unregistered['opening_reference'] = 'QA-UNREGISTERED-OPEN';
+            $rawOpening = static function (array $context, array $record) use ($postingNow): int {
+                $statement = DB::connection()->getPdo()->prepare('CALL financial_record_treasury_custody('.implode(',',array_fill(0,13,'?')).')');
+                try {
+                    $statement->execute([$context['period_id'], 'open', $record['opened_by'], null, null, $record['opening_minor'],
+                        $record['code'], $record['name'], $record['channel'], $record['opening_reference'], $record['opening_evidence'],
+                        $record['opening_on'], $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                    return (int) $statement->fetchColumn();
+                } finally {
+                    $statement->closeCursor();
+                }
+            };
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function () use ($unregistered): void {
-                        DB::table('treasury_accounts')->insert($unregistered);
+                    function (array $context) use ($unregistered, $rawOpening): void {
+                        $rawOpening($context, $unregistered);
                         $this->assertDatabaseHas('treasury_accounts', ['code' => 'QA-UNREGISTERED']);
                     });
                 $this->fail('Unregistered treasury source survived gate commit.');
@@ -1147,8 +1162,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'opening_reference' => 'QA-FORGED-OPENING-REF']);
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function (array $context) use ($forgedOpening, $forgedOpeningUuid, $postingNow): void {
-                        $id = DB::table('treasury_accounts')->insertGetId($forgedOpening);
+                    function (array $context) use ($forgedOpening, $forgedOpeningUuid, $postingNow, $rawOpening): void {
+                        $id = $rawOpening($context, $forgedOpening);
                         $leg = app(\App\Services\TreasuryOpeningFundingEvidence::class)
                             ->opening($id, $context['effective_on']);
                         $leg['source_hash'] = str_repeat('a', 64);
@@ -1171,10 +1186,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $combinedUuid = '10000021-1111-4111-8111-111111111111';
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function (array $context) use ($unregistered, $combinedUuid, $postingNow): void {
+                    function (array $context) use ($unregistered, $combinedUuid, $postingNow, $rawOpening): void {
                         $legs = [];
                         foreach (['A', 'B'] as $suffix) {
-                            $id = DB::table('treasury_accounts')->insertGetId(array_replace($unregistered, [
+                            $id = $rawOpening($context, array_replace($unregistered, [
                                 'code' => 'QA-COMBINED-'.$suffix, 'opening_reference' => 'QA-COMBINED-REF-'.$suffix,
                             ]));
                             $legs[] = app(\App\Services\TreasuryOpeningFundingEvidence::class)
@@ -1249,8 +1264,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $unregisteredTransfer['reference'] = 'QA-UNREGISTERED-TRANSFER';
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function () use ($unregisteredTransfer): void {
-                        DB::table('treasury_transfers')->insert($unregisteredTransfer);
+                    function (array $context) use ($unregisteredTransfer, $postingNow): void {
+                        $row = $unregisteredTransfer;
+                        $statement = DB::connection()->getPdo()->prepare('CALL financial_record_treasury_custody('.implode(',',array_fill(0,13,'?')).')');
+                        try {
+                            $statement->execute([$context['period_id'], 'dispatch', $row['dispatched_by'], $row['from_account_id'],
+                                $row['to_account_id'], $row['amount_minor'], null, null, null, $row['reference'], $row['evidence'],
+                                $row['dispatched_on'], $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                        } finally {
+                            $statement->closeCursor();
+                        }
                         $this->assertDatabaseHas('treasury_transfers', ['reference' => 'QA-UNREGISTERED-TRANSFER']);
                     });
                 $this->fail('Unregistered dispatch survived gate commit.');

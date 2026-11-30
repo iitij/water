@@ -91,3 +91,7 @@ All three workflows passed at 4aa68ec. Candidate removes direct INSERT of refund
 ## Cash session and funding checkpoint
 
 All three workflows passed at a3b337e. Candidate removes direct runtime INSERT/UPDATE on cash_sessions and INSERT on cash_session_fundings. Fixed lifecycle procedure derives physical close totals from current receipts, preserves closed counts, checks independent supervisor, and appends funded opening plus matching treasury debit within one savepoint. Parent gate retains liquidity/reservation and registry/audit proofs; raw EXECUTE is not independent authorization. The untracked closure rollback probe now uses the constrained routine. 19 direct INSERT tables and two financial UPDATE tables remain pending CI. No production activation.
+
+## Treasury custody checkpoint
+
+All three workflows passed at 67f7c4a. Candidate removes direct INSERT on treasury_accounts, treasury_transfers, treasury_transfer_receipts and cash_handovers. Fixed routine creates openings, atomic dispatch/receipt pairs and approved counted-cash handover documents; receiver must differ from sender, and receipt amount equals registered dispatch. Existing reservation, audit, registry, exact replay and full gate remain. Direct treasury_postings INSERT is still required by other posting families; independent operation authorization and production remain open. 15 INSERT tables and two financial UPDATE tables remain pending CI.

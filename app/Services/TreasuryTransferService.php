@@ -128,13 +128,18 @@ final class TreasuryTransferService
             }
             app(HeldCashReservation::class)->assertOrdinaryOutflow((int) $from->id, $record['amount_minor'], $record['dispatched_on']);
             $this->unusedReference($record['reference']);
-            $id = DB::table('treasury_transfers')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_treasury_transfer_writer_required');
+                [$id, $posting] = app(FinancialTreasuryCustodyRoutine::class)->transfer('dispatch', $record, $actor, $gatedWriter);
+            } else {
+                $id = DB::table('treasury_transfers')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             $posting = DB::table('treasury_postings')->insertGetId([
                 'treasury_account_id' => $from->id, 'treasury_transfer_id' => $id,
                 'kind' => 'internal_transfer_out', 'amount_minor' => SignedMinor::negate($record['amount_minor']),
                 'effective_on' => $record['dispatched_on'], 'evidence_reference' => $record['reference'],
                 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+                ]);
+            }
             app(TreasuryRegisterService::class)->requiredAudit('treasury.transfer_dispatched', [
                 'entity_type' => 'treasury_transfer', 'entity_id' => $id, 'actor_user_id' => $actor->id,
                 'after' => $record + ['posting_id' => $posting, 'in_transit_minor' => $record['amount_minor']],
@@ -172,13 +177,18 @@ final class TreasuryTransferService
                 $this->reject('amount', 'يلزم إثبات الاستلام الكامل المطابق؛ الفروق تحتاج تسوية مستقلة.');
             }
             $this->unusedReference($record['reference']);
-            $receiptId = DB::table('treasury_transfer_receipts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_treasury_transfer_writer_required');
+                [$receiptId, $posting] = app(FinancialTreasuryCustodyRoutine::class)->transfer('receive', $record, $actor, $gatedWriter);
+            } else {
+                $receiptId = DB::table('treasury_transfer_receipts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             $posting = DB::table('treasury_postings')->insertGetId([
                 'treasury_account_id' => $to->id, 'treasury_transfer_receipt_id' => $receiptId,
                 'kind' => 'internal_transfer_in', 'amount_minor' => $record['amount_minor'],
                 'effective_on' => $record['received_on'], 'evidence_reference' => $record['reference'],
                 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+                ]);
+            }
             app(TreasuryRegisterService::class)->requiredAudit('treasury.transfer_received', [
                 'entity_type' => 'treasury_transfer_receipt', 'entity_id' => $receiptId, 'actor_user_id' => $actor->id,
                 'after' => $record + ['posting_id' => $posting, 'in_transit_minor' => 0],
