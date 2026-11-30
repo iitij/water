@@ -107,7 +107,8 @@ final class GatedCountedCashWriter
                 $this->need($snapshot['eligible'] && $snapshot['capacity_minor'] === $variance
                     && $snapshot['allocated_minor'] === $after
                     && $snapshot['available_minor'] === SignedMinor::subtract($variance, $after), 'gated_counted_capacity_mismatch');
-                if (! $replay) {
+                $bound = FinancialCollectionEvidenceRoutine::enabled();
+                if (! $replay && ! $bound) {
                     $proof = $this->audit->recordRequired('financial.counted_cash_allocated', [
                         'entity_type' => 'late_receipt_review', 'entity_id' => $reviewId, 'actor_user_id' => $actor->id,
                         'after' => $this->proof($row, $leg, $session, (int) $approval->id, $variance, $allocated),
@@ -116,6 +117,11 @@ final class GatedCountedCashWriter
                 }
                 $created = $this->registry->record($context, $uuid, [$leg], $now);
                 $this->need($created === ! $replay, 'gated_counted_operation_conflict');
+                if (! $replay && $bound) {
+                    app(FinancialCollectionEvidenceRoutine::class)->proveCounted($reviewId, (int) $actor->id);
+                    $proof = $this->event('financial.counted_cash_allocated', 'late_receipt_review', $reviewId);
+                    $this->checkProof($proof, $row, $leg, $session, (int) $approval->id, $variance, $allocated);
+                }
                 return ['review' => $result, 'transaction_id' => (int) $leg['source_id'],
                     'allocation' => $snapshot, 'registry_created' => $created];
             });

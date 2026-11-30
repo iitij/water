@@ -54,6 +54,12 @@ final class FinancialCollectionEvidenceRoutine
                 DECLARE v_used DECIMAL(65,0) DEFAULT NULL;
                 DECLARE v_result BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE v_before JSON DEFAULT NULL;
+                DECLARE v_approval BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_transaction BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_hash CHAR(64) DEFAULT NULL;
+                DECLARE v_payload JSON DEFAULT NULL;
+                DECLARE v_approved_count BIGINT DEFAULT 0;
+                DECLARE v_proven_count BIGINT DEFAULT 0;
                 SAVEPOINT water_collection_evidence;
                 ROLLBACK TO SAVEPOINT water_collection_evidence;
                 BEGIN
@@ -64,7 +70,7 @@ final class FinancialCollectionEvidenceRoutine
                     END;
                     IF NOT COALESCE(p_actor > 0 AND p_updated >= p_recorded
                         AND BINARY p_family IN (BINARY 'claim', BINARY 'late')
-                        AND BINARY p_action IN (BINARY 'submit',BINARY 'reject',BINARY 'approve'),0)
+                        AND BINARY p_action IN (BINARY 'submit',BINARY 'reject',BINARY 'approve',BINARY 'prove'),0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1
                         OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection evidence request invalid';
@@ -107,7 +113,67 @@ final class FinancialCollectionEvidenceRoutine
                             WHERE m.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
                         OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id = m.role_id
                             WHERE rp.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')));
-                    IF BINARY p_action = BINARY 'submit' THEN
+                    IF BINARY p_action = BINARY 'prove' THEN
+                        IF BINARY p_family <> BINARY 'late' OR p_id IS NULL OR NOT (v_admin OR (v_cash_approve AND v_void_approve))
+                            OR p_uuid IS NOT NULL OR p_subscriber IS NOT NULL OR p_invoice IS NOT NULL
+                            OR p_session IS NOT NULL OR p_meter IS NOT NULL OR p_minor IS NOT NULL
+                            OR p_method IS NOT NULL OR p_source_day IS NOT NULL OR p_reference IS NOT NULL
+                            OR p_reason IS NOT NULL OR p_notes IS NOT NULL OR p_payment IS NOT NULL
+                            OR p_settlement IS NOT NULL OR p_evidence_reference IS NOT NULL OR p_bank_reference IS NOT NULL
+                            OR p_evidence IS NOT NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Counted proof request invalid';
+                        END IF;
+                        SELECT r.cash_session_id,r.amount*100,s.variance_amount*100,a.id,t.id,e.source_hash,
+                            JSON_OBJECT('operation_uuid',r.sync_uuid,'session_id',r.cash_session_id,
+                                'approval_audit_id',a.id,'payment_id',r.payment_id,'transaction_id',t.id,
+                                'ledger_hash',e.source_hash,'amount_minor',CAST(r.amount*100 AS SIGNED),
+                                'effective_on',CAST(r.payment_date AS CHAR),'reference',r.evidence_reference,
+                                'evidence',r.evidence,'new_cash_movement',JSON_EXTRACT('false','$'))
+                            INTO v_session,v_minor,v_capacity,v_approval,v_transaction,v_hash,v_payload
+                            FROM late_receipt_reviews r JOIN cash_sessions s ON s.id=r.cash_session_id
+                            JOIN audit_events a ON a.entity_id=CAST(s.id AS CHAR) AND a.event='cash_session.approved'
+                                AND HEX(a.entity_type)='__SESSION_TYPE__' AND a.actor_user_id=s.approved_by
+                            JOIN payments p ON p.id=r.payment_id AND p.sync_uuid=r.sync_uuid AND p.subscriber_id=r.subscriber_id
+                                AND p.amount=r.amount AND p.payment_method='cash' AND p.cash_session_id IS NULL
+                                AND p.user_id=r.collector_id AND p.payment_date=r.payment_date
+                                AND p.voided_at IS NULL AND p.deleted_at IS NULL
+                            JOIN transactions t ON t.reference_id=p.id AND HEX(t.reference_type)='__PAYMENT_TYPE__'
+                                AND t.type='payment' AND t.amount=r.amount AND t.subscriber_id=r.subscriber_id AND t.deleted_at IS NULL
+                            JOIN financial_posting_operations o ON o.operation_uuid=r.sync_uuid AND o.scope_key='water'
+                                AND o.period_id=p_period AND o.effective_on=p_day
+                            JOIN financial_posting_events e ON e.operation_uuid=o.operation_uuid AND e.scope_key='water'
+                                AND e.source_type='ledger_transaction' AND e.source_id=CAST(t.id AS CHAR)
+                                AND e.leg='subscriber' AND e.currency='YER' AND e.amount_minor=r.amount*100
+                            WHERE r.id=p_id AND r.status='approved' AND r.settlement_method='already_counted'
+                                AND r.decided_by=p_actor AND r.collector_id=s.user_id AND r.collector_id<>p_actor
+                                AND r.payment_date=p_day AND r.decided_at<=p_recorded
+                                AND s.state='approved' AND s.settlement_basis='physical_cash'
+                                AND s.variance_amount=s.counted_amount-s.expected_amount AND s.variance_amount>=0
+                                AND EXISTS (SELECT 1 FROM audit_events d WHERE d.event='late_receipt.approved'
+                                    AND d.entity_type='late_receipt_review' AND d.entity_id=CAST(r.id AS CHAR)
+                                    AND d.actor_user_id=p_actor)
+                                AND NOT EXISTS (SELECT 1 FROM treasury_late_cash_receipts c WHERE c.late_receipt_review_id=r.id)
+                                AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE x.operation_uuid=o.operation_uuid
+                                    AND x.id<>e.id) FOR UPDATE;
+                        SELECT COALESCE(SUM(amount*100),0),COUNT(*) INTO v_used,v_approved_count
+                            FROM late_receipt_reviews WHERE cash_session_id=v_session AND status='approved'
+                                AND settlement_method='already_counted' AND id<>p_id FOR UPDATE;
+                        SELECT COUNT(*) INTO v_proven_count FROM late_receipt_reviews r JOIN audit_events a
+                            ON a.event='financial.counted_cash_allocated' AND a.entity_type='late_receipt_review'
+                                AND a.entity_id=CAST(r.id AS CHAR) AND a.actor_user_id=r.decided_by
+                            WHERE r.cash_session_id=v_session AND r.status='approved'
+                                AND r.settlement_method='already_counted' AND r.id<>p_id FOR UPDATE;
+                        IF v_payload IS NULL OR v_minor<=0 OR v_used<0 OR v_used+v_minor>v_capacity
+                            OR v_approved_count<>v_proven_count THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Counted proof source invalid';
+                        END IF;
+                        SET v_payload=JSON_SET(v_payload,'$.capacity_minor',CAST(v_capacity AS SIGNED),
+                            '$.allocated_before_minor',CAST(v_used AS SIGNED),'$.allocated_after_minor',CAST(v_used+v_minor AS SIGNED));
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.counted_cash_allocated','late_receipt_review',CAST(p_id AS CHAR),
+                            v_payload,'internal',p_updated,p_recorded,p_updated);
+                        SET v_result=p_id;
+                    ELSEIF BINARY p_action = BINARY 'submit' THEN
                         IF p_id IS NOT NULL OR p_payment IS NOT NULL OR p_settlement IS NOT NULL OR p_evidence_reference IS NOT NULL
                             OR p_bank_reference IS NOT NULL OR p_evidence IS NOT NULL OR p_period <> v_recorded_period
                             OR NOT COALESCE(REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$','c')
@@ -294,7 +360,11 @@ final class FinancialCollectionEvidenceRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)),$sql));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__USER_TYPE__'=>strtoupper(bin2hex(User::class)),
+            '__SESSION_TYPE__'=>strtoupper(bin2hex(\App\Models\CashSession::class)),
+            '__PAYMENT_TYPE__'=>strtoupper(bin2hex(\App\Models\Payment::class)),
+        ]));
     }
 
     public function submit(string $family, array $record): int
@@ -309,6 +379,12 @@ final class FinancialCollectionEvidenceRoutine
             notes: $record['notes'], recorded: (string) $record['created_at'], updated: (string) $record['updated_at']);
         $this->verify($family,$id,$record);
         return $id;
+    }
+
+    public function proveCounted(int $id, int $actor): void
+    {
+        $now = now()->utc()->format('Y-m-d H:i:s');
+        $this->call('late','prove',$actor,id: $id,recorded: $now,updated: $now);
     }
 
     public function decide(string $family, int $id, array $record): void
