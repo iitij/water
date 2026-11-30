@@ -76,8 +76,15 @@ final class FinancialWriterCoverageDiagnostic
             ? ['accepted' => false, 'issues' => ['runtime_identity_missing']]
             : $connectionPrivileges['runtime'];
         $surface = $grantReport['direct_dml_surface'] ?? ['observed' => false, 'writes' => [], 'issues' => ['runtime_grants_unverifiable']];
+        $operationSurface = FinancialPostingSurface::classify($surface);
+        $exclusivityBlocker = match (true) {
+            ! $operationSurface['observed'] => 'runtime_grants_unverifiable',
+            $operationSurface['unclassified'] !== [] => 'runtime_write_rights_unclassified',
+            $operationSurface['financial_direct_rights'] > 0 => 'posting_identity_retains_direct_dml',
+            default => 'routine_and_entrypoint_exclusivity_unverified',
+        };
         return ['writers' => $writers, 'direct_writers' => $direct, 'guards' => $guards,
-            'operation_write_surface' => FinancialPostingSurface::classify($surface),
+            'operation_write_surface' => $operationSurface,
             'listed_direct_writer_guards_active' => ! in_array(false, array_column($direct, 'listed_guards_active'), true),
             'all_candidate_switches_enabled' => ! in_array(false, array_column($writers, 'candidate_enabled'), true),
             'listed_guards_active' => ! in_array(false, $guards, true),
@@ -99,7 +106,7 @@ final class FinancialWriterCoverageDiagnostic
             // PHP posting worker. A valid grant manifest and a verified gate
             // do not prove provenance of SQL executed outside that worker.
             'raw_sql_exclusivity_verified' => false,
-            'raw_sql_exclusivity_blocker' => 'posting_identity_retains_direct_dml',
+            'raw_sql_exclusivity_blocker' => $exclusivityBlocker,
             'exclusive_entrypoints_verified' => false, 'runtime_privileges_verified' => false,
             'complete_writer_coverage_verified' => false, 'closure_authorized' => false];
     }
