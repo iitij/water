@@ -190,8 +190,10 @@ final class TreasuryHeldCashLiabilityService
                 $row['authorized_at_utc'] = $now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
                 if (FinancialHeldCashRoutine::enabled()) app(FinancialHeldCashRoutine::class)->authorize($row, $now);
                 else DB::table('treasury_held_cash_payout_authorizations')->insert($row);
-                $this->treasury->requiredAudit('treasury.held_cash_payout_authorized', ['entity_type' => 'held_cash_payout_authorization',
-                    'entity_id' => $uuid, 'actor_user_id' => $authorizer->id, 'after' => $row]);
+                if (! FinancialHeldCashRoutine::enabled()) {
+                    $this->treasury->requiredAudit('treasury.held_cash_payout_authorized', ['entity_type' => 'held_cash_payout_authorization',
+                        'entity_id' => $uuid, 'actor_user_id' => $authorizer->id, 'after' => $row]);
+                }
                 FinancialWriteGate::recordHeldAuthorityWrite($context, 'authorization', $uuid);
                 return ['authorization' => $row, 'state' => 'authorized', 'created' => true];
             });
@@ -229,8 +231,10 @@ final class TreasuryHeldCashLiabilityService
                     'held_cash_authorization_conflict');
                 if (FinancialHeldCashRoutine::enabled()) app(FinancialHeldCashRoutine::class)->cancel($row);
                 else DB::table('treasury_held_cash_payout_cancellations')->insert($row);
-                $this->treasury->requiredAudit('treasury.held_cash_payout_cancelled', ['entity_type' => 'held_cash_payout_authorization',
-                    'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
+                if (! FinancialHeldCashRoutine::enabled()) {
+                    $this->treasury->requiredAudit('treasury.held_cash_payout_cancelled', ['entity_type' => 'held_cash_payout_authorization',
+                        'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
+                }
                 FinancialWriteGate::recordHeldAuthorityWrite($context, 'cancellation', $uuid);
                 return ['state' => 'cancelled', 'created' => true];
             });
@@ -387,8 +391,10 @@ final class TreasuryHeldCashLiabilityService
                         'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
                     ]);
                 }
-                $this->treasury->requiredAudit('treasury.held_cash_paid', ['entity_type' => 'held_cash_payout',
-                    'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
+                if (! FinancialHeldCashRoutine::enabled()) {
+                    $this->treasury->requiredAudit('treasury.held_cash_paid', ['entity_type' => 'held_cash_payout',
+                        'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
+                }
                 return array_replace($this->inspectLocked($lot), ['created' => true,
                     'cash_movement_created' => true, 'discharge_created' => true]);
             });
@@ -471,9 +477,11 @@ final class TreasuryHeldCashLiabilityService
                 }
                 $this->need($this->registry->record($context, $uuid, $this->creditLegs($doc, $assignment, $lot), $now),
                     'held_cash_credit_conflict');
-                $this->treasury->requiredAudit('treasury.held_cash_credited', ['entity_type' => 'held_cash_credit',
-                    'entity_id' => $doc->id, 'actor_user_id' => $actor->id,
-                    'after' => $record + ['amount_minor' => $minor, 'cash_movement' => false]]);
+                if (! FinancialHeldCashRoutine::enabled()) {
+                    $this->treasury->requiredAudit('treasury.held_cash_credited', ['entity_type' => 'held_cash_credit',
+                        'entity_id' => $doc->id, 'actor_user_id' => $actor->id,
+                        'after' => $record + ['amount_minor' => $minor, 'cash_movement' => false]]);
+                }
                 app(PaymentService::class)->recalculateInvoices($subscriber);
                 $this->need($ledger->accountBalanceMinor($subscriber) === SignedMinor::add($before, $minor),
                     'held_cash_credit_balance');
