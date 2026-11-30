@@ -157,12 +157,14 @@ class CashSessionService
 
     private function auditOpening(CashSession $session, User $actor): void
     {
-        $this->requiredAudit('cash_session.opened', [
-            'entity_type' => CashSession::class,
-            'entity_id' => $session->id,
-            'actor_user_id' => $actor->id,
-            'after' => $this->summary($session->fresh()),
-        ]);
+        if (! FinancialCashControlRoutine::enabled()) {
+            $this->requiredAudit('cash_session.opened', [
+                'entity_type' => CashSession::class,
+                'entity_id' => $session->id,
+                'actor_user_id' => $actor->id,
+                'after' => $this->summary($session->fresh()),
+            ]);
+        }
         FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'opened', (int) $actor->id);
     }
 
@@ -370,13 +372,15 @@ class CashSessionService
             if (! $saved) {
                 throw new \RuntimeException('Cash session closure was not persisted.');
             }
-            $this->requiredAudit('cash_session.closed', [
-                'entity_type' => CashSession::class,
-                'entity_id' => $session->id,
-                'actor_user_id' => $actor?->id,
-                'before' => $before,
-                'after' => $this->summary($session),
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                $this->requiredAudit('cash_session.closed', [
+                    'entity_type' => CashSession::class,
+                    'entity_id' => $session->id,
+                    'actor_user_id' => $actor?->id,
+                    'before' => $before,
+                    'after' => $this->summary($session),
+                ]);
+            }
             if ($actor !== null) FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'closed', (int) $actor->id);
 
             return $session->fresh();
@@ -431,16 +435,18 @@ class CashSessionService
             if (! $saved) {
                 throw new \RuntimeException('Cash session decision was not persisted.');
             }
-            $this->requiredAudit(
-                $approve ? 'cash_session.approved' : 'cash_session.rejected',
-                [
-                    'entity_type' => CashSession::class,
-                    'entity_id' => $session->id,
-                    'before' => $before,
-                    'after' => $this->summary($session),
-                    'actor_user_id' => $approver->id,
-                ],
-            );
+            if (! FinancialCashControlRoutine::enabled()) {
+                $this->requiredAudit(
+                    $approve ? 'cash_session.approved' : 'cash_session.rejected',
+                    [
+                        'entity_type' => CashSession::class,
+                        'entity_id' => $session->id,
+                        'before' => $before,
+                        'after' => $this->summary($session),
+                        'actor_user_id' => $approver->id,
+                    ],
+                );
+            }
             FinancialWriteGate::recordCashSessionWrite((int) $session->id, $approve ? 'approved' : 'rejected', (int) $approver->id);
 
             return $session->fresh();

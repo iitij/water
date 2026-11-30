@@ -2933,6 +2933,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('cash_sessions', ['id' => $newSessionId, 'user_id' => $collector->id, 'state' => 'open', 'session_date' => '2027-01-31']);
                 $this->assertDatabaseHas('audit_events', ['event' => 'cash_session.opened', 'entity_id' => (string) $newSessionId,
                     'actor_user_id' => $collector->id]);
+                $openedAudit = \App\Models\AuditEvent::query()->where('event','cash_session.opened')
+                    ->where('entity_id',(string) $newSessionId)->sole();
+                $this->assertSame('internal',$openedAudit->source);
+                $this->assertEquals(app(\App\Services\CashSessionService::class)->summary(
+                    \App\Models\CashSession::findOrFail($newSessionId)), $openedAudit->after);
                 $this->postJson('/api/cash-sessions', [], $lossCollectorHeaders)
                     ->assertUnprocessable()->assertJsonValidationErrors('cash_session');
                 $this->assertDatabaseCount('cash_sessions', $sessionsBeforeOpening + 1);

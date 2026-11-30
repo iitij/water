@@ -41,6 +41,14 @@ final class FinancialCashSessionRoutine
                 DECLARE supervisor_value BOOLEAN DEFAULT FALSE;
                 DECLARE opener_value BOOLEAN DEFAULT FALSE;
                 DECLARE balance_value DECIMAL(65,0);
+                DECLARE before_payload JSON DEFAULT NULL;
+                DECLARE after_payload JSON DEFAULT NULL;
+                DECLARE snapshot_payload JSON;
+                DECLARE method_payload JSON;
+                DECLARE cash_total DECIMAL(65,2);
+                DECLARE collection_total DECIMAL(65,2);
+                DECLARE receipt_total BIGINT;
+                DECLARE void_total BIGINT;
                 SAVEPOINT water_cash_session;
                 ROLLBACK TO SAVEPOINT water_cash_session;
                 BEGIN
@@ -149,6 +157,8 @@ final class FinancialCashSessionRoutine
                                 AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p.id AND j.action = 'approve' FOR UPDATE) FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session source period invalid';
                         END IF;
+                        __SNAPSHOT__
+                        SET before_payload = snapshot_payload;
                         IF BINARY p_action = BINARY 'close' THEN
                             IF state_value <> 'open' OR (owner_value <> p_actor AND NOT supervisor_value)
                                 OR NOT COALESCE(p_minor BETWEEN 0 AND 99999999999999,0)
@@ -176,11 +186,74 @@ final class FinancialCashSessionRoutine
                                 approved_by = p_actor, approval_notes = p_notes, updated_at = p_recorded WHERE id = p_id;
                         END IF;
                     END IF;
+                    __SNAPSHOT__
+                    SET after_payload = snapshot_payload;
+                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                    VALUES (p_actor,CASE p_action WHEN 'open' THEN 'cash_session.opened' WHEN 'fund' THEN 'cash_session.opened'
+                        WHEN 'close' THEN 'cash_session.closed' WHEN 'approve' THEN 'cash_session.approved' ELSE 'cash_session.rejected' END,
+                        CONVERT(UNHEX('__SESSION_TYPE__') USING utf8mb4),CAST(session_value AS CHAR),
+                        before_payload,after_payload,'internal',p_recorded,p_recorded,p_recorded);
                     RELEASE SAVEPOINT water_cash_session;
                     SELECT session_value AS id;
                 END;
             END
             SQL;
+        // Only lifecycle transitions of unallocated, unhanded-over tills are supported.
+        // Subsequent custody movements have their own independent audit documents.
+        $snapshot = <<<'SQL'
+            IF EXISTS (SELECT 1 FROM cash_handovers WHERE cash_session_id=session_value FOR UPDATE)
+                OR EXISTS (SELECT 1 FROM closed_cash_corrections WHERE cash_session_id=session_value FOR UPDATE)
+                OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE cash_session_id=session_value
+                    AND status='approved' FOR UPDATE) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session lifecycle snapshot already settled';
+            END IF;
+            SELECT COALESCE(SUM(IF(payment_method='cash',amount,0)),0),COALESCE(SUM(amount),0),COUNT(*)
+                INTO cash_total,collection_total,receipt_total FROM payments WHERE cash_session_id=session_value
+                AND deleted_at IS NULL AND (voided_at IS NULL OR voided_via='closed_correction') FOR UPDATE;
+            SELECT COUNT(*) INTO void_total FROM payments WHERE cash_session_id=session_value AND deleted_at IS NULL
+                AND voided_at IS NOT NULL AND (voided_via IS NULL OR voided_via<>'closed_correction') FOR UPDATE;
+            SET method_payload=JSON_ARRAY();
+            SELECT COALESCE((SELECT JSON_ARRAYAGG(JSON_OBJECT('payment_method',g.payment_method,'receipts',g.receipts,
+                    'total',CAST(CAST(g.total AS DECIMAL(14,2)) AS CHAR))) OVER (ORDER BY g.payment_method
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                FROM (SELECT payment_method,COUNT(*) AS receipts,SUM(amount) AS total FROM payments
+                    WHERE cash_session_id=session_value AND deleted_at IS NULL
+                    AND (voided_at IS NULL OR voided_via='closed_correction') GROUP BY payment_method) g LIMIT 1),JSON_ARRAY())
+                INTO method_payload;
+            SELECT JSON_OBJECT('id',c.id,'state',c.state,'session_date',CAST(c.session_date AS CHAR),
+                'collector',u.name,'square',q.name,'opening_amount',CAST(c.opening_amount AS CHAR),
+                'opening_funding',JSON_OBJECT('status',IF(f.id IS NULL,IF(c.opening_amount=0,'not_required','legacy_unverified'),
+                    IF(c.opening_amount>0 AND f.amount_minor=c.opening_amount*100 AND f.issued_by<>c.user_id
+                        AND f.issued_on=c.session_date AND t.kind='collector_funding' AND t.amount_minor=-f.amount_minor
+                        AND t.treasury_account_id=f.treasury_account_id AND t.effective_on=f.issued_on
+                        AND t.evidence_reference=f.reference,'documented','inconsistent')),
+                    'reference',f.reference,'amount_minor',f.amount_minor),
+                'settlement_basis',IF(c.state='open','physical_cash',COALESCE(c.settlement_basis,'legacy_recorded')),
+                'expected_amount',CAST(CAST(IF(c.state='open',c.opening_amount+cash_total,c.expected_amount) AS DECIMAL(14,2)) AS CHAR),
+                'cash_collections',CAST(CAST(cash_total AS DECIMAL(14,2)) AS CHAR),
+                'non_cash_collections',CAST(CAST(collection_total-cash_total AS DECIMAL(14,2)) AS CHAR),
+                'total_collections',CAST(CAST(collection_total AS DECIMAL(14,2)) AS CHAR),
+                'counted_amount',CAST(c.counted_amount AS CHAR),'variance_amount',CAST(c.variance_amount AS CHAR),
+                'counted_cash_allocation_eligible',JSON_EXTRACT(IF(c.state='approved','true','false'),'$'),
+                'counted_cash_surplus_capacity',CAST(CAST(IF(c.state='approved',GREATEST(0,c.variance_amount),0) AS DECIMAL(14,2)) AS CHAR),
+                'counted_cash_surplus_allocated','0.00',
+                'counted_cash_surplus_available',CAST(CAST(IF(c.state='approved',GREATEST(0,c.variance_amount),0) AS DECIMAL(14,2)) AS CHAR),
+                'treasury_handover',JSON_OBJECT('status',IF(c.state='approved',IF(c.counted_amount=0,'not_required','pending'),'not_eligible'),
+                    'basis','approved_counted_cash_custody','target_amount',IF(c.state='approved',CAST(c.counted_amount AS CHAR),NULL),
+                    'received_amount','0.00','remaining_amount',IF(c.state='approved',CAST(c.counted_amount AS CHAR),NULL)),
+                'receipts',receipt_total,'voided_receipts',void_total,'post_close_corrections',JSON_ARRAY(),
+                'post_close_correction_total','0.00','by_method',method_payload,
+                'opened_at',DATE_FORMAT(c.opened_at,'%Y-%m-%dT%H:%i:%s+00:00'),
+                'closed_at',DATE_FORMAT(c.closed_at,'%Y-%m-%dT%H:%i:%s+00:00'),
+                'approved_at',DATE_FORMAT(c.approved_at,'%Y-%m-%dT%H:%i:%s+00:00'),
+                'approved_by',a.name,'notes',c.opening_notes,'closing_notes',c.closing_notes,'approval_notes',c.approval_notes)
+                INTO snapshot_payload FROM cash_sessions c JOIN users u ON u.id=c.user_id
+                LEFT JOIN squares q ON q.id=c.square_id LEFT JOIN users a ON a.id=c.approved_by
+                LEFT JOIN cash_session_fundings f ON f.cash_session_id=c.id
+                LEFT JOIN treasury_postings t ON t.cash_session_funding_id=f.id
+                WHERE c.id=session_value FOR UPDATE;
+            SQL;
+        $sql = strtr($sql, ['__SNAPSHOT__' => $snapshot, '__SESSION_TYPE__' => strtoupper(bin2hex(CashSession::class))]);
         $permission = <<<'SQL'
             (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id = q.id
                 AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
