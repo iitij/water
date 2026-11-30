@@ -101,6 +101,10 @@ jobs:
           GRANT SELECT ON `water\_test`.* TO 'water_full_authorizer'@'%';
           GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_authorizer'@'%';
           GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_authorizer'@'%';
+          CREATE USER 'water_full_refund_verifier'@'%' IDENTIFIED BY 'disposable_full_refund_verifier';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_refund_verifier'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_issue_refund_source_permit TO 'water_full_refund_verifier'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_refund_verifier'@'%';
           CREATE USER 'water_full_bank_executor'@'%' IDENTIFIED BY 'disposable_full_bank_executor';
           GRANT EXECUTE ON PROCEDURE water_test.financial_import_authorized_bank_statement TO 'water_full_bank_executor'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_match_authorized_bank_line TO 'water_full_bank_executor'@'%';
