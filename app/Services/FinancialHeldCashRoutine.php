@@ -69,6 +69,8 @@ final class FinancialHeldCashRoutine
                 DECLARE release_reserve DECIMAL(65,0) DEFAULT NULL;
                 DECLARE release_pending DECIMAL(65,0) DEFAULT NULL;
                 DECLARE release_proof JSON;
+                DECLARE release_ticket VARCHAR(64);
+                DECLARE release_payload LONGTEXT;
                 DECLARE release_decision_minor BIGINT DEFAULT NULL;
                 DECLARE release_previous BIGINT DEFAULT 0;
                 DECLARE release_anchor BIGINT UNSIGNED DEFAULT NULL;
@@ -87,7 +89,7 @@ final class FinancialHeldCashRoutine
                     IF NOT COALESCE(p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
                         AND BINARY p_kind IN (BINARY 'recognize', BINARY 'assign', BINARY 'authorize',
-                            BINARY 'cancel', BINARY 'payout', BINARY 'credit', BINARY 'release_propose', BINARY 'release_withdraw', BINARY 'release_decide'),0)
+                            BINARY 'cancel', BINARY 'payout', BINARY 'credit', BINARY 'release_propose', BINARY 'release_withdraw', BINARY 'release_decide', BINARY 'release_activate'),0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash request invalid';
                     END IF;
@@ -105,8 +107,30 @@ final class FinancialHeldCashRoutine
                     IF v_scope IS NULL OR v_period IS NULL OR v_lock IS NULL THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash period invalid';
                     END IF;
-                    IF BINARY p_kind IN (BINARY 'release_propose', BINARY 'release_withdraw', BINARY 'release_decide') THEN
-                        IF NOT COALESCE(p_actor>0 AND p_target>0 AND p_other>0 AND (BINARY p_kind=BINARY 'release_decide' OR p_assignment IS NULL)
+                    IF BINARY p_kind IN (BINARY 'release_propose', BINARY 'release_withdraw', BINARY 'release_decide', BINARY 'release_activate') THEN
+                        IF BINARY p_kind=BINARY 'release_activate' THEN
+                            IF NOT COALESCE(JSON_VALID(p_evidence),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Independent held release verification required';
+                            END IF;
+                            SET release_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET release_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(JSON_LENGTH(p_evidence)=2 AND REGEXP_LIKE(release_ticket,'^[0-9a-f]{64}$','c')
+                                AND JSON_VALID(release_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Independent held release verification required';
+                            END IF;
+                            IF NOT COALESCE(JSON_TYPE(release_payload)='ARRAY' AND JSON_LENGTH(release_payload)=13
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(release_payload,'$[0]'))=BINARY p_assignment
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(release_payload,'$[1]'))=BINARY p_uuid
+                                AND JSON_EXTRACT(release_payload,'$[2]')=p_target
+                                AND JSON_EXTRACT(release_payload,'$[3]')=p_other
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(release_payload,'$[11]'))=BINARY CAST(p_day AS CHAR)
+                                AND JSON_TYPE(JSON_EXTRACT(release_payload,'$[12]'))='STRING',0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release permit payload invalid';
+                            END IF;
+                            CALL financial_consume_operation_permit(release_ticket,'held_release_activation',p_actor,p_period,SHA2(release_payload,256));
+                            SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(release_payload,'$[12]'));
+                        END IF;
+                        IF NOT COALESCE(p_actor>0 AND p_target>0 AND p_other>0 AND (BINARY p_kind IN (BINARY 'release_decide',BINARY 'release_activate') OR p_assignment IS NULL)
                             AND p_stamp IS NULL AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 4000,0)
                             OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
                             OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
@@ -138,9 +162,9 @@ final class FinancialHeldCashRoutine
                                     OR inv.deleted_at IS NOT NULL OR inv.status IN ('draft','cancelled')) FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release allocation source invalid';
                         END IF;
-                        IF BINARY p_kind=BINARY 'release_decide' THEN
-                            -- A decision in this branch is SHADOW ONLY. It must
-                            -- never insert an active release marker or move cash.
+                        IF BINARY p_kind IN (BINARY 'release_decide',BINARY 'release_activate') THEN
+                            -- Activation requires an independent, single-use permit.
+                            -- The ordinary shadow decision never grants spending authority.
                             SELECT proposed_by,effective_on,amount_minor,recorded_balance_minor,pending_refunds_minor,protected_minor
                                 INTO release_proposer,release_date,release_decision_minor,release_expected_balance,
                                     release_expected_pending,release_expected_reserve
@@ -186,6 +210,18 @@ final class FinancialHeldCashRoutine
                             IF release_anchor IS NOT NULL THEN
                                 SELECT LEAST(release_anchor_after,COALESCE(MIN(after_minor),release_anchor_after))
                                     INTO release_previous FROM held_cash_shadow_reinstatements WHERE journal_id=release_anchor FOR UPDATE;
+                            END IF;
+                            IF BINARY p_kind=BINARY 'release_activate' THEN
+                                IF release_anchor IS NOT NULL OR release_previous<>0
+                                    OR NOT COALESCE(JSON_EXTRACT(release_payload,'$[4]')=release_revision
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(release_payload,'$[5]'))=BINARY release_hash
+                                    AND JSON_EXTRACT(release_payload,'$[6]')=release_decision_minor
+                                    AND JSON_EXTRACT(release_payload,'$[7]')=release_applied
+                                    AND JSON_EXTRACT(release_payload,'$[8]')=v_cash
+                                    AND JSON_EXTRACT(release_payload,'$[9]')=release_pending
+                                    AND JSON_EXTRACT(release_payload,'$[10]')=release_reserve,0) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release activation stale or shadow history exists';
+                                END IF;
                             END IF;
                             IF NOT COALESCE(release_previous>=0 AND release_previous+release_decision_minor<=release_applied,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release decision capacity invalid';
@@ -267,10 +303,19 @@ final class FinancialHeldCashRoutine
                                 'effective_on',CAST(p_day AS CHAR),'evidence',p_evidence);
                         END IF;
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
-                            VALUES (p_actor,CASE WHEN BINARY p_kind=BINARY 'release_decide' THEN 'treasury.held_release_journal_recorded'
+                            VALUES (p_actor,CASE WHEN BINARY p_kind IN (BINARY 'release_decide',BINARY 'release_activate') THEN 'treasury.held_release_journal_recorded'
                                 WHEN BINARY p_kind=BINARY 'release_propose' THEN 'treasury.held_release_proposed' ELSE 'treasury.held_release_withdrawn' END,
-                                IF(BINARY p_kind=BINARY 'release_decide','held_cash_release_journal','held_cash_release_proposal'),
+                                IF(BINARY p_kind IN (BINARY 'release_decide',BINARY 'release_activate'),'held_cash_release_journal','held_cash_release_proposal'),
                                 p_uuid,release_proof,'internal',p_recorded,p_recorded,p_recorded);
+                        IF BINARY p_kind=BINARY 'release_activate' THEN
+                            INSERT INTO held_cash_active_releases (journal_id,credit_id,treasury_account_id)
+                                VALUES (v_result,release_credit,p_other);
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                VALUES (p_actor,'treasury.held_release_activated','held_cash_active_release',p_uuid,
+                                    JSON_OBJECT('journal_id',CAST(v_result AS SIGNED),'credit_id',CAST(release_credit AS SIGNED),
+                                        'treasury_account_id',CAST(p_other AS SIGNED)),
+                                    'internal',p_recorded,p_recorded,p_recorded);
+                        END IF;
                     ELSEIF BINARY p_kind = BINARY 'recognize' THEN
                         IF NOT COALESCE(p_target > 0,0) OR p_actor IS NOT NULL OR p_assignment IS NOT NULL
                             OR p_other IS NOT NULL OR p_minor IS NOT NULL OR p_reference IS NOT NULL
@@ -473,6 +518,32 @@ final class FinancialHeldCashRoutine
             END
             SQL;
         DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)), $sql));
+    }
+
+    public static function activationPayload(array $row, array $proof): string
+    {
+        return json_encode([$row['proposal_uuid'],$row['operation_uuid'],$row['credit_id'],$row['treasury_account_id'],
+            $row['revision_id'],$row['allocation_hash'],$row['amount_minor'],$row['applied_minor'],
+            $proof['recorded_balance_minor'],$proof['pending_refunds_minor'],$proof['protected_minor'],
+            $row['effective_on'],$row['evidence']], JSON_THROW_ON_ERROR);
+    }
+
+    public function activateRelease(array $row, array $proof, ?string $permit): int
+    {
+        if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/', $permit)) {
+            throw new \DomainException('held_release_independent_verification_required');
+        }
+        $payload = self::activationPayload($row,$proof);
+        try {
+            $id = $this->call('release_activate',$row['operation_uuid'],$row['actor_id'],$row['credit_id'],
+                assignment:$row['proposal_uuid'],other:$row['treasury_account_id'],
+                evidence:json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR),date:$row['effective_on']);
+            if ($id===null || $id<=0) throw new \DomainException('held_cash_routine_result_missing');
+            $this->verify('held_cash_release_journal',$row,$id);
+            return $id;
+        } catch (\Throwable) {
+            throw new \DomainException('held_release_activation_permit_rejected');
+        }
     }
 
     public function shadowReleaseDecision(array $row): int
