@@ -80,7 +80,12 @@ class PaymentService
             }
             // Shadow evidence and invoice allocations commit or roll back together.
             app(HeldCashShadowReinstatement::class)->synchronize($subscriber, $revisionId, $createdRevision);
-            app(ActiveHeldCashRelease::class)->afterAllocation($subscriber, $revisionId, $createdRevision);
+            // A restricted writer may still need to append the receipt ledger
+            // and registry evidence after allocation replay. The outer gate
+            // validates active release liquidity after ALL effects, before commit.
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(ActiveHeldCashRelease::class)->afterAllocation($subscriber, $revisionId, $createdRevision);
+            }
         });
     }
 
