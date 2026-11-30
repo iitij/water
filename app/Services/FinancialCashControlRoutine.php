@@ -148,10 +148,10 @@ final class FinancialCashControlRoutine
                                 AND BINARY event = BINARY 'cash_session.approved' AND HEX(entity_type) = '__SESSION_TYPE__'
                                 AND BINARY entity_id = BINARY CAST(v_session AS CHAR) AND actor_user_id = v_approved_by
                                 AND occurred_at <= p_recorded FOR UPDATE)
-                            OR EXISTS (SELECT 1 FROM audit_events WHERE entity_type = 'custody_shortage_loss'
-                                AND entity_id = CAST(v_session AS CHAR) FOR UPDATE)
-                            OR EXISTS (SELECT 1 FROM custody_shortage_recoveries WHERE proposal_id = p_target OR operation_uuid = v_uuid FOR UPDATE)
-                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE operation_uuid = v_uuid FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events WHERE BINARY entity_type = BINARY 'custody_shortage_loss'
+                                AND BINARY entity_id = BINARY CAST(v_session AS CHAR) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM custody_shortage_recoveries WHERE proposal_id = p_target OR BINARY operation_uuid = BINARY v_uuid FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY v_uuid FOR UPDATE)
                             OR NOT EXISTS (SELECT 1 FROM treasury_accounts WHERE id = v_account AND channel = 'cash'
                                 AND opening_on <= p_day FOR UPDATE)
                             OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference = BINARY v_ref FOR UPDATE)
