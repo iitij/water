@@ -136,6 +136,9 @@ class CashSessionService
                 'cash_session' => ['لديك صندوق مفتوح بالفعل. أغلقه قبل فتح صندوق جديد.'],
             ]);
         }
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            return app(FinancialCashSessionRoutine::class)->open($user, $openingMinor, $squareId, $notes);
+        }
         $session = CashSession::create([
             'user_id' => $user->id,
             'square_id' => $squareId,
@@ -228,19 +231,32 @@ class CashSessionService
                 || DB::table('late_receipt_reviews')->where('evidence_reference', $reference)->exists(),
                 409, 'مرجع الإثبات مستخدم مسبقاً.');
             app(HeldCashReservation::class)->assertOrdinaryOutflow($accountId, $minor, $today);
-            $session = $this->createOpenSession($collector, $minor, $squareId, $notes, $today);
+            $bound = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '';
+            $session = $bound
+                ? app(FinancialCashSessionRoutine::class)->open($collector, $minor, $squareId, $notes, $issuer, $accountId, $reference, $evidence, $gatedWriter)
+                : $this->createOpenSession($collector, $minor, $squareId, $notes, $today);
             $funding = [
                 'cash_session_id' => $session->id, 'treasury_account_id' => $accountId,
                 'amount_minor' => $minor, 'reference' => $reference, 'evidence' => $evidence,
                 'issued_by' => $issuer->id, 'issued_on' => $today,
             ];
-            $fundingId = DB::table('cash_session_fundings')->insertGetId($funding + ['created_at' => now(), 'updated_at' => now()]);
-            $postingId = DB::table('treasury_postings')->insertGetId([
+            if ($bound) {
+                $actualFunding = DB::table('cash_session_fundings')->where('cash_session_id', $session->id)->lockForUpdate()->sole();
+                foreach ($funding as $field => $value) {
+                    if ((string) $actualFunding->$field !== (string) $value) throw new \DomainException('cash_session_funding_routine_mismatch');
+                }
+                $fundingId = (int) $actualFunding->id;
+                $actualPosting = DB::table('treasury_postings')->where('cash_session_funding_id', $fundingId)->lockForUpdate()->sole();
+                $postingId = (int) $actualPosting->id;
+            } else {
+                $fundingId = DB::table('cash_session_fundings')->insertGetId($funding + ['created_at' => now(), 'updated_at' => now()]);
+                $postingId = DB::table('treasury_postings')->insertGetId([
                 'treasury_account_id' => $accountId, 'cash_session_funding_id' => $fundingId,
                 'kind' => 'collector_funding', 'amount_minor' => SignedMinor::negate($minor),
                 'effective_on' => $today, 'evidence_reference' => $reference, 'posted_by' => $issuer->id,
                 'created_at' => now(), 'updated_at' => now(),
-            ]);
+                ]);
+            }
             $this->requiredAudit('treasury.collector_funded', [
                 'entity_type' => 'cash_session_funding', 'entity_id' => $fundingId,
                 'actor_user_id' => $issuer->id,
@@ -344,7 +360,10 @@ class CashSessionService
                 'state' => CashSession::STATE_CLOSED,
                 'closed_at' => now(),
                 'closing_notes' => $notes,
-            ])->save();
+            ]);
+            $saved = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialCashSessionRoutine::class)->transition($session, $actor, 'close', $countedMinor, $notes)
+                : $session->save();
 
             if (! $saved) {
                 throw new \RuntimeException('Cash session closure was not persisted.');
@@ -402,7 +421,10 @@ class CashSessionService
                 'approved_at' => $approve ? now() : null,
                 'approved_by' => $approver->id,
                 'approval_notes' => $notes,
-            ])->save();
+            ]);
+            $saved = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialCashSessionRoutine::class)->transition($session, $approver, $approve ? 'approve' : 'reject', null, $notes)
+                : $session->save();
 
             if (! $saved) {
                 throw new \RuntimeException('Cash session decision was not persisted.');

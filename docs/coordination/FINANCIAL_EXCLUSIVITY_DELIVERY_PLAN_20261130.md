@@ -87,3 +87,7 @@ All three workflows passed at a35c647. Candidate removes direct runtime reading 
 ## Receipt correction checkpoint
 
 All three workflows passed at 4aa68ec. Candidate removes direct INSERT of refund and receipt transfer documents. Fixed source-derived routine verifies registered receipt, approved custody, actor separation, refund capacity and open invoice settlement, or full-value reassignment to a distinct account. Parent gate retains completed-cash signed review, treasury posting, audit, allocation and complete registry effects. Raw procedure is not independent parent operation authorization; no production activation claimed. 21 direct INSERT tables and three financial UPDATE tables remain pending CI.
+
+## Cash session and funding checkpoint
+
+All three workflows passed at a3b337e. Candidate removes direct runtime INSERT/UPDATE on cash_sessions and INSERT on cash_session_fundings. Fixed lifecycle procedure derives physical close totals from current receipts, preserves closed counts, checks independent supervisor, and appends funded opening plus matching treasury debit within one savepoint. Parent gate retains liquidity/reservation and registry/audit proofs; raw EXECUTE is not independent authorization. The untracked closure rollback probe now uses the constrained routine. 19 direct INSERT tables and two financial UPDATE tables remain pending CI. No production activation.

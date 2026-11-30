@@ -373,6 +373,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'submitted_period_end', 'sync_uuid', 'retired_meter_id', 'retired_meter_code', 'deleted_at', 'created_at'] as $column) {
                         $deny("UPDATE readings SET {$column} = {$column} WHERE 1 = 0");
                     }
+                    $deny('INSERT INTO cash_sessions (id) SELECT id FROM cash_sessions WHERE 1 = 0');
+                    $deny('UPDATE cash_sessions SET state = state WHERE 1 = 0');
+                    $deny('INSERT INTO cash_session_fundings (id) SELECT id FROM cash_session_fundings WHERE 1 = 0');
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
                     $deny('INSERT INTO payment_refunds (id) SELECT id FROM payment_refunds WHERE 1 = 0');
@@ -1265,8 +1268,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $rawSessionBefore = DB::table('cash_sessions')->where('id', $rawSessionId)->sole();
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    fn () => DB::table('cash_sessions')->where('id', $rawSessionId)
-                        ->update(['closing_notes' => 'Untracked synthetic till rewrite']));
+                    function (array $context) use ($rawSessionId, $collector, $postingNow): void {
+                        $statement = DB::connection()->getPdo()->prepare('CALL financial_transition_cash_session('.implode(',', array_fill(0, 13, '?')).')');
+                        try {
+                            $statement->execute([$context['period_id'], 'close', $rawSessionId, $collector->id,
+                                null, null, 1025, null, null, null, 'Untracked synthetic till closure',
+                                $context['effective_on'], $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                        } finally {
+                            $statement->closeCursor();
+                        }
+                    });
                 $this->fail('Untracked cash session update committed.');
             } catch (DomainException $error) {
                 $this->assertSame('financial_gate_cash_session_mismatch', $error->getMessage());

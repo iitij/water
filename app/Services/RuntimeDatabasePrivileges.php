@@ -287,9 +287,6 @@ final class RuntimeDatabasePrivileges
                 trim($grant), $activity)) {
                 $allowed = ['devices' => ['last_seen_at', 'updated_at'],
                     'personal_access_tokens' => ['last_used_at', 'updated_at'],
-                    'cash_sessions' => ['settlement_basis', 'expected_amount', 'counted_amount',
-                        'variance_amount', 'state', 'closed_at', 'closing_notes', 'approved_at',
-                        'approved_by', 'approval_notes', 'updated_at'],
                     'noncash_collection_claims' => ['status', 'payment_id', 'decided_by', 'decision_evidence', 'decided_at', 'updated_at'],
                     'late_receipt_reviews' => ['status', 'payment_id', 'decided_by', 'decided_at', 'settlement_method',
                         'evidence_reference', 'bank_clearance_reference', 'evidence', 'updated_at'],
@@ -305,7 +302,7 @@ final class RuntimeDatabasePrivileges
                 $issues[] = 'runtime_activity_columns_forbidden';
                 continue;
             }
-            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_refresh_(?:meter|subscriber)_balance|financial_append_source_ledger|financial_record_operation|financial_append_allocation_snapshot|financial_append_collection_treasury|financial_issue_receipt_document|financial_transition_receipt|financial_issue_invoice_document|financial_transition_invoice|financial_record_observation|financial_link_invoice_observations|financial_attach_observation_image|financial_record_receipt_correction)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
+            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_refresh_(?:meter|subscriber)_balance|financial_append_source_ledger|financial_record_operation|financial_append_allocation_snapshot|financial_append_collection_treasury|financial_issue_receipt_document|financial_transition_receipt|financial_issue_invoice_document|financial_transition_invoice|financial_record_observation|financial_link_invoice_observations|financial_attach_observation_image|financial_record_receipt_correction|financial_transition_cash_session)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                 continue;
             }
             if (is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_read_trigger_metadata\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
