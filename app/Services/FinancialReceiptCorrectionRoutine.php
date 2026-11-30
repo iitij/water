@@ -91,6 +91,12 @@ final class FinancialReceiptCorrectionRoutine
                         RELEASE SAVEPOINT water_receipt_correction;
                         RESIGNAL;
                     END;
+                    -- A syntactically valid signature and a caller-provided key
+                    -- are not independent proof of a trusted Ed25519 signature.
+                    -- Fail closed until an isolated verifier issues a payload-bound permit.
+                    IF BINARY p_kind IN (BINARY 'attest_source', BINARY 'approve_batch') THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Independent signed refund verification required';
+                    END IF;
                     IF NOT COALESCE(p_payment > 0 AND p_actor > 0 AND p_recorded IS NOT NULL
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
