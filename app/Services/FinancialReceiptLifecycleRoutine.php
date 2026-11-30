@@ -23,7 +23,7 @@ final class FinancialReceiptLifecycleRoutine
             (IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_action VARCHAR(16),
              IN p_actor BIGINT UNSIGNED, IN p_reason TEXT, IN p_notes TEXT,
              IN p_via VARCHAR(16), IN p_stamp DATETIME, IN p_updated DATETIME)
-            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+            MODIFIES SQL DATA SQL SECURITY DEFINER main: BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE issuance_id BIGINT UNSIGNED DEFAULT NULL;
@@ -44,6 +44,8 @@ final class FinancialReceiptLifecycleRoutine
                 DECLARE meter_value BIGINT UNSIGNED;
                 DECLARE subscriber_value BIGINT UNSIGNED;
                 DECLARE retired_meter_value BIGINT UNSIGNED;
+                DECLARE void_reason_value TEXT;
+                DECLARE intent_request_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE audit_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE gated_audit_id BIGINT UNSIGNED DEFAULT NULL;
                 SAVEPOINT water_receipt_lifecycle;
@@ -55,7 +57,7 @@ final class FinancialReceiptLifecycleRoutine
                         RESIGNAL;
                     END;
                     IF NOT COALESCE(p_id > 0 AND p_actor > 0 AND p_stamp IS NOT NULL AND p_updated IS NOT NULL
-                        AND BINARY p_action IN (BINARY 'request', BINARY 'void', BINARY 'approve', BINARY 'reject'), 0)
+                        AND BINARY p_action IN (BINARY 'request', BINARY 'void', BINARY 'approve', BINARY 'reject', BINARY 'prove_intent'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition invalid';
                     END IF;
@@ -70,9 +72,9 @@ final class FinancialReceiptLifecycleRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuance_id FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
                     SELECT id, cash_session_id, void_requested_by, void_request_reason, void_requested_at,
-                        voided_at, voided_by, voided_via, void_decided_at, amount * 100, receipt_number, invoice_id, meter_id, subscriber_id, retired_meter_id
+                        voided_at, voided_by, voided_via, void_decided_at, amount * 100, receipt_number, invoice_id, meter_id, subscriber_id, retired_meter_id, void_reason
                         INTO source_id, session_id_value, requester_value, request_reason_value, requested_value,
-                        voided_value, voider_value, via_value, decided_value, minor_value, receipt_number_value, invoice_value, meter_value, subscriber_value, retired_meter_value
+                        voided_value, voider_value, via_value, decided_value, minor_value, receipt_number_value, invoice_value, meter_value, subscriber_value, retired_meter_value, void_reason_value
                         FROM payments WHERE id = p_id AND deleted_at IS NULL AND payment_method = 'cash' FOR UPDATE;
                     IF locked_scope IS NULL OR locked_period IS NULL OR issuance_id IS NULL OR source_id IS NULL
                         OR minor_value <= 0 OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
@@ -95,7 +97,7 @@ final class FinancialReceiptLifecycleRoutine
                         WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
                         AND BINARY r.guard_name = BINARY 'web' AND r.name IN ('super_admin','admin') FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM permissions q WHERE BINARY q.guard_name = BINARY 'web'
-                            AND ((BINARY p_action = BINARY 'request' OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'gated'))
+                            AND ((BINARY p_action IN (BINARY 'request', BINARY 'prove_intent') OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'gated'))
                                 AND q.name IN ('Void:Payment','void_payment')
                                 OR (BINARY p_action IN (BINARY 'approve', BINARY 'reject') OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'approval'))
                                 AND q.name IN ('payments.void.approve','Approve:Payment','approve_payment'))
@@ -104,6 +106,51 @@ final class FinancialReceiptLifecycleRoutine
                                 OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions r ON r.role_id = m.role_id
                                     WHERE r.permission_id = q.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')) FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition actor invalid';
+                    END IF;
+                    IF BINARY p_action = BINARY 'prove_intent' THEN
+                        IF NOT COALESCE(REGEXP_LIKE(p_notes,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                            AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000 AND p_via IS NULL,0)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.void_intent'
+                                AND BINARY a.entity_id=BINARY p_notes FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt intent invalid';
+                        END IF;
+                        IF voided_value IS NULL THEN
+                            IF NOT COALESCE(requested_value IS NOT NULL AND requester_value=p_actor AND decided_value IS NULL
+                                AND BINARY request_reason_value=BINARY p_reason,0)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations o WHERE BINARY o.operation_uuid=BINARY p_notes FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt intent pending source invalid';
+                            END IF;
+                            SELECT id INTO intent_request_id FROM audit_events a WHERE a.event='financial.void_request_gated'
+                                AND HEX(a.entity_type)='__PAYMENT_TYPE__' AND BINARY a.entity_id=BINARY CAST(p_id AS CHAR)
+                                AND a.actor_user_id=p_actor AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reason'))=BINARY p_reason
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.requested_at'))=BINARY CAST(requested_value AS CHAR)
+                                ORDER BY id DESC LIMIT 1 FOR UPDATE;
+                            IF intent_request_id IS NULL THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt intent request proof missing';
+                            END IF;
+                        ELSE
+                            IF NOT COALESCE(voider_value=p_actor AND BINARY via_value=BINARY 'gated'
+                                AND BINARY void_reason_value=BINARY p_reason,0)
+                                OR NOT EXISTS (SELECT 1 FROM transactions t JOIN financial_posting_events e
+                                    ON e.source_type='ledger_transaction' AND e.leg='subscriber' AND e.scope_key='water'
+                                    AND BINARY e.source_id=BINARY CAST(t.id AS CHAR) AND e.amount_minor=-minor_value
+                                    JOIN financial_posting_operations o ON BINARY o.operation_uuid=BINARY e.operation_uuid
+                                    AND o.scope_key='water' AND o.period_id=p_period
+                                    WHERE BINARY o.operation_uuid=BINARY p_notes AND t.reference_id=p_id
+                                    AND HEX(t.reference_type)='__PAYMENT_TYPE__' AND t.type='payment_reversal'
+                                    AND t.deleted_at IS NULL AND t.amount*100=-minor_value AND t.subscriber_id=subscriber_value
+                                    AND t.meter_id <=> meter_value AND t.retired_meter_id <=> retired_meter_value FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt intent reversal proof missing';
+                            END IF;
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.void_intent','void_intent',p_notes,
+                            JSON_OBJECT('payment_id',p_id,'reason',p_reason,'pending',JSON_EXTRACT(IF(voided_value IS NULL,'true','false'),'$'),
+                                'request_id',intent_request_id),'gated',p_stamp,p_stamp,p_stamp);
+                        SET audit_id=LAST_INSERT_ID();
+                        RELEASE SAVEPOINT water_receipt_lifecycle;
+                        SELECT audit_id, gated_audit_id;
+                        LEAVE main;
                     END IF;
                     IF BINARY p_action = BINARY 'request' OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'gated') THEN
                         SELECT value INTO threshold_value FROM settings WHERE BINARY __KEY__ = BINARY 'void_approval_threshold' FOR UPDATE;
@@ -196,6 +243,23 @@ final class FinancialReceiptLifecycleRoutine
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
             '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)), '__KEY__' => chr(96).'key'.chr(96),
         ]));
+    }
+
+    public function proveIntent(Payment $payment, int $actor, string $reason, string $uuid): void
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        $stamp = now()->utc()->format('Y-m-d H:i:s');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        try {
+            $statement->execute([$context['period_id'], $payment->id, 'prove_intent', $actor,
+                $reason, $uuid, null, $stamp, $stamp]);
+            $proof = $statement->fetch(\PDO::FETCH_ASSOC);
+        } finally {
+            $statement->closeCursor();
+        }
+        if ((int) ($proof['audit_id'] ?? 0) <= 0) throw new \DomainException('receipt_intent_audit_missing');
+        FinancialWriteGate::recordReceiptVoidAudit(\App\Models\AuditEvent::query()->findOrFail($proof['audit_id']));
     }
 
     public function transition(Payment $payment, GatedReceiptVoidWriter $writer): void
