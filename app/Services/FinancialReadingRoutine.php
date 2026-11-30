@@ -280,7 +280,7 @@ final class FinancialReadingRoutine
                                 AND m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__')
                                 OR EXISTS(SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id=m.role_id
                                     WHERE rp.permission_id=q.id AND m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'))));
-                    SET digest_value=SHA1(CONCAT(UNHEX('6ba7b8119dad11d180b400c04fd430c8'),'water:reading:auto:',p_id,':',sync_value));
+                    SET digest_value=SHA1(UNHEX(CONCAT('6ba7b8119dad11d180b400c04fd430c8',HEX(CONCAT('water:reading:auto:',p_id,':',sync_value)))));
                     SET uuid_value=CONCAT(SUBSTRING(digest_value,1,8),'-',SUBSTRING(digest_value,9,4),'-5',
                         SUBSTRING(digest_value,14,3),'-',LOWER(CONV((CONV(SUBSTRING(digest_value,17,1),16,10) & 3) | 8,10,16)),
                         SUBSTRING(digest_value,18,3),'-',SUBSTRING(digest_value,21,12));
