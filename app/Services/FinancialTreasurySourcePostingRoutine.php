@@ -90,7 +90,8 @@ final class FinancialTreasurySourcePostingRoutine
                                 OR (r.method='bank_transfer' AND BINARY v_channel=BINARY 'bank'))
                             AND EXISTS (SELECT 1 FROM transactions t WHERE t.reference_id=r.id
                                 AND HEX(t.reference_type)='__REFUND_TYPE__' AND t.type='payment_refund'
-                                AND t.subscriber_id=r.subscriber_id AND t.amount=r.amount AND t.deleted_at IS NULL FOR UPDATE)
+                                AND t.subscriber_id=r.subscriber_id AND t.meter_id IS NULL
+                                AND t.amount=-r.amount AND t.deleted_at IS NULL FOR UPDATE)
                             FOR UPDATE;
                         IF EXISTS (SELECT 1 FROM treasury_postings WHERE payment_refund_id=p_source FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury refund already posted';
