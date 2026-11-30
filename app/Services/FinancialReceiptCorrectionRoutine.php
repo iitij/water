@@ -55,7 +55,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -68,7 +68,64 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
-                    IF BINARY p_kind=BINARY 'request' THEN
+                    IF BINARY p_kind=BINARY 'prove_refund' THEN
+                        IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
+                            OR p_minor IS NOT NULL OR p_method IS NOT NULL OR p_destination IS NULL
+                            OR CHAR_LENGTH(TRIM(p_evidence)) NOT BETWEEN 20 AND 2000
+                            OR BINARY p_reason<>BINARY 'Completed refund proof'
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web') THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund proof authority invalid';
+                        END IF;
+                        SELECT JSON_OBJECT('refund_id',r.id,'payment_id',r.payment_id,'recorded_by',r.recorded_by,
+                            'account_id',t.treasury_account_id,'posting_id',t.id,'operation_uuid',o.operation_uuid,
+                            'amount_minor',CAST(r.amount*100 AS SIGNED),'reference',r.disbursement_reference,
+                            'effective_on',CAST(r.disbursed_on AS CHAR),'confirmation',p_evidence)
+                            INTO intent_value FROM payment_refunds r
+                            JOIN payments p ON p.id=r.payment_id AND p.subscriber_id=r.subscriber_id
+                            JOIN treasury_postings t ON t.payment_refund_id=r.id AND t.kind='payment_refund'
+                                AND t.amount_minor=-r.amount*100 AND t.effective_on=r.disbursed_on
+                                AND t.posted_by=r.recorded_by AND t.evidence_reference=r.disbursement_reference
+                            JOIN treasury_accounts a ON a.id=t.treasury_account_id AND a.channel='cash'
+                            JOIN transactions l ON l.reference_id=r.id AND HEX(l.reference_type)='__REFUND_TYPE__'
+                                AND l.type='payment_refund' AND l.subscriber_id=r.subscriber_id
+                                AND l.amount=-r.amount AND l.deleted_at IS NULL
+                            JOIN financial_posting_operations o ON o.operation_uuid=p_reference AND o.scope_key='water'
+                                AND o.period_id=p_period AND o.effective_on=p_day
+                            JOIN financial_posting_events e ON e.operation_uuid=o.operation_uuid AND e.scope_key='water'
+                                AND e.source_type='ledger_transaction' AND e.leg='subscriber'
+                                AND e.source_id=CAST(l.id AS CHAR) AND e.amount_minor=-r.amount*100 AND e.currency='YER'
+                            JOIN financial_posting_events f ON f.operation_uuid=o.operation_uuid AND f.scope_key='water'
+                                AND f.source_type='treasury_posting' AND f.leg='treasury'
+                                AND f.source_id=CAST(t.id AS CHAR) AND f.amount_minor=-r.amount*100 AND f.currency='YER'
+                            JOIN audit_events q ON q.event='financial.completed_cash_refund_requested'
+                                AND q.entity_type='completed_cash_refund_request' AND q.entity_id=o.operation_uuid
+                                AND q.source='internal' AND q.actor_user_id=r.recorded_by
+                                AND JSON_EXTRACT(q.`after`,'$.payment_id')=r.payment_id
+                                AND JSON_EXTRACT(q.`after`,'$.account_id')=a.id
+                                AND JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount'))=CAST(r.amount AS CHAR)
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference'))=BINARY r.disbursement_reference
+                                AND JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date'))=CAST(r.disbursed_on AS CHAR)
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reason'))=BINARY r.reason
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.evidence'))=BINARY r.evidence
+                            WHERE r.id=p_payment AND r.method='treasury_cash' AND t.treasury_account_id=p_destination
+                                AND r.recorded_by<>p_actor AND p.user_id<>p_actor AND r.disbursed_on=p_day
+                                AND NOT EXISTS (SELECT 1 FROM cash_sessions s WHERE s.id=p.cash_session_id AND s.user_id=p_actor)
+                                AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE x.operation_uuid=o.operation_uuid
+                                    AND x.id NOT IN (e.id,f.id)) FOR UPDATE;
+                        IF intent_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund proof source invalid';
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.completed_cash_refund',CONVERT(UNHEX('__REFUND_TYPE__') USING utf8mb4),
+                            CAST(p_payment AS CHAR),intent_value,'internal',p_recorded,p_recorded,p_recorded);
+                        SET doc_value=LAST_INSERT_ID();
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS id;
+                        LEAVE main;
+                    ELSEIF BINARY p_kind=BINARY 'request' THEN
                         IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
                             OR NOT COALESCE(p_destination>0 AND p_minor BETWEEN 1 AND 999999999999
                                 AND REGEXP_LIKE(p_reference,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
@@ -176,8 +233,16 @@ final class FinancialReceiptCorrectionRoutine
             SQL;
         DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
             '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)),
+            '__REFUND_TYPE__' => strtoupper(bin2hex(PaymentRefund::class)),
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
         ]));
+    }
+
+    public function proveCompletedRefund(PaymentRefund $refund, int $account, string $uuid, int $reviewer, string $confirmation): void
+    {
+        $context = FinancialWriteGate::currentContext();
+        $this->call([$context['period_id'], 'prove_refund', $refund->id, $reviewer, $account, null,
+            $uuid, null, $context['effective_on'], 'Completed refund proof', $confirmation, now()->utc()->format('Y-m-d H:i:s')]);
     }
 
     public function requestCompletedRefund(array $intent): \App\Models\AuditEvent

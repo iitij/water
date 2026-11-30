@@ -246,11 +246,16 @@ final class GatedRefundWriter
                 $result = ['refund' => $refund, 'posting' => $posting, 'transaction_id' => (int) $entry->id, 'registry_created' => $created];
                 if ($reviewer !== null) {
                     if ($created) {
-                        app(AuditLogger::class)->recordRequired('financial.completed_cash_refund', [
-                            'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
-                            'actor_user_id' => $reviewer->id,
-                            'after' => $this->completedProof($refund, (int) $posting['id'], $accountId, $uuid, $confirmation),
-                            'source' => 'internal']);
+                        if (FinancialCashControlRoutine::enabled()) {
+                            app(FinancialReceiptCorrectionRoutine::class)->proveCompletedRefund($refund, $accountId,
+                                $uuid, (int) $reviewer->id, $confirmation);
+                        } else {
+                            app(AuditLogger::class)->recordRequired('financial.completed_cash_refund', [
+                                'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
+                                'actor_user_id' => $reviewer->id,
+                                'after' => $this->completedProof($refund, (int) $posting['id'], $accountId, $uuid, $confirmation),
+                                'source' => 'internal']);
+                        }
                     }
                     $this->verifyCompletedEvidence($refund, (int) $posting['id'], $accountId, $uuid, $reviewer, $confirmation);
                     if ($resolution && $created && ! $batch) {
