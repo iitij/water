@@ -205,9 +205,11 @@ final class TreasuryRegisterService
                     $reserve->assertOrdinaryOutflow($accountId, SignedMinor::negate($amount), $date, $handover ? null : $sourceId);
                 }
             }
-            $id = DB::table('treasury_postings')->insertGetId($record + [
-                'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            $id = FinancialCashControlRoutine::enabled()
+                ? app(FinancialTreasurySourcePostingRoutine::class)->post($record, $actor, $source, $gatedHandover)
+                : DB::table('treasury_postings')->insertGetId($record + [
+                    'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
             $this->requiredAudit('treasury.posted', [
                 'entity_type' => 'treasury_posting', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
             ]);

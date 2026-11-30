@@ -16,7 +16,6 @@ final class FinancialPostingSurface
             'subscribers',
         ],
         'treasury_custody_transfers' => [
-            'treasury_postings',
         ],
         'cash_count_adjustments' => [
         ],

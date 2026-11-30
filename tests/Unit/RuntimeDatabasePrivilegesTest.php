@@ -196,6 +196,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_cash_control\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_held_cash\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_collection_evidence\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_post_treasury_source\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_meter_balance\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_operation\x60 TO 'runtime'@'localhost'",
@@ -235,7 +236,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         foreach (['custody_shortage_recoveries', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments',
             'treasury_held_cash_liabilities', 'treasury_held_cash_assignments', 'treasury_held_cash_payout_authorizations',
             'treasury_held_cash_payout_cancellations', 'treasury_held_cash_payouts', 'treasury_held_cash_credits',
-            'late_receipt_reviews', 'noncash_collection_claims'] as $table) {
+            'late_receipt_reviews', 'noncash_collection_claims', 'treasury_postings'] as $table) {
             $grant = "GRANT INSERT ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             $result = $service->evaluatePostingWriteManifest('water_test', [...$safe, $grant]);
             self::assertFalse($result['accepted']);

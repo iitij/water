@@ -391,6 +391,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'treasury_held_cash_payouts' => 'operation_uuid', 'treasury_held_cash_credits' => 'id'] as $table => $column) {
                         $deny("INSERT INTO {$table} ({$column}) SELECT {$column} FROM {$table} WHERE 1 = 0");
                     }
+                    $deny('INSERT INTO treasury_postings (id) SELECT id FROM treasury_postings WHERE 1 = 0');
                     $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
                     $deny('INSERT INTO payment_refunds (id) SELECT id FROM payment_refunds WHERE 1 = 0');
                     $deny('INSERT INTO payment_account_transfers (id) SELECT id FROM payment_account_transfers WHERE 1 = 0');
@@ -1449,8 +1450,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             ]], $postingNow));
                     });
                 $this->fail('Recovery posting committed without its approved document.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            } catch (\Illuminate\Database\QueryException $error) {
+                $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142,1143]);
             }
             $this->assertDatabaseMissing('treasury_postings', ['evidence_reference' => 'QA-MISSING-RECOVERY']);
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $missingRecoveryUuid]);
