@@ -41,6 +41,10 @@ final class FinancialHttpWriteBoundary
             || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval)\z/', $path) === 1
             || preg_match('/\Aapi\/noncash-claims\/[1-9][0-9]*\/(?:clear|reject)\z/', $path) === 1
             || preg_match('/\Aapi\/late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-cash|clear-bank)\z/', $path) === 1
+            || preg_match('/\Aapi\/payments\/[1-9][0-9]*\/completed-cash-refund-requests\z/', $path) === 1
+            || preg_match('/\Aapi\/completed-cash-refund-requests\/[0-9a-f-]{36}\/(?:close|resolution-proposal|resolution-document|resolution-document-review|resolution-source-attestation)\z/', $path) === 1
+            || in_array($path, ['api/completed-cash-refund-settlements/readiness', 'api/completed-cash-refund-settlements/settle',
+                'api/completed-cash-refund-settlements/renew'], true)
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/bank-statements\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/bank-statements\/[1-9][0-9]*\/(?:fees|matches)\z/', $path) === 1;
         abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST' && $allowed, 403);
