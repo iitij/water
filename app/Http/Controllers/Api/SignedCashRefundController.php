@@ -86,9 +86,9 @@ final class SignedCashRefundController extends ApiController
             $this->bytes($d['document_base64']), $d['confirmation'], now()->toDateTimeImmutable()));
     }
 
-    public function attestSource(Request $request, string $uuid, CompletedCashRefundRequest $service)
+    private function sourceInput(Request $request): array
     {
-        $d = $this->input($request, [
+        return $this->input($request, [
             'proposal_id' => ['required', 'integer', 'min:1'],
             'document_id' => ['required', 'integer', 'min:1'],
             'issuer' => ['required', 'string', 'min:3', 'max:64'],
@@ -96,9 +96,30 @@ final class SignedCashRefundController extends ApiController
             'signature' => ['required', 'string', 'size:88'],
             'substantive_review' => ['required', 'string', 'min:20', 'max:2000'],
         ]);
-        return $this->respond(fn () => $service->attestResolutionSource($request->user(), strtolower($uuid),
+    }
+
+    public function attestSource(Request $request, string $uuid, CompletedCashRefundRequest $service)
+    {
+        $d = $this->sourceInput($request);
+        return $this->respond(function () use ($request, $uuid, $service, $d) {
+            $now = now()->toDateTimeImmutable();
+            $permit = \App\Services\FinancialCashControlRoutine::enabled()
+                ? app(\App\Services\RefundPermitTransport::class)->obtain($request, 'source/'.strtolower($uuid), $d)
+                : null;
+            return $service->attestResolutionSource($request->user(), strtolower($uuid),
+                $this->positive($d['proposal_id']), $this->positive($d['document_id']), $d['issuer'],
+                $d['source_reference'], $d['signature'], $d['substantive_review'], $now, $permit);
+        });
+    }
+
+    public function authorizeSource(Request $request, string $uuid, CompletedCashRefundRequest $service)
+    {
+        app(\App\Services\RefundPermitTransport::class)->admit($request);
+        $d = $this->sourceInput($request);
+        $ticket = $service->prepareResolutionSourcePermit($request->user(), strtolower($uuid),
             $this->positive($d['proposal_id']), $this->positive($d['document_id']), $d['issuer'],
-            $d['source_reference'], $d['signature'], $d['substantive_review'], now()->toDateTimeImmutable()));
+            $d['source_reference'], $d['signature'], $d['substantive_review'], now()->toDateTimeImmutable());
+        return response()->json(['permit' => $ticket], 200, ['Cache-Control' => 'no-store']);
     }
 
     private function selections(array $members, bool $signed): array
@@ -155,8 +176,23 @@ final class SignedCashRefundController extends ApiController
     public function settle(Request $request, CompletedCashRefundRequest $service)
     {
         [$d, $account, $proposals, $attestations] = $this->groupInput($request, true, 'post');
-        return $this->respond(fn () => $service->postMixedResolution($request->user(), $account,
-            $proposals, $attestations, $d['confirmation'], now()->toDateTimeImmutable()));
+        return $this->respond(function () use ($request, $service, $account, $proposals, $attestations, $d) {
+            $now = now()->toDateTimeImmutable();
+            $permit = \App\Services\FinancialCashControlRoutine::enabled()
+                ? app(\App\Services\RefundPermitTransport::class)->obtain($request, 'batch', $d)
+                : null;
+            return $service->postMixedResolution($request->user(), $account,
+                $proposals, $attestations, $d['confirmation'], $now, $permit);
+        });
+    }
+
+    public function authorizeBatch(Request $request, CompletedCashRefundRequest $service)
+    {
+        app(\App\Services\RefundPermitTransport::class)->admit($request);
+        [$d, $account, $proposals, $attestations] = $this->groupInput($request, true, 'post');
+        $ticket = $service->prepareMixedResolutionPermit($request->user(), $account,
+            $proposals, $attestations, $d['confirmation'], now()->toDateTimeImmutable());
+        return response()->json(['permit' => $ticket], 200, ['Cache-Control' => 'no-store']);
     }
 
     public function renew(Request $request, CompletedCashRefundRequest $service)
