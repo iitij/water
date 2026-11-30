@@ -52,7 +52,6 @@ final class FinancialPostingSurface
             'treasury_bank_collections',
         ],
         'bank_reconciliation' => [
-            'treasury_bank_fees',
         ],
         'registry_audit' => [
             'audit_events',

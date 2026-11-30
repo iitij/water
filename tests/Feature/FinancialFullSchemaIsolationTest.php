@@ -2522,11 +2522,44 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
                 $this->postJson($feePath, $fee + ['amount' => '1.00'], $reviewHeaders)->assertUnprocessable();
                 $this->postJson($feePath, array_diff_key($fee, ['operation_uuid' => true]), $reviewHeaders)->assertUnprocessable();
-                $feeResult = $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()
-                    ->assertJsonPath('reconciliation.fully_matched', false)->json();
-                $this->assertSame(50, (int) $feeResult['fee']['amount_minor']);
-                $this->assertSame(-50, (int) $feeResult['posting']['amount_minor']);
-                $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()->assertJsonPath('fee.id', $feeResult['fee']['id']);
+                $this->postJson($feePath, $fee, $reviewHeaders)->assertStatus(409);
+                $deny('INSERT INTO treasury_bank_fees (id) SELECT id FROM treasury_bank_fees WHERE 1 = 0');
+                config(['database.financial_http_write_worker' => false,
+                    'database.financial_bank_import_worker' => true,
+                    'database.financial_bank_authorizer_identity' => 'water_full_authorizer@%',
+                    'database.financial_bank_executor_identity' => 'water_full_bank_executor@%',
+                    'database.financial_bank_executor_connection' => 'full_bank_executor']);
+                try {
+                    $db->setDefaultConnection('full_authorizer');
+                    app('auth')->forgetGuards();
+                    $this->postJson($feePath, $fee, $requestHeaders)->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $feeResult = $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()
+                        ->assertJsonPath('reconciliation.fully_matched', false)->json();
+                    $this->assertSame(50, (int) $feeResult['fee']['amount_minor']);
+                    $this->assertSame(-50, (int) $feeResult['posting']['amount_minor']);
+                    $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()->assertJsonPath('fee.id', $feeResult['fee']['id']);
+                    $this->postJson($feePath, array_replace($fee, ['reason' => 'Changed synthetic fee evidence reason']), $reviewHeaders)->assertStatus(409);
+                } finally {
+                    config(['database.financial_bank_import_worker' => false,
+                        'database.financial_bank_authorizer_identity' => null,
+                        'database.financial_bank_executor_identity' => null,
+                        'database.financial_bank_executor_connection' => 'financial_bank_executor',
+                        'database.financial_http_write_worker' => true]);
+                    $db->purge('full_authorizer');
+                    $db->purge('full_bank_executor');
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                }
+                // Independently recompute the exact stored source and registry
+                // bytes using the existing PHP verifiers, not the SQL generator.
+                DB::transaction(function () use ($feeResult, $fee): void {
+                    $leg = app(\App\Services\TreasuryAdjustmentEvidence::class)->leg((int) $feeResult['posting']['id']);
+                    $event = DB::table('financial_posting_events')->where('operation_uuid', $fee['operation_uuid'])->sole();
+                    $this->assertSame($leg['source_hash'], $event->source_hash);
+                    $op = DB::table('financial_posting_operations')->where('operation_uuid', $fee['operation_uuid'])->sole();
+                    app(\App\Services\FinancialPostingRegistry::class)->verifyPeriod('water', (int) $op->period_id);
+                });
                 $this->assertDatabaseCount('bank_statements', 1);
                 $this->assertDatabaseCount('bank_statement_lines', 2);
                 $this->assertDatabaseCount('treasury_bank_fees', 1);

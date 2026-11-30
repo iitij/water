@@ -72,6 +72,11 @@ final class BankReconciliationController extends ApiController
             'amount' => ['prohibited'], 'effective_on' => ['prohibited'], 'account_id' => ['prohibited'],
         ]);
         try {
+            if (config('database.financial_bank_import_worker') === true) {
+                $request->validate(['operation_uuid' => ['required', 'uuid']]);
+                return response()->json($service->recordFee($request->user(), $id, (int) $data['line_id'],
+                    $data['reference'], $data['reason'], $data['evidence'], null, strtolower($data['operation_uuid'])));
+            }
             if (config('database.financial_http_write_worker') === true
                 || config('financial_candidate.bank_fees') === true
                 || \Illuminate\Support\Facades\DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {

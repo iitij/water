@@ -158,7 +158,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             'held_cash_release_proposals', 'held_cash_release_withdrawals',
             'held_cash_release_journal', 'held_cash_shadow_reinstatements',
             'payment_refunds', 'payment_account_transfers',
-            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'treasury_bank_fees',
+            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments',
             'treasury_bank_collections', 'treasury_late_cash_receipts', 'treasury_accounts'] as $table) {
             foreach (['UPDATE', 'DELETE'] as $privilege) {
                 $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";

@@ -55,3 +55,7 @@ At d41f894 all three workflows succeeded (46334061157, 46334061184, 46334061247)
 ## Bank matching checkpoint
 
 At 4d6c50b all three workflows passed. New manual matches use the same independently authenticated bank evidence process and one-use permit. Automatic fee/collection matches derive actor/evidence from their existing posting source within the parent transaction; the runtime loses direct INSERT on bank_statement_matches. The parent fee/collection operations still retain source/posting DML, so the automatic match capability is not independent business authorization. 31 direct INSERT tables remain. No production activation.
+
+## Bank fee checkpoint
+
+At 5307410 all three workflows passed. This package introduces the independently authorized fee operation (fee, treasury posting, bank match, audit and canonical registry envelope in one transaction), routes the candidate API through the existing independent bank process and removes direct INSERT on treasury_bank_fees. The integrated fixture independently recomputes the stored registry and fee provenance using the existing PHP verifiers. 30 direct INSERT tables remain in the candidate manifest; bank collection and shared posting/registry authority still need migration. No production activation.

@@ -438,7 +438,7 @@ final class BankReconciliationService
     }
 
     /** A bank charge is an already executed outflow, never a balancing plug. */
-    public function recordFee(User $actor, int $id, int $lineId, string $reference, string $reason, string $evidence, ?GatedBankFeeWriter $gatedWriter = null): array
+    public function recordFee(User $actor, int $id, int $lineId, string $reference, string $reason, string $evidence, ?GatedBankFeeWriter $gatedWriter = null, ?string $authorizedUuid = null): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
         $reference = mb_strtoupper(trim($reference));
@@ -450,6 +450,40 @@ final class BankReconciliationService
             $this->reject('fee', 'يلزم مرجع فريد وسبب مستقل ودليل على رسوم البنك الفعلية.');
         }
 
+        if (config('database.financial_bank_import_worker') === true) {
+            $boundary = app(FinancialBankImportBoundary::class);
+            $boundary->connections();
+            $authenticated = request()->user();
+            abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+                && ! $authenticated->isCurrentlyDisabled(), 403);
+            if (! is_string($authorizedUuid) || ! preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $authorizedUuid)) {
+                throw new \DomainException('posting_uuid');
+            }
+            $statement = DB::table('bank_statements')->find($id);
+            $line = DB::table('bank_statement_lines')->where('bank_statement_id', $id)->find($lineId);
+            abort_unless($statement && $line, 404);
+            $account = DB::table('treasury_accounts')->find($statement->treasury_account_id);
+            abort_unless($account && $account->channel === 'bank', 409);
+            abort_if((int) $statement->imported_by === (int) $actor->id, 403);
+            abort_unless($this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $id)->get()), 409);
+            if ($this->bankMinor($line->amount_minor) >= 0 || $line->booked_on < $account->opening_on) $this->reject('line_id', 'الرسوم تتطلب حركة خصم بنكية فعلية بعد الافتتاح.');
+            $this->date($line->booked_on);
+            $expected = ['treasury_account_id' => (int) $account->id, 'bank_statement_line_id' => $lineId,
+                'amount_minor' => -$this->bankMinor($line->amount_minor), 'charged_on' => $line->booked_on,
+                'reference' => $reference, 'reason' => $reason, 'evidence' => $evidence, 'approved_by' => $actor->id];
+            $existing = DB::table('treasury_bank_fees')->where('bank_statement_line_id', $lineId)->first();
+            $feeId = $existing ? (int) $existing->id : $boundary->fee($actor, $id, $lineId, $reference, $reason, $evidence, $authorizedUuid, $line->booked_on);
+            return DB::transaction(function () use ($feeId, $expected, $authorizedUuid, $statement, $account): array {
+                $fee = DB::table('treasury_bank_fees')->where('id', $feeId)->sole();
+                foreach ($expected as $key => $value) abort_unless((string) $fee->$key === (string) $value, 409);
+                $posting = DB::table('treasury_postings')->where('treasury_bank_fee_id', $feeId)->sole();
+                abort_unless($this->checkFeePosting($posting), 409);
+                $event = DB::table('financial_posting_events')->where('scope_key', 'water')
+                    ->where('source_type', 'treasury_posting')->where('source_id', (string) $posting->id)->where('leg', 'treasury')->sole();
+                abort_unless($event->operation_uuid === $authorizedUuid, 409);
+                return ['fee' => (array) $fee, 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];
+            });
+        }
         return DB::transaction(function () use ($actor, $id, $lineId, $reference, $reason, $evidence, $gatedWriter): array {
             $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
             if ($scope && ! ($gatedWriter !== null && $gatedWriter->allowsMutation($id, $lineId, (int) $actor->id))) {
@@ -507,6 +541,9 @@ final class BankReconciliationService
                 ->whereNotIn('id', DB::table('bank_statement_matches')->select('treasury_posting_id'))->exists(),
                 409, 'توجد حركة خصم غير مطابقة بالمبلغ نفسه؛ يجب مراجعتها قبل تسجيل رسوم جديدة.');
 
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('bank_fee_independent_process_required');
+            }
             $feeId = DB::table('treasury_bank_fees')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             $postingId = DB::table('treasury_postings')->insertGetId([
                 'treasury_account_id' => $account->id, 'treasury_bank_fee_id' => $feeId,

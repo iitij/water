@@ -51,7 +51,7 @@ final class FinancialOperationPermit
             DECLARE current_version BIGINT UNSIGNED DEFAULT NULL;
             IF NOT COALESCE(REGEXP_LIKE(p_ticket, '^[0-9a-f]{64}$', 'c')
                 AND REGEXP_LIKE(p_payload_hash, '^[0-9a-f]{64}$', 'c')
-                AND BINARY p_operation IN (BINARY 'bank_statement_import', BINARY 'bank_statement_match')
+                AND BINARY p_operation IN (BINARY 'bank_statement_import', BINARY 'bank_statement_match', BINARY 'bank_fee_record')
                 AND p_actor > 0 AND p_period > 0, 0) THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial permit identity invalid';
             END IF;
