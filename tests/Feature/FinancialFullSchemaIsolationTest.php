@@ -744,7 +744,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->fail('Untracked invoice detail committed.');
                 } catch (DomainException $error) {
                     $this->assertSame('financial_gate_invoice_detail_mismatch', $error->getMessage());
-                } catch (QueryException $error) {
+                } catch (\PDOException $error) {
                     $this->assertSame(1644, (int) $error->errorInfo[1]);
                     $this->assertSame('Observation cancellation link invalid', $error->errorInfo[2]);
                 }

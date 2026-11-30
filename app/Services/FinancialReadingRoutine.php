@@ -140,7 +140,10 @@ final class FinancialReadingRoutine
                 DECLARE bill_value DATE;
                 DECLARE void_value DATETIME;
                 DECLARE expected_count BIGINT UNSIGNED;
-                DECLARE actual_count BIGINT UNSIGNED;
+                DECLARE actual_count BIGINT UNSIGNED DEFAULT 0;
+                DECLARE last_detail_id BIGINT UNSIGNED DEFAULT 0;
+                DECLARE detail_id BIGINT UNSIGNED;
+                DECLARE reading_id_value BIGINT UNSIGNED;
                 SAVEPOINT water_observation_link;
                 ROLLBACK TO SAVEPOINT water_observation_link;
                 BEGIN
@@ -186,9 +189,7 @@ final class FinancialReadingRoutine
                                 WHERE l.invoice_id = p_id AND (r.is_invoiced <> 0 OR r.invoice_id IS NOT NULL) FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation issue link invalid';
                         END IF;
-                        UPDATE readings SET invoice_id = p_id, is_invoiced = 1, updated_at = p_recorded
-                            WHERE meter_id = meter_value AND deleted_at IS NULL AND is_invoiced = 0 AND invoice_id IS NULL
-                            AND id IN (SELECT reading_id FROM invoice_tariff_lines WHERE invoice_id = p_id);
+
                     ELSE
                         IF status_value <> 'cancelled' OR void_value IS NULL
                             OR DATE(DATE_ADD(void_value, INTERVAL 3 HOUR)) <> DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
@@ -197,11 +198,34 @@ final class FinancialReadingRoutine
                                 AND subscriber_id = subscriber_value AND meter_id = meter_value AND amount = total_value FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation cancellation link invalid';
                         END IF;
-                        UPDATE readings SET invoice_id = NULL, is_invoiced = 0, updated_at = p_recorded
-                            WHERE meter_id = meter_value AND invoice_id = p_id AND is_invoiced = 1 AND deleted_at IS NULL
-                            AND id IN (SELECT reading_id FROM invoice_tariff_lines WHERE invoice_id = p_id);
+
                     END IF;
-                    SET actual_count = ROW_COUNT();
+                    -- Read detail identities separately. The reading UPDATE
+                    -- triggers themselves lock tariff lines; MySQL forbids
+                    -- reading those lines in the invoking UPDATE subquery.
+                    WHILE actual_count < expected_count DO
+                        SET detail_id = NULL;
+                        SET reading_id_value = NULL;
+                        SELECT id, reading_id INTO detail_id, reading_id_value FROM invoice_tariff_lines
+                            WHERE invoice_id = p_id AND id > last_detail_id ORDER BY id LIMIT 1 FOR UPDATE;
+                        IF detail_id IS NULL OR reading_id_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation link count mismatch';
+                        END IF;
+                        IF BINARY p_action = BINARY 'issue' THEN
+                            UPDATE readings SET invoice_id = p_id, is_invoiced = 1, updated_at = p_recorded
+                                WHERE id = reading_id_value AND meter_id = meter_value AND deleted_at IS NULL
+                                AND is_invoiced = 0 AND invoice_id IS NULL;
+                        ELSE
+                            UPDATE readings SET invoice_id = NULL, is_invoiced = 0, updated_at = p_recorded
+                                WHERE id = reading_id_value AND meter_id = meter_value AND invoice_id = p_id
+                                AND is_invoiced = 1 AND deleted_at IS NULL;
+                        END IF;
+                        IF ROW_COUNT() <> 1 THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation link count mismatch';
+                        END IF;
+                        SET last_detail_id = detail_id;
+                        SET actual_count = actual_count + 1;
+                    END WHILE;
                     IF actual_count <> expected_count THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation link count mismatch';
                     END IF;
