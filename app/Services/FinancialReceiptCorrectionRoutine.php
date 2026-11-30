@@ -58,6 +58,22 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE source_reference VARCHAR(150);
                 DECLARE source_signature VARCHAR(88);
                 DECLARE source_key VARCHAR(64);
+                DECLARE batch_binding JSON;
+                DECLARE batch_ids JSON;
+                DECLARE batch_item JSON;
+                DECLARE batch_uuid VARCHAR(36);
+                DECLARE batch_proposal BIGINT UNSIGNED;
+                DECLARE batch_attestation BIGINT UNSIGNED;
+                DECLARE batch_minor BIGINT;
+                DECLARE batch_posting BOOLEAN;
+                DECLARE batch_count INT;
+                DECLARE batch_index INT DEFAULT 0;
+                DECLARE batch_total DECIMAL(65,0) DEFAULT 0;
+                DECLARE batch_posted DECIMAL(65,0) DEFAULT 0;
+                DECLARE batch_recorded BIGINT;
+                DECLARE batch_observed BIGINT;
+                DECLARE batch_seen JSON;
+                DECLARE batch_valid BIGINT;
                 SAVEPOINT water_receipt_correction;
                 ROLLBACK TO SAVEPOINT water_receipt_correction;
                 BEGIN
@@ -68,9 +84,9 @@ final class FinancialReceiptCorrectionRoutine
                     END;
                     IF NOT COALESCE(p_payment > 0 AND p_actor > 0 AND p_recorded IS NOT NULL
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
-                        AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
+                        AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source', BINARY 'approve_batch'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -83,6 +99,138 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF BINARY p_kind=BINARY 'approve_batch' THEN
+                        SET statement_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.binding'));
+                        SET predecessor_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.ids'));
+                        IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
+                            OR NOT COALESCE(JSON_LENGTH(p_reason)=2 AND JSON_VALID(statement_bytes)
+                                AND JSON_VALID(predecessor_bytes) AND p_destination>0 AND p_minor IS NULL
+                                AND BINARY p_reference=BINARY 'signed settlement' AND p_method IS NULL
+                                AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 2000
+                                AND p_day=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR)),0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web' FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE
+                                (a.event='financial.completed_cash_refund_batch_approved' AND BINARY a.entity_id=BINARY CAST(p_payment AS CHAR))
+                                OR (a.event='financial.completed_cash_refund_resolution_approved' AND JSON_EXTRACT(a.`after`,'$.count_id')=p_payment) FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch authority invalid';
+                        END IF;
+                        SET batch_binding=CAST(statement_bytes AS JSON);
+                        SET batch_ids=CAST(predecessor_bytes AS JSON);
+                        SET batch_count=JSON_LENGTH(JSON_EXTRACT(batch_binding,'$.sources'));
+                        SET batch_seen=JSON_OBJECT();
+                        IF NOT COALESCE(JSON_LENGTH(batch_binding)=10 AND JSON_TYPE(batch_ids)='OBJECT'
+                            AND JSON_TYPE(JSON_EXTRACT(batch_binding,'$.sources'))='ARRAY'
+                            AND batch_count BETWEEN 1 AND 50 AND JSON_LENGTH(batch_ids)=batch_count
+                            AND JSON_EXTRACT(batch_binding,'$.version')=1
+                            AND JSON_EXTRACT(batch_binding,'$.reviewer_id')=p_actor
+                            AND JSON_EXTRACT(batch_binding,'$.account_id')=p_destination
+                            AND JSON_EXTRACT(batch_binding,'$.count_id')=p_payment
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(batch_binding,'$.effective_on'))=BINARY CAST(p_day AS CHAR),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch binding invalid';
+                        END IF;
+                        SELECT c.recorded_minor,c.counted_minor INTO batch_recorded,batch_observed
+                            FROM treasury_cash_counts c JOIN treasury_cash_count_reviews v ON v.treasury_cash_count_id=c.id AND v.accepted=1
+                            JOIN treasury_accounts a ON a.id=c.treasury_account_id AND a.channel='cash'
+                            WHERE c.id=p_payment AND a.id=p_destination AND DATE(c.observed_at)=p_day
+                            AND c.counted_by<>v.reviewed_by AND p_actor NOT IN(c.counted_by,v.reviewed_by)
+                            AND NOT EXISTS (SELECT 1 FROM treasury_cash_counts n WHERE n.treasury_account_id=a.id AND n.id>c.id)
+                            AND NOT EXISTS (SELECT 1 FROM treasury_cash_adjustments x WHERE x.treasury_cash_count_id=c.id) FOR UPDATE;
+                        IF batch_recorded IS NULL OR batch_observed IS NULL
+                            OR NOT COALESCE(JSON_EXTRACT(batch_binding,'$.recorded_balance_minor')=batch_recorded
+                                AND JSON_EXTRACT(batch_binding,'$.observed_balance_minor')=batch_observed,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch count invalid';
+                        END IF;
+                        WHILE batch_index<batch_count DO
+                            SET batch_item=JSON_EXTRACT(batch_binding,CONCAT('$.sources[',batch_index,']'));
+                            SET batch_uuid=JSON_UNQUOTE(JSON_EXTRACT(batch_item,'$.operation_uuid'));
+                            SET batch_proposal=JSON_EXTRACT(batch_item,'$.proposal_id');
+                            SET batch_attestation=JSON_EXTRACT(batch_item,'$.attestation_id');
+                            SET batch_minor=JSON_EXTRACT(batch_item,'$.claimed_minor');
+                            SET batch_posting=BINARY JSON_UNQUOTE(JSON_EXTRACT(batch_item,'$.classification'))=BINARY 'posting_required';
+                            IF NOT COALESCE(JSON_LENGTH(batch_item)=9 AND REGEXP_LIKE(batch_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                                AND batch_proposal>0 AND batch_attestation>0 AND batch_minor>0
+                                AND JSON_EXTRACT(batch_ids,CONCAT('$."',batch_uuid,'"'))=batch_proposal
+                                AND JSON_CONTAINS_PATH(batch_seen,'one',CONCAT('$."',batch_uuid,'"'))=0,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch member invalid';
+                            END IF;
+                            SET batch_seen=JSON_SET(batch_seen,CONCAT('$."',batch_uuid,'"'),batch_proposal);
+                            SELECT COUNT(*) INTO batch_valid FROM audit_events z
+                                JOIN audit_events q ON q.id=JSON_EXTRACT(z.`after`,'$.request_id')
+                                    AND q.event='financial.completed_cash_refund_requested' AND BINARY q.entity_id=BINARY batch_uuid
+                                JOIN audit_events d ON d.id=JSON_EXTRACT(z.`after`,'$.decision_id')
+                                    AND d.event='financial.completed_cash_refund_closed' AND BINARY d.entity_id=BINARY batch_uuid
+                                    AND JSON_EXTRACT(d.`after`,'$.request_id')=q.id
+                                JOIN payments p ON p.id=JSON_EXTRACT(q.`after`,'$.payment_id')
+                                JOIN audit_events t ON t.id=batch_attestation AND t.event='financial.completed_cash_refund_source_attested'
+                                    AND JSON_EXTRACT(t.`after`,'$.proposal_id')=z.id
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.`after`,'$.operation_uuid'))=BINARY batch_uuid
+                                JOIN audit_events b ON b.id=JSON_EXTRACT(t.`after`,'$.document_id') AND b.event='financial.completed_cash_refund_document_recorded'
+                                    AND JSON_EXTRACT(b.`after`,'$.proposal_id')=z.id
+                                JOIN audit_events r ON r.id=JSON_EXTRACT(t.`after`,'$.byte_review_id') AND r.event='financial.completed_cash_refund_document_reviewed'
+                                    AND JSON_EXTRACT(r.`after`,'$.document_id')=b.id
+                                WHERE z.id=batch_proposal AND z.event IN ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_revised')
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(z.`after`,'$.operation_uuid'))=BINARY batch_uuid
+                                    AND JSON_EXTRACT(z.`after`,'$.count_id')=p_payment
+                                    AND JSON_EXTRACT(q.`after`,'$.account_id')=p_destination
+                                    AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount')) AS DECIMAL(14,2))*100=batch_minor
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(z.`after`,'$.classification'))=BINARY JSON_UNQUOTE(JSON_EXTRACT(batch_item,'$.classification'))
+                                    AND JSON_UNQUOTE(JSON_EXTRACT(z.`after`,'$.classification')) IN ('posting_required','no_disbursement','cash_returned')
+                                    AND JSON_EXTRACT(t.`after`,'$.trusted_signature_verified')=JSON_EXTRACT('true','$')
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.`after`,'$.public_key_sha256'))=BINARY SHA2(FROM_BASE64(JSON_UNQUOTE(JSON_EXTRACT(batch_item,'$.verified_public_key'))),256)
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.`after`,'$.public_key_sha256'))=BINARY JSON_UNQUOTE(JSON_EXTRACT(batch_item,'$.public_key_sha256'))
+                                    AND t.id>r.id AND r.id>b.id AND b.id>z.id
+                                    AND p_actor NOT IN(q.actor_user_id,d.actor_user_id,z.actor_user_id,p.user_id,t.actor_user_id,b.actor_user_id,r.actor_user_id)
+                                    AND NOT EXISTS (SELECT 1 FROM cash_sessions x WHERE x.id=p.cash_session_id AND x.user_id=p_actor)
+                                    AND NOT EXISTS (SELECT 1 FROM audit_events h WHERE h.event IN ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_revised')
+                                        AND BINARY JSON_UNQUOTE(JSON_EXTRACT(h.`after`,'$.operation_uuid'))=BINARY batch_uuid AND (h.id>z.id OR h.actor_user_id=p_actor))
+                                    AND NOT EXISTS (SELECT 1 FROM audit_events h WHERE h.event='financial.completed_cash_refund_resolution_approved'
+                                        AND BINARY h.entity_id=BINARY batch_uuid) FOR UPDATE;
+                            IF batch_valid<>1 THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch member source invalid';
+                            END IF;
+                            IF batch_posting THEN
+                                IF NOT EXISTS (SELECT 1 FROM financial_posting_operations o
+                                    JOIN financial_posting_events e ON BINARY e.operation_uuid=BINARY o.operation_uuid AND e.source_type='treasury_posting' AND e.leg='treasury'
+                                    JOIN treasury_postings x ON BINARY e.source_id=BINARY CAST(x.id AS CHAR) AND x.treasury_account_id=p_destination
+                                        AND x.kind='payment_refund' AND x.amount_minor=-batch_minor AND e.amount_minor=x.amount_minor
+                                    JOIN payment_refunds f ON f.id=x.payment_refund_id AND f.amount*100=batch_minor
+                                    JOIN audit_events a ON a.event='financial.completed_cash_refund' AND HEX(a.entity_type)='__REFUND_TYPE__'
+                                        AND BINARY a.entity_id=BINARY CAST(f.id AS CHAR) AND a.actor_user_id=p_actor
+                                        AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.operation_uuid'))=BINARY batch_uuid
+                                        AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.confirmation'))=BINARY p_evidence
+                                    WHERE BINARY o.operation_uuid=BINARY batch_uuid AND o.scope_key='water' AND o.period_id=p_period AND o.effective_on=p_day FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch posting missing';
+                                END IF;
+                                SET batch_posted=batch_posted+batch_minor;
+                            ELSEIF EXISTS (SELECT 1 FROM financial_posting_operations o WHERE BINARY o.operation_uuid=BINARY batch_uuid FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Unexpected refund batch posting';
+                            END IF;
+                            SET batch_total=batch_total+batch_minor;
+                            SET batch_index=batch_index+1;
+                        END WHILE;
+                        IF NOT COALESCE(batch_total=JSON_EXTRACT(batch_binding,'$.total_claimed_minor')
+                            AND batch_posted=JSON_EXTRACT(batch_binding,'$.posting_required_minor')
+                            AND batch_recorded-batch_posted=batch_observed,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch arithmetic invalid';
+                        END IF;
+                        SET intent_value=JSON_OBJECT('format',IF(batch_count=1 OR batch_total=batch_posted,'signed-v2','mixed-v1'),
+                            'account_id',p_destination,'count_id',p_payment,'incident_count',batch_count,
+                            'total_claimed_minor',CAST(batch_total AS SIGNED),'posting_required_minor',CAST(batch_posted AS SIGNED),
+                            'recorded_balance_minor',batch_recorded,'observed_balance_minor',batch_observed,
+                            'proposal_ids_json',predecessor_bytes,'source_binding_json',statement_bytes,
+                            'source_binding_sha256',SHA2(statement_bytes,256),'approved_on',CAST(p_day AS CHAR),
+                            'confirmation',p_evidence,'financial_posting_created',JSON_EXTRACT(IF(batch_posted>0,'true','false'),'$'));
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.completed_cash_refund_batch_approved','completed_cash_refund_request',CAST(p_payment AS CHAR),
+                            intent_value,'internal',p_recorded,p_recorded,p_recorded);
+                        SET doc_value=LAST_INSERT_ID();
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS id;
+                        LEAVE main;
+                    END IF;
                     IF BINARY p_kind IN (BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') THEN
                         SET predecessor_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.proposal'));
                         SET document_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.document'));
@@ -551,6 +699,19 @@ final class FinancialReceiptCorrectionRoutine
         $context = FinancialWriteGate::currentContext();
         $this->call([$context['period_id'], 'prove_refund', $refund->id, $reviewer, $account, null,
             $uuid, null, $context['effective_on'], 'Completed refund proof', $confirmation, now()->utc()->format('Y-m-d H:i:s')]);
+    }
+
+    public function approveSignedRefundBatch(int $accountId, int $countId, int $actor,
+        array $ids, array $binding, string $confirmation): \App\Models\AuditEvent
+    {
+        $context = FinancialWriteGate::currentContext();
+        $payload = json_encode(['ids' => json_encode($ids, JSON_THROW_ON_ERROR),
+            'binding' => json_encode($binding, JSON_THROW_ON_ERROR)], JSON_THROW_ON_ERROR);
+        return \App\Models\AuditEvent::query()->findOrFail($this->call([
+            $context['period_id'], 'approve_batch', $countId, $actor, $accountId, null,
+            'signed settlement', null, $context['effective_on'], $payload, $confirmation,
+            now()->utc()->format('Y-m-d H:i:s'),
+        ]));
     }
 
     public function attestRefundSource(\App\Models\AuditEvent $proposal, \App\Models\AuditEvent $document,
