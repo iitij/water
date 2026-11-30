@@ -239,10 +239,12 @@ final class TreasuryCashCountService
             $countId = FinancialCashControlRoutine::enabled()
                 ? app(FinancialCashControlRoutine::class)->count($record)
                 : DB::table('treasury_cash_counts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_recorded', [
-                'entity_type' => 'treasury_cash_count', 'entity_id' => $countId,
-                'actor_user_id' => $actor->id, 'after' => $record,
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_recorded', [
+                    'entity_type' => 'treasury_cash_count', 'entity_id' => $countId,
+                    'actor_user_id' => $actor->id, 'after' => $record,
+                ]);
+            }
             if ($gated) FinancialWriteGate::recordCashObservationWrite('count', (int) $countId);
             return $this->report(DB::table('treasury_cash_counts')->find($countId), $account);
         });
@@ -301,10 +303,12 @@ final class TreasuryCashCountService
             $reviewId = FinancialCashControlRoutine::enabled()
                 ? app(FinancialCashControlRoutine::class)->review($record)
                 : DB::table('treasury_cash_count_reviews')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_reviewed', [
-                'entity_type' => 'treasury_cash_count_review', 'entity_id' => $reviewId,
-                'actor_user_id' => $actor->id, 'after' => $record + ['financial_adjustment_created' => false],
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_reviewed', [
+                    'entity_type' => 'treasury_cash_count_review', 'entity_id' => $reviewId,
+                    'actor_user_id' => $actor->id, 'after' => $record + ['financial_adjustment_created' => false],
+                ]);
+            }
             if ($gated) FinancialWriteGate::recordCashObservationWrite('review', (int) $reviewId);
             return $this->report($count, $account);
         });
@@ -409,10 +413,12 @@ final class TreasuryCashCountService
             }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkAdjustmentPosting($posting)) throw new \LogicException('Cash adjustment source is inconsistent.');
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_adjusted', [
-                'entity_type' => 'treasury_cash_adjustment', 'entity_id' => $adjustmentId, 'actor_user_id' => $actor->id,
-                'after' => $record + ['adjusted_on' => $date, 'posting_id' => $postingId, 'subscriber_posting_created' => false],
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_adjusted', [
+                    'entity_type' => 'treasury_cash_adjustment', 'entity_id' => $adjustmentId, 'actor_user_id' => $actor->id,
+                    'after' => $record + ['adjusted_on' => $date, 'posting_id' => $postingId, 'subscriber_posting_created' => false],
+                ]);
+            }
             return ['adjustment' => (array) DB::table('treasury_cash_adjustments')->find($adjustmentId),
                 'posting' => (array) $posting, 'observation' => $this->report($count, $account)];
         }, 3);

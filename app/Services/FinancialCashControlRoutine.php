@@ -199,6 +199,12 @@ final class FinancialCashControlRoutine
                                 VALUES (v_account,p_reference,p_minor,p_balance,p_minor-p_balance,p_hash,p_evidence,p_actor,
                                     p_recorded,p_recorded,p_recorded);
                             SET v_document = LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'treasury.cash_count_recorded','treasury_cash_count',CAST(v_document AS CHAR),
+                                JSON_OBJECT('treasury_account_id',v_account,'reference',p_reference,'counted_minor',p_minor,
+                                    'recorded_minor',p_balance,'variance_minor',p_minor-p_balance,'ledger_hash',p_hash,
+                                    'evidence',p_evidence,'counted_by',p_actor,'observed_at',CAST(p_recorded AS CHAR)),
+                                'internal',p_recorded,p_recorded,p_recorded);
                         ELSE
                             IF NOT COALESCE(v_count > 0 AND v_counter > 0 AND v_counter <> p_actor
                                 AND v_observed <= p_recorded AND v_counted >= 0 AND v_book = v_actual
@@ -215,6 +221,12 @@ final class FinancialCashControlRoutine
                                 INSERT INTO treasury_cash_count_reviews (treasury_cash_count_id,reviewed_by,accepted,evidence,created_at,updated_at)
                                     VALUES (v_count,p_actor,p_accept,p_evidence,p_recorded,p_recorded);
                                 SET v_document = LAST_INSERT_ID();
+                                INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                VALUES (p_actor,'treasury.cash_count_reviewed','treasury_cash_count_review',CAST(v_document AS CHAR),
+                                    JSON_OBJECT('treasury_cash_count_id',v_count,'reviewed_by',p_actor,
+                                        'accepted',JSON_EXTRACT(IF(p_accept=1,'true','false'),'$'),'evidence',p_evidence,
+                                        'financial_adjustment_created',JSON_EXTRACT('false','$')),
+                                    'internal',p_recorded,p_recorded,p_recorded);
                             ELSE
                                 SELECT id INTO v_review FROM treasury_cash_count_reviews WHERE treasury_cash_count_id = v_count
                                     AND accepted = 1 AND reviewed_by <> v_counter AND created_at >= v_observed
@@ -245,6 +257,14 @@ final class FinancialCashControlRoutine
                                     effective_on,evidence_reference,posted_by,created_at,updated_at) VALUES (v_account,v_document,
                                     'cash_count_adjustment',v_variance,p_day,p_reference,p_actor,p_recorded,p_recorded);
                                 SET v_posting = LAST_INSERT_ID();
+                                INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                VALUES (p_actor,'treasury.cash_count_adjusted','treasury_cash_adjustment',CAST(v_document AS CHAR),
+                                    JSON_OBJECT('treasury_account_id',v_account,'treasury_cash_count_id',v_count,
+                                        'treasury_cash_count_review_id',v_review,'amount_minor',v_variance,'classification',p_classification,
+                                        'reference',p_reference,'reason',p_reason,'evidence',p_evidence,'approved_by',p_actor,
+                                        'adjusted_on',CAST(p_day AS CHAR),'posting_id',v_posting,
+                                        'subscriber_posting_created',JSON_EXTRACT('false','$')),
+                                    'internal',p_recorded,p_recorded,p_recorded);
                             END IF;
                         END IF;
                     END IF;
