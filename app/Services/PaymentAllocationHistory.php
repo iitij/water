@@ -65,6 +65,12 @@ class PaymentAllocationHistory
         if ($latest && hash_equals($latest->allocation_hash, $hash)) {
             return (int) $latest->id;
         }
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            $id = app(FinancialAllocationSnapshotRoutine::class)->append(
+                (int) $subscriber->id, $available, $allocated, $unallocated, $rows, $hash);
+            FinancialWriteGate::recordAllocationRevision($id);
+            return $id;
+        }
         $id = DB::table('payment_allocation_revisions')->insertGetId([
             'subscriber_id' => $subscriber->id,
             'revision' => ((int) ($latest->revision ?? 0)) + 1,

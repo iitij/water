@@ -896,17 +896,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($allocationBefore, $allocationSnapshot());
                 $this->assertSame(0, DB::transactionLevel());
             }
-            $rawRevision = (array) DB::table('payment_allocation_revisions')->where('subscriber_id', $subscriber->id)
-                ->orderByDesc('revision')->first();
-            unset($rawRevision['id']);
-            $rawRevision['revision']++;
-            try {
-                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    fn () => DB::table('payment_allocation_revisions')->insert($rawRevision));
-                $this->fail('Untracked allocation revision committed.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_allocation_mismatch', $error->getMessage());
-            }
+            $deny('INSERT INTO payment_allocation_revisions (subscriber_id) SELECT subscriber_id FROM payment_allocation_revisions WHERE 1 = 0');
+            $deny('INSERT INTO payment_allocations (revision_id) SELECT revision_id FROM payment_allocations WHERE 1 = 0');
+            $this->assertNotContains('payment_allocation_revisions', array_column($surface['writes'], 'table'));
+            $this->assertNotContains('payment_allocations', array_column($surface['writes'], 'table'));
+            $periodId = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+            $invalidPayload = json_encode([(int) $subscriber->id, 0, 0, 0, []], JSON_THROW_ON_ERROR);
+            DB::transaction(function () use ($subscriber, $periodId, $invalidPayload, $allocationBefore, $allocationSnapshot): void {
+                $statement = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?, ?, ?, ?)');
+                try {
+                    $statement->execute([$subscriber->id, $periodId, $invalidPayload, '2026-11-25 08:30:00']);
+                    $this->fail('Allocation snapshot omitted existing credit.');
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame('Allocation snapshot does not conserve money', $error->errorInfo[2]);
+                } finally {
+                    $statement->closeCursor();
+                }
+                $this->assertEquals($allocationBefore, $allocationSnapshot());
+            });
             $this->assertSame(0, DB::transactionLevel());
             $this->assertEquals($allocationBefore, $allocationSnapshot());
             $plan = DB::transaction(function () use ($subscriber, $paymentService): array {

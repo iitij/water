@@ -19,8 +19,6 @@ final class FinancialPostingSurface
             'invoice_items',
             'invoice_tariff_lines',
             'payments',
-            'payment_allocation_revisions',
-            'payment_allocations',
             'payment_refunds',
             'payment_account_transfers',
         ],
