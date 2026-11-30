@@ -126,15 +126,17 @@ final class PaymentAccountTransferService
                 'to' => (float) ($balances['to'] / 100),
                 'from_minor' => $balances['from'], 'to_minor' => $balances['to'],
             ];
-            app(AuditLogger::class)->recordRequired('payment.account_transferred', [
-                'entity_type' => PaymentAccountTransfer::class, 'entity_id' => $transfer->id,
-                'before' => $auditBalances($before),
-                'after' => $auditBalances($after) + ['payment_id' => $receipt->id, 'from_subscriber_id' => $from->id,
-                    'to_subscriber_id' => $to->id, 'amount' => $receipt->amount, 'reason' => $reason,
-                    'evidence' => $evidence, 'out_transaction_id' => $out->id, 'in_transaction_id' => $in->id,
-                    'cash_movement' => false],
-                'actor_user_id' => $actor->id, 'source' => 'api',
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('payment.account_transferred', [
+                    'entity_type' => PaymentAccountTransfer::class, 'entity_id' => $transfer->id,
+                    'before' => $auditBalances($before),
+                    'after' => $auditBalances($after) + ['payment_id' => $receipt->id, 'from_subscriber_id' => $from->id,
+                        'to_subscriber_id' => $to->id, 'amount' => $receipt->amount, 'reason' => $reason,
+                        'evidence' => $evidence, 'out_transaction_id' => $out->id, 'in_transaction_id' => $in->id,
+                        'cash_movement' => false],
+                    'actor_user_id' => $actor->id, 'source' => 'api',
+                ]);
+            }
             return $transfer;
         }, 3);
     }
