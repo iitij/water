@@ -80,7 +80,7 @@ final class RefundSourcePermitIssuer
         string $operation = 'refund_source_attestation'): string
     {
         $this->assertLocked($connection);
-        if ($payload === '' || ! in_array($operation, ['refund_source_attestation', 'refund_batch_approval', 'held_release_activation'], true)) {
+        if ($payload === '' || ! in_array($operation, ['refund_source_attestation', 'refund_batch_approval', 'held_release_activation', CollectionSettlementPermitIssuer::OPERATION], true)) {
             throw new DomainException('refund_source_verifier_context');
         }
         $ticket = bin2hex(random_bytes(32));
