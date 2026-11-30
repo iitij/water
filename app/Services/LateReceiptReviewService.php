@@ -77,8 +77,10 @@ final class LateReceiptReviewService
                 Invoice::query()->where('subscriber_id', $claim['subscriber_id'])->findOrFail($claim['invoice_id']);
             }
             // Submitted meter is provenance only; never move money to a different subscriber.
-            $id = DB::table('late_receipt_reviews')->insertGetId($claim + ['status' => 'pending',
-                'created_at' => now(), 'updated_at' => now()]);
+            $document = $claim + ['status' => 'pending', 'created_at' => now(), 'updated_at' => now()];
+            $id = FinancialCollectionEvidenceRoutine::enabled()
+                ? app(FinancialCollectionEvidenceRoutine::class)->submit('late', $document)
+                : DB::table('late_receipt_reviews')->insertGetId($document);
             $this->requiredAudit('late_receipt.submitted', [
                 'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'after' => $claim,
                 'actor_user_id' => $collector->id,
@@ -222,7 +224,8 @@ final class LateReceiptReviewService
             $decision = ['status' => $status, 'payment_id' => $paymentId, 'decided_by' => $actor->id,
                 'decided_at' => now(), 'settlement_method' => $method,
                 'evidence_reference' => $reference, 'evidence' => $evidence, 'updated_at' => now()];
-            DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
+            else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             $this->requiredAudit('late_receipt.'.$status, [
                 'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'before' => (array) $review,
                 'after' => $decision + ['new_cash_movement' => false,

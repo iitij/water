@@ -849,7 +849,8 @@ class PaymentService
             // the complete chain. The outer transaction rolls it back on any failure.
             $decision = ['status' => 'cleared', 'payment_id' => $payment->id, 'decided_by' => $actor->id,
                 'decision_evidence' => trim($evidence), 'decided_at' => now(), 'updated_at' => now()];
-            DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision);
+            else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $reference, $evidence, $gatedWriter);
             app(TreasuryRegisterService::class)->requiredAudit('noncash_claim.cleared', [
                 'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
@@ -931,7 +932,8 @@ class PaymentService
                 'decided_by' => $actor->id, 'decided_at' => now(), 'settlement_method' => 'verified_non_cash',
                 'evidence_reference' => $reviewReference, 'bank_clearance_reference' => $bankReference,
                 'evidence' => $evidence, 'updated_at' => now()];
-            DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
+            else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $bankReference, $evidence, $gatedWriter);
             app(TreasuryRegisterService::class)->requiredAudit('late_receipt.approved', [
                 'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'actor_user_id' => $actor->id,

@@ -23,8 +23,6 @@ final class FinancialPostingSurface
         'held_cash' => [
         ],
         'collection_settlements' => [
-            'late_receipt_reviews',
-            'noncash_collection_claims',
         ],
         'bank_reconciliation' => [
         ],

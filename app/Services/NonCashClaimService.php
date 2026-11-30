@@ -66,8 +66,10 @@ final class NonCashClaimService
                 ->whereNotIn('status', ['draft', 'cancelled'])->where('id', $record['invoice_id'])->exists()) {
                 throw ValidationException::withMessages(['invoice_id' => 'الفاتورة غير مؤهلة لهذا الحساب.']);
             }
-            $id = DB::table('noncash_collection_claims')->insertGetId($record + ['status' => 'pending',
-                'created_at' => now(), 'updated_at' => now()]);
+            $document = $record + ['status' => 'pending', 'created_at' => now(), 'updated_at' => now()];
+            $id = FinancialCollectionEvidenceRoutine::enabled()
+                ? app(FinancialCollectionEvidenceRoutine::class)->submit('claim', $document)
+                : DB::table('noncash_collection_claims')->insertGetId($document);
             app(AuditLogger::class)->recordRequired('noncash_claim.submitted', [
                 'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
                 'after' => $record,
@@ -104,7 +106,8 @@ final class NonCashClaimService
             }
             $decision = ['status' => 'rejected', 'decided_by' => $actor->id, 'decision_evidence' => $evidence,
                 'decided_at' => now(), 'updated_at' => now()];
-            DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision);
+            else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
             app(AuditLogger::class)->recordRequired('noncash_claim.rejected', [
                 'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $decision,
             ]);

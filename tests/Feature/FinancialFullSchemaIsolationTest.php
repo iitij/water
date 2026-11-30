@@ -356,7 +356,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $deny("UPDATE cash_sessions SET {$column} = {$column} WHERE 1 = 0");
                     }
                     foreach (['noncash_collection_claims', 'late_receipt_reviews'] as $evidenceTable) {
-                        foreach (['id', 'sync_uuid', 'subscriber_id', 'invoice_id', 'payment_method', 'notes', 'created_at'] as $column) {
+                        $deny("INSERT INTO {$evidenceTable} (id) SELECT id FROM {$evidenceTable} WHERE 1 = 0");
+                        foreach (['id', 'sync_uuid', 'subscriber_id', 'invoice_id', 'payment_method', 'notes', 'created_at',
+                            'status', 'payment_id', 'decided_by', 'decided_at', 'updated_at'] as $column) {
                             $deny("UPDATE {$evidenceTable} SET {$column} = {$column} WHERE 1 = 0");
                         }
                     }
@@ -3194,8 +3196,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             now()->toDateTimeImmutable(), fn () => DB::table($evidenceTable)->where('id', $evidenceId)
                                 ->update([$evidenceTable === 'noncash_collection_claims' ? 'decision_evidence' : 'evidence' => 'Untracked synthetic evidence modification']));
                         $this->fail('Untracked collection evidence update committed.');
-                    } catch (DomainException $error) {
-                        $this->assertSame('financial_gate_collection_evidence_mismatch', $error->getMessage());
+                    } catch (\Illuminate\Database\QueryException $error) {
+                        $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142,1143]);
                     }
                     $this->assertSame(0, DB::transactionLevel());
                     $this->assertEquals($beforeEvidence, DB::table($evidenceTable)->where('id', $evidenceId)->sole());

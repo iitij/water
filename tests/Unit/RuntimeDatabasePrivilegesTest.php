@@ -191,6 +191,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_cash_control\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_held_cash\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_collection_evidence\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_meter_balance\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_operation\x60 TO 'runtime'@'localhost'",
@@ -208,8 +209,6 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_treasury_custody\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_subscriber_balance\x60 TO 'runtime'@'localhost'",
-            "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60, \x60decided_by\x60, \x60decision_evidence\x60, \x60decided_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60noncash_collection_claims\x60 TO 'runtime'@'localhost'",
-            "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60, \x60decided_by\x60, \x60decided_at\x60, \x60settlement_method\x60, \x60evidence_reference\x60, \x60bank_clearance_reference\x60, \x60evidence\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60late_receipt_reviews\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
         foreach (["GRANT INSERT ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
@@ -231,7 +230,8 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         }
         foreach (['custody_shortage_recoveries', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments',
             'treasury_held_cash_liabilities', 'treasury_held_cash_assignments', 'treasury_held_cash_payout_authorizations',
-            'treasury_held_cash_payout_cancellations', 'treasury_held_cash_payouts', 'treasury_held_cash_credits'] as $table) {
+            'treasury_held_cash_payout_cancellations', 'treasury_held_cash_payouts', 'treasury_held_cash_credits',
+            'late_receipt_reviews', 'noncash_collection_claims'] as $table) {
             $grant = "GRANT INSERT ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             $result = $service->evaluatePostingWriteManifest('water_test', [...$safe, $grant]);
             self::assertFalse($result['accepted']);

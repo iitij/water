@@ -1,0 +1,307 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+
+/** Fixed source-document writes; the gate independently binds the audit and,
+ * for financial approvals, the newly recorded receipt and registry operation. */
+final class FinancialCollectionEvidenceRoutine
+{
+    public const NAME = 'financial_record_collection_evidence';
+
+    public static function enabled(): bool
+    {
+        return FinancialCashControlRoutine::enabled();
+    }
+
+    public function install(): void
+    {
+        if (! app()->environment(['testing','staging']) || DB::getDriverName() !== 'mysql') {
+            throw new \LogicException('Collection evidence routine requires candidate MySQL.');
+        }
+        $sql = <<<'SQL'
+            (IN p_period BIGINT UNSIGNED, IN p_day DATE, IN p_family VARCHAR(8), IN p_action VARCHAR(12),
+             IN p_actor BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_uuid VARCHAR(36),
+             IN p_subscriber BIGINT UNSIGNED, IN p_invoice BIGINT UNSIGNED, IN p_session BIGINT UNSIGNED,
+             IN p_meter BIGINT UNSIGNED, IN p_minor BIGINT, IN p_method VARCHAR(24), IN p_source_day DATE,
+             IN p_reference VARCHAR(255), IN p_reason TEXT, IN p_notes TEXT, IN p_payment BIGINT UNSIGNED,
+             IN p_settlement VARCHAR(32), IN p_evidence_reference VARCHAR(150), IN p_bank_reference VARCHAR(150),
+             IN p_evidence TEXT, IN p_recorded DATETIME, IN p_updated DATETIME)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE v_scope VARCHAR(64) DEFAULT NULL;
+                DECLARE v_period BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_recorded_period BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_lock BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_owner BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_subscriber BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_invoice BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_session BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_minor BIGINT DEFAULT NULL;
+                DECLARE v_method VARCHAR(24) DEFAULT NULL;
+                DECLARE v_uuid VARCHAR(36) DEFAULT NULL;
+                DECLARE v_reference VARCHAR(255) DEFAULT NULL;
+                DECLARE v_source_day DATE DEFAULT NULL;
+                DECLARE v_created DATETIME DEFAULT NULL;
+                DECLARE v_admin BOOLEAN DEFAULT FALSE;
+                DECLARE v_submit BOOLEAN DEFAULT FALSE;
+                DECLARE v_cash_approve BOOLEAN DEFAULT FALSE;
+                DECLARE v_void_approve BOOLEAN DEFAULT FALSE;
+                DECLARE v_capacity DECIMAL(65,0) DEFAULT NULL;
+                DECLARE v_used DECIMAL(65,0) DEFAULT NULL;
+                DECLARE v_result BIGINT UNSIGNED DEFAULT NULL;
+                SAVEPOINT water_collection_evidence;
+                ROLLBACK TO SAVEPOINT water_collection_evidence;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_collection_evidence;
+                        RELEASE SAVEPOINT water_collection_evidence;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(p_actor > 0 AND p_updated >= p_recorded
+                        AND BINARY p_family IN (BINARY 'claim', BINARY 'late')
+                        AND BINARY p_action IN (BINARY 'submit',BINARY 'reject',BINARY 'approve'),0)
+                        OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1
+                        OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection evidence request invalid';
+                    END IF;
+                    SELECT scope_key INTO v_scope FROM financial_scopes WHERE scope_key = 'water'
+                        AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
+                        AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
+                    SELECT id INTO v_period FROM financial_periods WHERE id = p_period AND scope_key = 'water'
+                        AND state = 'OPEN' AND start_on = CONCAT(month,'-01') AND next_on = DATE_ADD(start_on,INTERVAL 1 MONTH)
+                        AND p_day >= start_on AND p_day < next_on
+                        AND NOT EXISTS (SELECT 1 FROM financial_period_closures WHERE period_id = p_period FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM financial_close_commands WHERE period_id = p_period AND action = 'approve' FOR UPDATE)
+                        FOR UPDATE;
+                    SELECT id INTO v_recorded_period FROM financial_periods p WHERE p.scope_key = 'water'
+                        AND p.state = 'OPEN' AND DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR)) >= p.start_on
+                        AND DATE(DATE_ADD(p_updated,INTERVAL 3 HOUR)) < p.next_on
+                        AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p.id FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM financial_close_commands c WHERE c.period_id = p.id AND c.action = 'approve' FOR UPDATE)
+                        FOR UPDATE;
+                    SELECT id INTO v_lock FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF v_scope IS NULL OR v_period IS NULL OR v_recorded_period IS NULL OR v_lock IS NULL THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection evidence period invalid';
+                    END IF;
+                    SET v_admin = EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                        WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                        AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web');
+                    SET v_submit = EXISTS (SELECT 1 FROM permissions p WHERE BINARY p.guard_name = BINARY 'web'
+                        AND (BINARY p.name = BINARY 'Create:Payment' OR (BINARY p_family = BINARY 'late' AND BINARY p.name = BINARY 'create_payment'))
+                        AND (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id = p.id AND m.model_id = p_actor
+                            AND HEX(m.model_type) = '__USER_TYPE__')
+                        OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id = m.role_id
+                            WHERE rp.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')));
+                    SET v_cash_approve = EXISTS (SELECT 1 FROM permissions p WHERE BINARY p.name = BINARY 'cash_sessions.approve'
+                        AND BINARY p.guard_name = BINARY 'web' AND (EXISTS (SELECT 1 FROM model_has_permissions m
+                            WHERE m.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
+                        OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id = m.role_id
+                            WHERE rp.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')));
+                    SET v_void_approve = EXISTS (SELECT 1 FROM permissions p WHERE BINARY p.name = BINARY 'payments.void.approve'
+                        AND BINARY p.guard_name = BINARY 'web' AND (EXISTS (SELECT 1 FROM model_has_permissions m
+                            WHERE m.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
+                        OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id = m.role_id
+                            WHERE rp.permission_id = p.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')));
+                    IF BINARY p_action = BINARY 'submit' THEN
+                        IF p_id IS NOT NULL OR p_payment IS NOT NULL OR p_settlement IS NOT NULL OR p_evidence_reference IS NOT NULL
+                            OR p_bank_reference IS NOT NULL OR p_evidence IS NOT NULL OR p_period <> v_recorded_period
+                            OR NOT COALESCE(REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$','c')
+                                AND p_minor BETWEEN 1 AND 999999999999 AND p_source_day <= DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR)),0)
+                            OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = p_subscriber FOR UPDATE)
+                            OR (p_invoice IS NOT NULL AND NOT EXISTS (SELECT 1 FROM invoices
+                                WHERE id = p_invoice AND subscriber_id = p_subscriber AND deleted_at IS NULL
+                                AND (BINARY p_family = BINARY 'late' OR status NOT IN ('draft','cancelled')) FOR UPDATE))
+                            OR EXISTS (SELECT 1 FROM payments WHERE BINARY sync_uuid = BINARY p_uuid FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM noncash_collection_claims WHERE BINARY sync_uuid = BINARY p_uuid FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY sync_uuid = BINARY p_uuid FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection evidence source invalid';
+                        END IF;
+                        IF BINARY p_family = BINARY 'claim' THEN
+                            IF NOT (v_admin OR v_submit) OR p_session IS NOT NULL OR p_meter IS NOT NULL OR p_reason IS NOT NULL
+                                OR NOT COALESCE(BINARY p_method IN (BINARY 'bank_transfer',BINARY 'check')
+                                    AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150,0)
+                                OR EXISTS (SELECT 1 FROM noncash_collection_claims WHERE BINARY payment_method = BINARY p_method
+                                    AND BINARY instrument_reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM payments WHERE BINARY payment_method = BINARY p_method
+                                    AND BINARY UPPER(TRIM(reference_number)) = BINARY p_reference FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Noncash claim source invalid';
+                            END IF;
+                            INSERT INTO noncash_collection_claims (sync_uuid,subscriber_id,invoice_id,submitted_by,amount_minor,
+                                payment_method,instrument_reference,instrument_on,notes,status,created_at,updated_at)
+                                VALUES (p_uuid,p_subscriber,p_invoice,p_actor,p_minor,p_method,p_reference,p_source_day,p_notes,'pending',p_recorded,p_updated);
+                        ELSE
+                            IF NOT (v_admin OR v_submit OR EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                                WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                                AND BINARY r.name IN (BINARY 'admin',BINARY 'collector'))
+                                OR (NOT EXISTS (SELECT 1 FROM model_has_roles m WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
+                                    AND EXISTS (SELECT 1 FROM users WHERE id = p_actor AND role IN ('super_admin','admin','collector'))))
+                                OR NOT COALESCE(BINARY p_method IN (BINARY 'cash',BINARY 'bank_transfer',BINARY 'check'),0)
+                                OR NOT EXISTS (SELECT 1 FROM cash_sessions WHERE id = p_session AND user_id = p_actor
+                                    AND state <> 'open' AND closed_at IS NOT NULL AND p_source_day >= session_date
+                                    AND p_source_day <= DATE(DATE_ADD(closed_at,INTERVAL 3 HOUR)) FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Late receipt source invalid';
+                            END IF;
+                            INSERT INTO late_receipt_reviews (sync_uuid,cash_session_id,collector_id,subscriber_id,invoice_id,
+                                submitted_meter_id,amount,payment_date,payment_method,reference_number,reason,notes,status,created_at,updated_at)
+                                VALUES (p_uuid,p_session,p_actor,p_subscriber,p_invoice,p_meter,p_minor / 100,p_source_day,
+                                p_method,p_reference,p_reason,p_notes,'pending',p_recorded,p_updated);
+                        END IF;
+                        SET v_result = LAST_INSERT_ID();
+                    ELSE
+                        IF p_uuid IS NOT NULL OR p_subscriber IS NOT NULL OR p_invoice IS NOT NULL OR p_session IS NOT NULL
+                            OR p_meter IS NOT NULL OR p_minor IS NOT NULL OR p_method IS NOT NULL OR p_source_day IS NOT NULL
+                            OR p_reference IS NOT NULL OR p_reason IS NOT NULL OR p_notes IS NOT NULL
+                            OR NOT COALESCE(p_id > 0 AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000,0)
+                            OR NOT (v_admin OR (BINARY p_family = BINARY 'late' AND v_cash_approve AND v_void_approve)) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection decision authority invalid';
+                        END IF;
+                        IF BINARY p_family = BINARY 'claim' THEN
+                            SELECT submitted_by,subscriber_id,invoice_id,amount_minor,payment_method,sync_uuid,
+                                instrument_reference,instrument_on,created_at
+                                INTO v_owner,v_subscriber,v_invoice,v_minor,v_method,v_uuid,v_reference,v_source_day,v_created
+                                FROM noncash_collection_claims WHERE id = p_id AND status = 'pending'
+                                AND payment_id IS NULL AND decided_by IS NULL AND decided_at IS NULL FOR UPDATE;
+                        ELSE
+                            SELECT collector_id,subscriber_id,invoice_id,amount * 100,payment_method,sync_uuid,
+                                reference_number,payment_date,created_at,cash_session_id
+                                INTO v_owner,v_subscriber,v_invoice,v_minor,v_method,v_uuid,v_reference,v_source_day,v_created,v_session
+                                FROM late_receipt_reviews WHERE id = p_id AND status = 'pending'
+                                AND payment_id IS NULL AND decided_by IS NULL AND decided_at IS NULL FOR UPDATE;
+                        END IF;
+                        IF v_owner IS NULL OR v_owner = p_actor OR p_recorded < v_created THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection decision source invalid';
+                        END IF;
+                        IF BINARY p_action = BINARY 'reject' THEN
+                            IF p_payment IS NOT NULL OR p_settlement IS NOT NULL OR p_evidence_reference IS NOT NULL
+                                OR p_bank_reference IS NOT NULL OR p_period <> v_recorded_period THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection rejection invalid';
+                            END IF;
+                            IF BINARY p_family = BINARY 'claim' THEN
+                                UPDATE noncash_collection_claims SET status='rejected',decided_by=p_actor,
+                                    decision_evidence=p_evidence,decided_at=p_recorded,updated_at=p_updated WHERE id=p_id;
+                            ELSE
+                                UPDATE late_receipt_reviews SET status='rejected',decided_by=p_actor,
+                                    evidence=p_evidence,decided_at=p_recorded,updated_at=p_updated WHERE id=p_id;
+                            END IF;
+                        ELSE
+                            IF NOT EXISTS (SELECT 1 FROM payments WHERE id=p_payment AND deleted_at IS NULL
+                                AND subscriber_id=v_subscriber AND user_id=v_owner AND amount * 100 = v_minor
+                                AND BINARY sync_uuid = BINARY v_uuid AND BINARY payment_method = BINARY v_method
+                                AND invoice_id <=> v_invoice AND BINARY reference_number <=> BINARY v_reference
+                                AND payment_date >= v_source_day FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection approval receipt invalid';
+                            END IF;
+                            IF BINARY p_family = BINARY 'claim' THEN
+                                IF p_settlement IS NOT NULL OR p_evidence_reference IS NOT NULL OR p_bank_reference IS NOT NULL
+                                    OR NOT EXISTS (SELECT 1 FROM payments WHERE id=p_payment AND payment_date=p_day
+                                        AND cash_session_id IS NULL FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Noncash approval invalid';
+                                END IF;
+                                UPDATE noncash_collection_claims SET status='cleared',payment_id=p_payment,decided_by=p_actor,
+                                    decision_evidence=p_evidence,decided_at=p_recorded,updated_at=p_updated WHERE id=p_id;
+                            ELSE
+                                IF NOT COALESCE(CHAR_LENGTH(TRIM(p_evidence_reference)) BETWEEN 3 AND 150,0)
+                                    OR NOT EXISTS (SELECT 1 FROM cash_sessions WHERE id=v_session AND user_id=v_owner AND state='approved' FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY evidence_reference = BINARY p_evidence_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference = BINARY p_evidence_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference = BINARY p_evidence_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM cash_handovers WHERE BINARY reference = BINARY p_evidence_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference = BINARY p_evidence_reference FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Late receipt approval evidence invalid';
+                                END IF;
+                                IF BINARY v_method = BINARY 'cash' THEN
+                                    IF NOT COALESCE(BINARY p_settlement IN (BINARY 'already_counted',BINARY 'separate_handover'),0)
+                                        OR p_bank_reference IS NOT NULL
+                                        OR NOT EXISTS (SELECT 1 FROM payments WHERE id=p_payment AND payment_date=v_source_day FOR UPDATE) THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Late cash approval invalid';
+                                    END IF;
+                                    IF BINARY p_settlement = BINARY 'already_counted' THEN
+                                        SELECT variance_amount*100 INTO v_capacity FROM cash_sessions WHERE id=v_session
+                                            AND settlement_basis='physical_cash' AND variance_amount = counted_amount - expected_amount FOR UPDATE;
+                                        SELECT COALESCE(SUM(amount*100),0) INTO v_used FROM late_receipt_reviews
+                                            WHERE cash_session_id=v_session AND status='approved' AND settlement_method='already_counted' FOR UPDATE;
+                                        IF NOT COALESCE(v_capacity-v_used >= v_minor,0) THEN
+                                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Counted cash capacity invalid';
+                                        END IF;
+                                    END IF;
+                                ELSEIF NOT COALESCE(BINARY v_method IN (BINARY 'bank_transfer',BINARY 'check')
+                                    AND BINARY p_settlement = BINARY 'verified_non_cash'
+                                    AND CHAR_LENGTH(TRIM(p_bank_reference)) BETWEEN 3 AND 150,0)
+                                    OR NOT EXISTS (SELECT 1 FROM payments WHERE id=p_payment AND payment_date=p_day AND cash_session_id IS NULL FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Late bank approval invalid';
+                                END IF;
+                                UPDATE late_receipt_reviews SET status='approved',payment_id=p_payment,decided_by=p_actor,
+                                    decided_at=p_recorded,settlement_method=p_settlement,evidence_reference=p_evidence_reference,
+                                    bank_clearance_reference=p_bank_reference,evidence=p_evidence,updated_at=p_updated WHERE id=p_id;
+                            END IF;
+                        END IF;
+                        SET v_result=p_id;
+                    END IF;
+                    RELEASE SAVEPOINT water_collection_evidence;
+                    SELECT v_result AS id;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)),$sql));
+    }
+
+    public function submit(string $family, array $record): int
+    {
+        $late = $family === 'late';
+        $minor = $late ? \App\Support\CashCustodyAmounts::input($record['amount'], 'amount', \App\Support\DecimalDomain::D12, 1) : (int) $record['amount_minor'];
+        $id = $this->call($family,'submit',(int) $record[$late ? 'collector_id' : 'submitted_by'],
+            uuid: $record['sync_uuid'], subscriber: $record['subscriber_id'], invoice: $record['invoice_id'],
+            session: $record['cash_session_id'] ?? null, meter: $record['submitted_meter_id'] ?? null, minor: $minor,
+            method: $record['payment_method'], sourceDay: $record[$late ? 'payment_date' : 'instrument_on'],
+            reference: $record[$late ? 'reference_number' : 'instrument_reference'], reason: $record['reason'] ?? null,
+            notes: $record['notes'], recorded: (string) $record['created_at'], updated: (string) $record['updated_at']);
+        $this->verify($family,$id,$record);
+        return $id;
+    }
+
+    public function decide(string $family, int $id, array $record): void
+    {
+        $this->call($family,$record['status'] === 'rejected' ? 'reject' : 'approve',(int) $record['decided_by'],
+            id: $id, payment: $record['payment_id'] ?? null, settlement: $record['settlement_method'] ?? null,
+            evidenceReference: $record['evidence_reference'] ?? null, bankReference: $record['bank_clearance_reference'] ?? null,
+            evidence: $record[$family === 'late' ? 'evidence' : 'decision_evidence'],
+            recorded: (string) $record['decided_at'], updated: (string) $record['updated_at']);
+        $this->verify($family,$id,$record);
+    }
+
+    private function call(string $family,string $action,int $actor,?int $id=null,?string $uuid=null,?int $subscriber=null,
+        ?int $invoice=null,?int $session=null,?int $meter=null,?int $minor=null,?string $method=null,?string $sourceDay=null,
+        ?string $reference=null,?string $reason=null,?string $notes=null,?int $payment=null,?string $settlement=null,
+        ?string $evidenceReference=null,?string $bankReference=null,?string $evidence=null,?string $recorded=null,?string $updated=null): int
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context=FinancialWriteGate::currentContext();
+        $stmt=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,24,'?')).')');
+        try {
+            $stmt->execute([$context['period_id'],$context['effective_on'],$family,$action,$actor,$id,$uuid,$subscriber,$invoice,
+                $session,$meter,$minor,$method,$sourceDay,$reference,$reason,$notes,$payment,$settlement,$evidenceReference,
+                $bankReference,$evidence,$recorded,$updated]);
+            $row=$stmt->fetch(\PDO::FETCH_ASSOC);
+            if (! $row || (int) $row['id'] <= 0) throw new \DomainException('collection_evidence_result_missing');
+            return (int) $row['id'];
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    private function verify(string $family,int $id,array $record): void
+    {
+        $table=$family === 'late' ? 'late_receipt_reviews' : 'noncash_collection_claims';
+        $row=DB::table($table)->where('id',$id)->lockForUpdate()->sole();
+        foreach ($record as $key=>$value) {
+            if ($value === null ? $row->$key !== null : (string) $row->$key !== (string) $value) {
+                throw new \DomainException('collection_evidence_result_mismatch');
+            }
+        }
+    }
+}
