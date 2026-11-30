@@ -2182,17 +2182,82 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_release_journal_proposal',$error->getMessage());
             }
-            $decision = $releaseService->recordRelease($approver,$toId,$decisionProposal,$decisionUuid,$decisionEvidence,$postingNow);
-            $this->assertTrue($decision['created']);
-            $this->assertFalse($decision['active_release_recorded']);
-            $this->assertFalse($decision['spending_release_authorized']);
-            $this->assertDatabaseHas('held_cash_release_journal',['operation_uuid'=>$decisionUuid,'proposal_uuid'=>$decisionProposal,
-                'before_minor'=>0,'after_minor'=>1,'actor_id'=>$approver->id]);
-            $this->assertDatabaseCount('held_cash_active_releases',0);
-            $this->assertDatabaseCount('financial_posting_operations',18);
-            $this->assertDatabaseCount('financial_posting_events',21);
-            $this->assertSame(12325,$register->inspect($actor,$toId)['provisional_recorded_balance_minor']);
-            app('auth')->forgetGuards();
+            // The prior approved shadow-only fixture is now extended to a
+            // genuine independent active release on this same unused credit.
+            // No privileged fixture insertion is used for the activation.
+            $activeFlag = config('financial_candidate.active_held_release');
+            config(['financial_candidate.active_held_release'=>true]);
+            try {
+                $activate = fn (?string $permit, ?string $evidence = null) =>
+                    $releaseService->recordActiveRelease($approver,$toId,$decisionProposal,$decisionUuid,$evidence ?? $decisionEvidence,$postingNow,$permit);
+                try {
+                    $activate(null);
+                    $this->fail('Active release accepted without independent verification.');
+                } catch (DomainException $error) {
+                    $this->assertSame('held_release_independent_verification_required',$error->getMessage());
+                }
+                $this->assertDatabaseCount('held_cash_active_releases',0);
+                $priorActivationSettings=[];
+                $activationSettings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,
+                    'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,
+                    'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                foreach($activationSettings as $key=>$value) $priorActivationSettings[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($activationSettings);
+                    app('auth')->forgetGuards();
+                    $verifierActor=\App\Models\User::query()->findOrFail($receiver->id);
+                    $this->actingAs($verifierActor,'sanctum');
+                    $activationTicket=$releaseService->prepareActivationPermit($verifierActor,$toId,$decisionProposal,
+                        $decisionUuid,$decisionEvidence,$postingNow);
+                    $this->assertDatabaseHas('financial_operation_permits',[
+                        'ticket_hash'=>hash('sha256',$activationTicket),'operation_type'=>'held_release_activation',
+                        'actor_id'=>$receiver->id,'consumed_at'=>null]);
+                } finally {
+                    config($priorActivationSettings);
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    app('auth')->forgetGuards();
+                    $this->actingAs($approver,'sanctum');
+                }
+                foreach ([str_repeat('0',64),$activationTicket] as $index=>$ticketValue) {
+                    try {
+                        $activate($ticketValue,$index===0 ? $decisionEvidence : $decisionEvidence.' changed');
+                        $this->fail('Invalid or altered active release permit accepted.');
+                    } catch (DomainException $error) {
+                        $this->assertSame('held_release_activation_permit_rejected',$error->getMessage());
+                    }
+                    $this->assertDatabaseCount('held_cash_active_releases',0);
+                    $this->assertDatabaseMissing('held_cash_release_journal',['operation_uuid'=>$decisionUuid]);
+                    $this->assertDatabaseHas('financial_operation_permits',[
+                        'ticket_hash'=>hash('sha256',$activationTicket),'consumed_at'=>null]);
+                    $this->assertSame(0,DB::transactionLevel());
+                }
+                $decision=$activate($activationTicket);
+                $this->assertTrue($decision['created']);
+                $this->assertTrue($decision['active_release_recorded']);
+                $this->assertFalse($decision['spending_release_authorized']);
+                $this->assertDatabaseHas('held_cash_release_journal',['operation_uuid'=>$decisionUuid,'proposal_uuid'=>$decisionProposal,
+                    'before_minor'=>0,'after_minor'=>1,'actor_id'=>$approver->id]);
+                $this->assertDatabaseCount('held_cash_active_releases',1);
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$activationTicket))->sole()->consumed_at);
+                $this->assertFalse($activate(null)['created']);
+                $this->assertDatabaseCount('held_cash_active_releases',1);
+                $liquidity=app(\App\Services\HeldCashReleaseReadiness::class)->withinPreview($toId,$postingNow,
+                    fn()=>app(\App\Services\ActiveHeldCashRelease::class)->currentLiquidity($toId));
+                $this->assertSame(1,$liquidity['active_released_minor']);
+                $this->assertSame($liquidity['conservative_protected_minor']-1,$liquidity['protected_minor']);
+                $this->assertSame(12325,$liquidity['recorded_balance_minor']);
+                $this->assertDatabaseCount('financial_posting_operations',18);
+                $this->assertDatabaseCount('financial_posting_events',21);
+            } finally {
+                config(['financial_candidate.active_held_release'=>$activeFlag]);
+                app('auth')->forgetGuards();
+            }
             // Resolve the till surplus by proving a receipt already included
             // in its physical count, without receiving the same cash twice.
             $late = app(\App\Services\LateReceiptReviewService::class);
