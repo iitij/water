@@ -2533,6 +2533,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $requestId = $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)
                     ->assertJsonPath('pending_approval', true)->json('request_id');
                 $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)->assertJsonPath('request_id', $requestId);
+                $intentProof = \App\Models\AuditEvent::query()->where('event','financial.void_intent')
+                    ->where('after->payment_id',(int) $reversalPayment->id)->sole();
+                $this->assertSame(true,$intentProof->after['pending']);
+                $this->assertSame((int) $requestId,$intentProof->after['request_id']);
+                $this->assertSame((int) $actor->id,(int) $intentProof->actor_user_id);
                 $this->assertDatabaseCount('financial_posting_operations', 22);
                 $decision = ['approve' => true, 'request_id' => $requestId,
                     'operation_uuid' => '64444444-4444-4444-8444-444444444444', 'notes' => 'Independent synthetic decision'];
