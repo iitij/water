@@ -72,7 +72,7 @@ final class FinancialCashControlRoutine
                     END;
                     IF NOT COALESCE(p_actor > 0 AND p_target > 0 AND p_recorded IS NOT NULL
                         AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
-                        AND BINARY p_kind IN (BINARY 'count', BINARY 'review', BINARY 'adjust', BINARY 'recover'), 0)
+                        AND BINARY p_kind IN (BINARY 'count', BINARY 'review', BINARY 'adjust', BINARY 'recover', BINARY 'propose_recover'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash control request invalid';
                     END IF;
@@ -93,7 +93,61 @@ final class FinancialCashControlRoutine
                             AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web') THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash control authority invalid';
                     END IF;
-                    IF BINARY p_kind = BINARY 'recover' THEN
+                    IF BINARY p_kind = BINARY 'propose_recover' THEN
+                        IF NOT COALESCE(p_minor BETWEEN 1 AND 99999999999999 AND p_balance > 0
+                            AND REGEXP_LIKE(p_hash,'^[0-9a-f]{64}$','c')
+                            AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
+                            AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
+                            AND REGEXP_LIKE(p_classification,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                            AND p_accept IS NULL AND p_reason IS NULL,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Recovery proposal request invalid';
+                        END IF;
+                        SET v_session=p_target;
+                        SET v_account=p_balance;
+                        SELECT user_id,approved_by,CAST(-variance_amount*100 AS SIGNED)
+                            INTO v_collector,v_approved_by,v_shortage FROM cash_sessions
+                            WHERE id=v_session AND state='approved' AND settlement_basis='physical_cash'
+                            AND closed_at IS NOT NULL AND approved_at>=closed_at AND approved_at<=p_recorded
+                            AND counted_amount>=0 AND expected_amount>=0
+                            AND variance_amount=counted_amount-expected_amount AND variance_amount<0 FOR UPDATE;
+                        SELECT a.id INTO v_approval FROM audit_events a JOIN cash_sessions c ON c.id=v_session
+                            WHERE a.event='cash_session.approved' AND HEX(a.entity_type)='__SESSION_TYPE__'
+                            AND BINARY a.entity_id=BINARY CAST(v_session AS CHAR) AND a.actor_user_id=v_approved_by
+                            AND a.occurred_at<=p_recorded
+                            AND JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.state'))='approved'
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.expected_amount')) AS DECIMAL(14,2))=c.expected_amount
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.counted_amount')) AS DECIMAL(14,2))=c.counted_amount
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.variance_amount')) AS DECIMAL(14,2))=c.variance_amount FOR UPDATE;
+                        SELECT COALESCE(SUM(amount_minor),0) INTO v_prior FROM custody_shortage_recoveries
+                            WHERE cash_session_id=v_session FOR UPDATE;
+                        IF NOT COALESCE(v_collector>0 AND v_approved_by>0 AND v_approved_by<>v_collector
+                            AND p_actor<>v_collector AND v_approval>0 AND v_prior>=0 AND p_minor<=v_shortage-v_prior,0)
+                            OR NOT EXISTS (SELECT 1 FROM treasury_accounts WHERE id=v_account AND channel='cash' AND opening_on<=p_day FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.entity_type='custody_shortage_loss'
+                                AND BINARY a.entity_id=BINARY CAST(v_session AS CHAR) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.custody_shortage_recovery_proposed'
+                                AND (BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.operation_uuid'))=BINARY p_classification
+                                    OR BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reference'))=BINARY p_reference
+                                    OR (JSON_EXTRACT(a.`after`,'$.session_id')=v_session
+                                        AND NOT EXISTS (SELECT 1 FROM custody_shortage_recoveries r WHERE r.proposal_id=a.id))) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_classification FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Recovery proposal source invalid';
+                        END IF;
+                        SET v_entity=IF(EXISTS(SELECT 1 FROM audit_events a
+                            WHERE a.event='financial.custody_shortage_recovery_proposed' AND a.entity_type='custody_shortage_recovery'
+                            AND JSON_EXTRACT(a.`after`,'$.session_id')=v_session),
+                            CONCAT(v_session,':',p_classification),CAST(v_session AS CHAR));
+                        SET v_proposal=JSON_OBJECT('session_id',v_session,'collector_id',v_collector,
+                            'count_approval_id',v_approval,'shortage_minor',v_shortage,'original_source_hash',p_hash,
+                            'recovery_minor',p_minor,'account_id',v_account,'reference',p_reference,'evidence',p_evidence,
+                            'operation_uuid',p_classification,'proposed_on',CAST(p_day AS CHAR),'proposed_by',p_actor);
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.custody_shortage_recovery_proposed','custody_shortage_recovery',v_entity,
+                            v_proposal,'internal',p_recorded,p_recorded,p_recorded);
+                        SET v_document=LAST_INSERT_ID();
+                    ELSEIF BINARY p_kind = BINARY 'recover' THEN
                         IF p_minor IS NOT NULL OR p_balance IS NOT NULL OR p_hash IS NOT NULL OR p_reference IS NOT NULL
                             OR p_evidence IS NOT NULL OR p_accept IS NOT NULL OR p_classification IS NOT NULL OR p_reason IS NOT NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Recovery request invalid';
@@ -305,6 +359,14 @@ final class FinancialCashControlRoutine
             reason: $record['reason'], date: $date);
         $this->verify('treasury_cash_adjustments', $id, $record + ['adjusted_on' => $date]);
         return [$id, $posting];
+    }
+
+    public function proposeRecovery(array $intent): \App\Models\AuditEvent
+    {
+        [$id] = $this->call('propose_recover', $intent['proposed_by'], $intent['session_id'],
+            $intent['recovery_minor'], $intent['account_id'], $intent['original_source_hash'],
+            $intent['reference'], $intent['evidence'], classification: $intent['operation_uuid'], date: $intent['proposed_on']);
+        return \App\Models\AuditEvent::query()->findOrFail($id);
     }
 
     public function recover(int $proposal, int $actor, string $date): array
