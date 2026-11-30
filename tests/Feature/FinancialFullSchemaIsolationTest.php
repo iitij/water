@@ -381,6 +381,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $deny('INSERT INTO treasury_transfers (id) SELECT id FROM treasury_transfers WHERE 1 = 0');
                     $deny('INSERT INTO treasury_transfer_receipts (id) SELECT id FROM treasury_transfer_receipts WHERE 1 = 0');
                     $deny('INSERT INTO cash_handovers (id) SELECT id FROM cash_handovers WHERE 1 = 0');
+                    foreach (['custody_shortage_recoveries','treasury_cash_counts','treasury_cash_count_reviews','treasury_cash_adjustments'] as $table) {
+                        $deny("INSERT INTO {$table} (id) SELECT id FROM {$table} WHERE 1 = 0");
+                    }
                     $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
                     $deny('INSERT INTO payment_refunds (id) SELECT id FROM payment_refunds WHERE 1 = 0');
                     $deny('INSERT INTO payment_account_transfers (id) SELECT id FROM payment_account_transfers WHERE 1 = 0');
@@ -1496,17 +1499,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $rawCount = (array) DB::table('treasury_cash_counts')->where('id', $countId)->sole();
             unset($rawCount['id']);
             $rawCount['reference'] = 'QA-UNTRACKED-CASH-COUNT';
+            $rawCashControl = static function (array $context, string $kind, int $actor, int $target,
+                array $fields = []) use ($postingNow): array {
+                $statement = DB::connection()->getPdo()->prepare('CALL financial_record_cash_control('.implode(',', array_fill(0, 14, '?')).')');
+                try {
+                    $statement->execute([$context['period_id'], $kind, $actor, $target, $fields['minor'] ?? null,
+                        $fields['balance'] ?? null, $fields['hash'] ?? null, $fields['reference'] ?? null,
+                        $fields['evidence'] ?? null, $fields['accept'] ?? null, $fields['classification'] ?? null,
+                        $fields['reason'] ?? null, $context['effective_on'],
+                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                    return $statement->fetch(\PDO::FETCH_ASSOC);
+                } finally {
+                    $statement->closeCursor();
+                }
+            };
             foreach ([
-                fn () => DB::table('treasury_cash_counts')->insert($rawCount),
-                fn () => DB::table('treasury_cash_count_reviews')->insert([
-                    'treasury_cash_count_id' => $countId, 'reviewed_by' => $receiver->id,
-                    'accepted' => true, 'evidence' => 'Synthetic untracked review evidence',
-                    'created_at' => now(), 'updated_at' => now()]),
+                fn (array $context) => $rawCashControl($context, 'count', (int) $rawCount['counted_by'], (int) $rawCount['treasury_account_id'],
+                    ['minor' => $rawCount['counted_minor'], 'balance' => $rawCount['recorded_minor'],
+                        'hash' => $rawCount['ledger_hash'], 'reference' => $rawCount['reference'], 'evidence' => $rawCount['evidence']]),
+                fn (array $context) => $rawCashControl($context, 'review', (int) $receiver->id, $countId,
+                    ['accept' => 1, 'evidence' => 'Synthetic untracked review evidence']),
             ] as $rawObservation) {
                 try {
                     app(FinancialWriteGate::class)->withinOpenPeriod('water',
                         $postingNow->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'), $postingNow,
-                        fn () => $rawObservation());
+                        fn (array $context) => $rawObservation($context));
                     $this->fail('Untracked cash observation committed.');
                 } catch (DomainException $error) {
                     $this->assertSame('financial_gate_cash_observation_mismatch', $error->getMessage());
@@ -1540,21 +1557,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $before = DB::table('treasury_postings')->count();
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function (array $context) use ($countId, $reviewId, $toId, $receiver, $missingLotUuid, $postingNow): void {
-                        $id = DB::table('treasury_cash_adjustments')->insertGetId([
-                            'treasury_account_id' => $toId, 'treasury_cash_count_id' => $countId,
-                            'treasury_cash_count_review_id' => $reviewId, 'amount_minor' => 500,
-                            'classification' => 'unattributed_cash_held', 'reference' => 'QA-MISSING-LOT',
-                            'reason' => 'Synthetic missing liability probe', 'evidence' => 'Synthetic physical count evidence',
-                            'approved_by' => $receiver->id, 'adjusted_on' => $context['effective_on'],
-                            'created_at' => now(), 'updated_at' => now(),
-                        ]);
-                        $postingId = DB::table('treasury_postings')->insertGetId([
-                            'treasury_account_id' => $toId, 'treasury_cash_adjustment_id' => $id,
-                            'kind' => 'cash_count_adjustment', 'amount_minor' => 500,
-                            'effective_on' => $context['effective_on'], 'evidence_reference' => 'QA-MISSING-LOT',
-                            'posted_by' => $receiver->id, 'created_at' => now(), 'updated_at' => now(),
-                        ]);
+                    function (array $context) use ($countId, $receiver, $missingLotUuid, $postingNow, $rawCashControl): void {
+                        $result = $rawCashControl($context, 'adjust', (int) $receiver->id, $countId,
+                            ['classification' => 'unattributed_cash_held', 'reference' => 'QA-MISSING-LOT',
+                                'reason' => 'Synthetic missing liability probe', 'evidence' => 'Synthetic physical count evidence']);
+                        $postingId = (int) $result['posting_id'];
                         $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)->record(
                             $context, $missingLotUuid, [[
                                 'source_type' => 'treasury_posting', 'source_id' => (string) $postingId,

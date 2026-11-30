@@ -171,6 +171,19 @@ final class TreasuryCashCountService
             'closing_minor' => $counted];
     }
 
+    /** Independently reconstruct the snapshot for a newly committed observation. */
+    public function assertObservationSnapshot(object $count): void
+    {
+        if (DB::transactionLevel() <= 0) throw new \DomainException('cash_period_requires_gate');
+        $this->lock();
+        $snapshot = $this->snapshot($this->account((int) $count->treasury_account_id));
+        if ($snapshot['recorded_minor'] !== Money::signed($count->recorded_minor)
+            || ! hash_equals($snapshot['ledger_hash'], $count->ledger_hash)
+            || Money::variance($count->counted_minor, $count->recorded_minor) !== Money::signed($count->variance_minor)) {
+            throw new \DomainException('financial_gate_cash_observation_mismatch');
+        }
+    }
+
     /** Fresh reviewed equal observation, under the shared issuance fence. */
     public function assertFreshEqualObservation(int $accountId, int $countId, string $date): void
     {
@@ -223,7 +236,9 @@ final class TreasuryCashCountService
                 'counted_minor' => $minor, 'variance_minor' => Money::variance($minor, $snapshot['recorded_minor']),
                 'evidence' => $evidence, 'counted_by' => $actor->id, 'observed_at' => now(),
             ] + $snapshot;
-            $countId = DB::table('treasury_cash_counts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            $countId = FinancialCashControlRoutine::enabled()
+                ? app(FinancialCashControlRoutine::class)->count($record)
+                : DB::table('treasury_cash_counts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_recorded', [
                 'entity_type' => 'treasury_cash_count', 'entity_id' => $countId,
                 'actor_user_id' => $actor->id, 'after' => $record,
@@ -283,7 +298,9 @@ final class TreasuryCashCountService
                 'treasury_cash_count_id' => $id, 'reviewed_by' => $actor->id,
                 'accepted' => $accept, 'evidence' => $evidence,
             ];
-            $reviewId = DB::table('treasury_cash_count_reviews')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            $reviewId = FinancialCashControlRoutine::enabled()
+                ? app(FinancialCashControlRoutine::class)->review($record)
+                : DB::table('treasury_cash_count_reviews')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_reviewed', [
                 'entity_type' => 'treasury_cash_count_review', 'entity_id' => $reviewId,
                 'actor_user_id' => $actor->id, 'after' => $record + ['financial_adjustment_created' => false],
@@ -377,14 +394,19 @@ final class TreasuryCashCountService
                 || DB::table('late_receipt_reviews')->where('evidence_reference', $reference)->exists(),
                 409, 'مرجع التسوية مستخدم مسبقاً.');
             $date = today()->toDateString();
-            $adjustmentId = DB::table('treasury_cash_adjustments')->insertGetId($record + [
-                'adjusted_on' => $date, 'created_at' => now(), 'updated_at' => now(),
-            ]);
-            $postingId = DB::table('treasury_postings')->insertGetId([
-                'treasury_account_id' => $account->id, 'treasury_cash_adjustment_id' => $adjustmentId,
-                'kind' => 'cash_count_adjustment', 'amount_minor' => $variance, 'effective_on' => $date,
-                'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            if (FinancialCashControlRoutine::enabled()) {
+                if ($writer === null) throw new \DomainException('gated_cash_count_adjustment_writer_required');
+                [$adjustmentId, $postingId] = app(FinancialCashControlRoutine::class)->adjust($record, $date, $writer);
+            } else {
+                $adjustmentId = DB::table('treasury_cash_adjustments')->insertGetId($record + [
+                    'adjusted_on' => $date, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+                $postingId = DB::table('treasury_postings')->insertGetId([
+                    'treasury_account_id' => $account->id, 'treasury_cash_adjustment_id' => $adjustmentId,
+                    'kind' => 'cash_count_adjustment', 'amount_minor' => $variance, 'effective_on' => $date,
+                    'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkAdjustmentPosting($posting)) throw new \LogicException('Cash adjustment source is inconsistent.');
             app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_adjusted', [

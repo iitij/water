@@ -187,6 +187,7 @@ final class FinancialWriteGate
                         throw new DomainException('financial_gate_cash_observation_mismatch');
                     }
                 }
+                app(TreasuryCashCountService::class)->assertObservationSnapshot($kind === 'count' ? $doc : $count);
                 foreach ($expected as $key => $value) {
                     if (! array_key_exists($key, $data) || $data[$key] !== $value) {
                         throw new DomainException('financial_gate_cash_observation_mismatch');

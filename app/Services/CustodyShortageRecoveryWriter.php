@@ -82,6 +82,10 @@ final class CustodyShortageRecoveryWriter
                         && ! DB::table('treasury_postings')->where('evidence_reference', $p['reference'])->exists()
                         && ! DB::table('financial_posting_operations')->where('operation_uuid', $p['operation_uuid'])->exists(),
                         'shortage_recovery_proposal_conflict');
+                    if (FinancialCashControlRoutine::enabled()) {
+                        [$id, $postingId] = app(FinancialCashControlRoutine::class)->recover((int) $proposal->id,
+                            (int) $actor->id, $context['effective_on']);
+                    } else {
                     $postingId = DB::table('treasury_postings')->insertGetId([
                         'treasury_account_id' => $p['account_id'], 'kind' => 'custody_shortage_recovery',
                         'amount_minor' => $amount, 'effective_on' => $context['effective_on'],
@@ -96,6 +100,7 @@ final class CustodyShortageRecoveryWriter
                         'reference' => $p['reference'], 'operation_uuid' => $p['operation_uuid'], 'evidence' => $p['evidence'],
                         'created_at' => now(), 'updated_at' => now(),
                     ]);
+                    }
                 }
                 $leg = $this->leg($postingId);
                 $created = app(FinancialPostingRegistry::class)->record($context, $p['operation_uuid'], [$leg], $now);
