@@ -846,8 +846,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $periodForAppend = DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
             foreach ([['invoice', $invoice['invoice']->id], ['payment', $receiptId], ['invoice', 0]] as [$type, $source]) {
                 try {
-                    DB::statement('CALL financial_append_source_ledger(?, ?, ?, ?, ?)',
-                        [$type, $source, 'QA duplicate or missing source', '2026-11-25 08:30:00', $periodForAppend]);
+                    DB::transaction(fn () => DB::statement('CALL financial_append_source_ledger(?, ?, ?, ?, ?)',
+                        [$type, $source, 'QA duplicate or missing source', '2026-11-25 08:30:00', $periodForAppend]));
                     $this->fail('Duplicate or missing ledger source was accepted.');
                 } catch (QueryException $error) {
                     $this->assertSame(1644, (int) $error->errorInfo[1]);
