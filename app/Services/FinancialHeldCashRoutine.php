@@ -172,6 +172,11 @@ final class FinancialHeldCashRoutine
                             END IF;
                             INSERT INTO treasury_held_cash_payout_cancellations (operation_uuid,cancelled_by,effective_on,evidence)
                                 VALUES (p_uuid,p_actor,p_day,p_evidence);
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                VALUES (p_actor,'treasury.held_cash_payout_cancelled','held_cash_payout_authorization',p_uuid,
+                                    JSON_OBJECT('operation_uuid',p_uuid,'cancelled_by',CAST(p_actor AS SIGNED),
+                                        'effective_on',CAST(p_day AS CHAR),'evidence',p_evidence),
+                                    'internal',p_recorded,p_recorded,p_recorded);
                         ELSE
                             IF NOT COALESCE(p_minor BETWEEN 1 AND 99999999999999
                                 AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
@@ -229,6 +234,13 @@ final class FinancialHeldCashRoutine
                                     INSERT INTO treasury_held_cash_payout_authorizations (operation_uuid,assignment_uuid,treasury_account_id,
                                         authorized_by,executor_id,amount_minor,effective_on,reference,evidence,authorized_at_utc)
                                         VALUES (p_uuid,v_assignment,v_account,p_actor,p_other,p_minor,p_day,p_reference,p_evidence,p_stamp);
+                                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                        VALUES (p_actor,'treasury.held_cash_payout_authorized','held_cash_payout_authorization',p_uuid,
+                                            JSON_OBJECT('operation_uuid',p_uuid,'assignment_uuid',v_assignment,'treasury_account_id',CAST(v_account AS SIGNED),
+                                                'authorized_by',CAST(p_actor AS SIGNED),'executor_id',CAST(p_other AS SIGNED),
+                                                'amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR),'reference',p_reference,
+                                                'evidence',p_evidence,'authorized_at_utc',p_stamp),
+                                            'internal',p_recorded,p_recorded,p_recorded);
                                 ELSEIF BINARY p_kind = BINARY 'payout' THEN
                                     IF NOT COALESCE(BINARY p_assignment = BINARY v_assignment AND p_actor = v_executor
                                         AND p_minor = v_auth_amount AND p_day = v_auth_day AND BINARY p_reference <> BINARY v_auth_ref
@@ -246,6 +258,11 @@ final class FinancialHeldCashRoutine
                                     INSERT INTO treasury_postings (treasury_account_id,held_cash_payout_uuid,kind,amount_minor,effective_on,
                                         evidence_reference,posted_by,created_at,updated_at)
                                         VALUES (v_account,p_uuid,'held_cash_payout',-p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
+                                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                        VALUES (p_actor,'treasury.held_cash_paid','held_cash_payout',p_uuid,
+                                            JSON_OBJECT('operation_uuid',p_uuid,'assignment_uuid',v_assignment,'approved_by',CAST(p_actor AS SIGNED),
+                                                'amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence),
+                                            'internal',p_recorded,p_recorded,p_recorded);
                                 ELSE
                                     IF NOT COALESCE(p_other = v_subscriber,0) OR p_stamp IS NOT NULL
                                         OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE)
@@ -255,6 +272,13 @@ final class FinancialHeldCashRoutine
                                     INSERT INTO treasury_held_cash_credits (operation_uuid,assignment_uuid,subscriber_id,approved_by,amount,
                                         effective_on,reference,evidence) VALUES (p_uuid,v_assignment,v_subscriber,p_actor,p_minor / 100,p_day,p_reference,p_evidence);
                                     SET v_result = LAST_INSERT_ID();
+                                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                        VALUES (p_actor,'treasury.held_cash_credited','held_cash_credit',CAST(v_result AS CHAR),
+                                            JSON_OBJECT('operation_uuid',p_uuid,'assignment_uuid',v_assignment,'subscriber_id',CAST(v_subscriber AS SIGNED),
+                                                'approved_by',CAST(p_actor AS SIGNED),'amount',CAST(CAST(p_minor / 100 AS DECIMAL(14,2)) AS CHAR),
+                                                'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence,
+                                                'amount_minor',p_minor,'cash_movement',JSON_EXTRACT('false','$')),
+                                            'internal',p_recorded,p_recorded,p_recorded);
                                 END IF;
                             END IF;
                         END IF;
