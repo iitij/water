@@ -55,7 +55,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -68,6 +68,75 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF BINARY p_kind=BINARY 'propose' THEN
+                        IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
+                            OR NOT COALESCE(p_destination>0 AND p_minor IS NULL
+                                AND BINARY p_method IN (BINARY 'no_disbursement',BINARY 'cash_returned',BINARY 'posting_required')
+                                AND BINARY p_reason=BINARY 'Completed refund proposal'
+                                AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 2000
+                                AND p_day=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR)),0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web' FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations o WHERE BINARY o.operation_uuid=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event IN ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_approved')
+                                AND BINARY a.entity_id=BINARY p_reference FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund proposal authority invalid';
+                        END IF;
+                        SELECT JSON_OBJECT('request_id',q.id,'decision_id',d.id,'operation_uuid',q.entity_id,
+                            'account_id',a.id,'payment_id',p.id,'claimed_amount',JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount')),
+                            'reference',JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference')),
+                            'count_id',c.id,'review_id',v.id,'count_audit_id',o.id,'review_audit_id',r.id,
+                            'counted_minor',CAST(c.counted_minor AS SIGNED),'recorded_minor',CAST(c.recorded_minor AS SIGNED),
+                            'variance_minor',CAST(c.variance_minor AS SIGNED),'ledger_hash',c.ledger_hash,
+                            'classification',p_method,'evidence',p_evidence,'proposed_on',CAST(p_day AS CHAR),
+                            'incident_unresolved',JSON_EXTRACT('true','$'))
+                            INTO intent_value FROM audit_events q
+                            JOIN payments p ON p.id=JSON_EXTRACT(q.`after`,'$.payment_id') AND p.deleted_at IS NULL
+                            JOIN treasury_accounts a ON a.id=JSON_EXTRACT(q.`after`,'$.account_id') AND a.channel='cash'
+                            JOIN audit_events d ON d.event='financial.completed_cash_refund_closed'
+                                AND d.entity_type='completed_cash_refund_request' AND d.source='internal'
+                                AND BINARY d.entity_id=BINARY q.entity_id AND JSON_EXTRACT(d.`after`,'$.request_id')=q.id
+                            JOIN treasury_cash_counts c ON c.id=p_destination AND c.treasury_account_id=a.id
+                            JOIN treasury_cash_count_reviews v ON v.treasury_cash_count_id=c.id AND v.accepted=1
+                            JOIN audit_events o ON o.event='treasury.cash_count_recorded' AND o.entity_type='treasury_cash_count'
+                                AND BINARY o.entity_id=BINARY CAST(c.id AS CHAR) AND o.actor_user_id=c.counted_by
+                            JOIN audit_events r ON r.event='treasury.cash_count_reviewed' AND r.entity_type='treasury_cash_count_review'
+                                AND BINARY r.entity_id=BINARY CAST(v.id AS CHAR) AND r.actor_user_id=v.reviewed_by
+                            WHERE q.id=p_payment AND q.event='financial.completed_cash_refund_requested'
+                                AND q.entity_type='completed_cash_refund_request' AND q.source='internal'
+                                AND BINARY q.entity_id=BINARY p_reference
+                                AND JSON_EXTRACT(q.`after`,'$.requested_by')=q.actor_user_id
+                                AND p_actor NOT IN(q.actor_user_id,p.user_id)
+                                AND c.counted_by NOT IN(q.actor_user_id,p.user_id)
+                                AND v.reviewed_by NOT IN(q.actor_user_id,p.user_id,c.counted_by)
+                                AND NOT EXISTS (SELECT 1 FROM cash_sessions z WHERE z.id=p.cash_session_id
+                                    AND z.user_id IN(p_actor,c.counted_by,v.reviewed_by))
+                                AND o.id>d.id AND r.id>o.id
+                                AND c.variance_minor=c.counted_minor-c.recorded_minor
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(o.`after`,'$.ledger_hash'))=BINARY c.ledger_hash
+                                AND JSON_EXTRACT(o.`after`,'$.counted_minor')=c.counted_minor
+                                AND JSON_EXTRACT(o.`after`,'$.recorded_minor')=c.recorded_minor
+                                AND JSON_EXTRACT(o.`after`,'$.variance_minor')=c.variance_minor
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(o.`after`,'$.reference'))=BINARY c.reference
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(o.`after`,'$.evidence'))=BINARY c.evidence
+                                AND JSON_EXTRACT(r.`after`,'$.treasury_cash_count_id')=c.id
+                                AND JSON_EXTRACT(r.`after`,'$.accepted')=JSON_EXTRACT('true','$')
+                                AND JSON_EXTRACT(r.`after`,'$.financial_adjustment_created')=JSON_EXTRACT('false','$')
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(r.`after`,'$.evidence'))=BINARY v.evidence
+                                FOR UPDATE;
+                        IF intent_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund proposal source invalid';
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.completed_cash_refund_resolution_proposed','completed_cash_refund_request',p_reference,
+                            intent_value,'internal',p_recorded,p_recorded,p_recorded);
+                        SET doc_value=LAST_INSERT_ID();
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS id;
+                        LEAVE main;
+                    END IF;
                     IF BINARY p_kind=BINARY 'close_request' THEN
                         IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
                             OR p_destination IS NOT NULL OR p_minor IS NOT NULL
@@ -284,6 +353,17 @@ final class FinancialReceiptCorrectionRoutine
         $context = FinancialWriteGate::currentContext();
         $this->call([$context['period_id'], 'prove_refund', $refund->id, $reviewer, $account, null,
             $uuid, null, $context['effective_on'], 'Completed refund proof', $confirmation, now()->utc()->format('Y-m-d H:i:s')]);
+    }
+
+    public function proposeCompletedRefund(int $requestId, string $uuid, int $actor, int $countId,
+        string $classification, string $evidence): \App\Models\AuditEvent
+    {
+        $context = FinancialWriteGate::currentContext();
+        return \App\Models\AuditEvent::query()->findOrFail($this->call([
+            $context['period_id'], 'propose', $requestId, $actor, $countId, null,
+            $uuid, $classification, $context['effective_on'], 'Completed refund proposal', $evidence,
+            now()->utc()->format('Y-m-d H:i:s'),
+        ]));
     }
 
     public function closeCompletedRefund(int $requestId, string $uuid, int $actor, string $decision, string $reason): \App\Models\AuditEvent
