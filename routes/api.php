@@ -151,6 +151,8 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/completed-cash-refund-settlements/readiness', [\App\Http\Controllers\Api\SignedCashRefundController::class, 'readiness']);
     Route::post('/completed-cash-refund-settlements/settle', [\App\Http\Controllers\Api\SignedCashRefundController::class, 'settle']);
     Route::post('/completed-cash-refund-settlements/renew', [\App\Http\Controllers\Api\SignedCashRefundController::class, 'renew']);
+    Route::post('/internal/refund-verification/source/{uuid}', [\App\Http\Controllers\Api\SignedCashRefundController::class, 'authorizeSource'])->whereUuid('uuid');
+    Route::post('/internal/refund-verification/batch', [\App\Http\Controllers\Api\SignedCashRefundController::class, 'authorizeBatch']);
     Route::post('/payments/{id}/transfer-account', [PaymentController::class, 'transferAccount'])->whereNumber('id');
     Route::apiResource('payments', PaymentController::class)->parameters(['payments' => 'id']);
 
