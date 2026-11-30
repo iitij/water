@@ -1637,44 +1637,20 @@ final class CompletedCashRefundRequest
         if (in_array($attesterId, [...$excluded, (int) $document->actor_user_id, (int) $review->actor_user_id], true)) {
             throw new DomainException('completed_refund_document_independence');
         }
-        // Trust anchors are deployment configuration, never request data.
-        $trusted = config('financial_candidate.refund_source_public_keys', []);
-        $encodedKey = is_array($trusted) ? ($trusted[$issuer] ?? null) : null;
-        if ($approvalKey !== null) {
-            if ($historicalFingerprint === null) throw new DomainException('completed_refund_source_evidence');
-            $encodedKey = $approvalKey;
-        } elseif ($historicalFingerprint !== null) {
-            // Historical keys are provisioned independently by deployment.
-            // They are never considered by the live verification path.
-            if (! preg_match('/\A[0-9a-f]{64}\z/', $historicalFingerprint)) {
-                throw new DomainException('completed_refund_source_evidence');
-            }
-            $current = is_string($encodedKey) ? base64_decode($encodedKey, true) : false;
-            if ($current === false || ! hash_equals($historicalFingerprint, hash('sha256', $current))) {
-                $archive = config('financial_candidate.refund_source_archived_public_keys', []);
-                $encodedKey = is_array($archive) && is_array($archive[$issuer] ?? null)
-                    ? ($archive[$issuer][$historicalFingerprint] ?? null) : null;
-            }
+        $verifier = app(RefundSourceSignatureVerifier::class);
+        if ($approvalKey !== null && $historicalFingerprint === null) {
+            throw new DomainException('completed_refund_source_evidence');
         }
-        if (! function_exists('sodium_crypto_sign_verify_detached') || ! is_string($encodedKey)) {
-            throw new DomainException('completed_refund_source_untrusted');
-        }
-        $key = base64_decode($encodedKey, true);
-        if ($key === false || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES || base64_encode($key) !== $encodedKey
-            || ($historicalFingerprint !== null && ! hash_equals($historicalFingerprint, hash('sha256', $key)))) {
-            throw new DomainException('completed_refund_source_untrusted');
-        }
-        $sig = strlen($signature) === 88 ? base64_decode($signature, true) : false;
-        $statement = self::sourceStatement($p, $issuer, $sourceReference);
-        if ($sig === false || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || base64_encode($sig) !== $signature
-            || ! sodium_crypto_sign_verify_detached($sig, $statement, $key)) {
-            throw new DomainException('completed_refund_source_signature');
-        }
+        $verified = $historicalFingerprint === null
+            ? $verifier->verifyCurrent($p, $issuer, $sourceReference, $signature)
+            : $verifier->verifyHistorical($p, $issuer, $sourceReference, $signature, $historicalFingerprint, $approvalKey);
+        $encodedKey = $verified['encoded_key'];
+        $statement = $verified['statement'];
         $proof = ['document_id' => $documentId, 'document_hash' => $this->proposalHash($p),
             'byte_review_id' => (int) $review->id, 'byte_review_hash' => $this->proposalHash($r),
             'operation_uuid' => $request->entity_id, 'proposal_id' => (int) $proposal->id,
             'issuer' => $issuer, 'source_reference' => $sourceReference,
-            'public_key_sha256' => hash('sha256', $key), 'statement_sha256' => hash('sha256', $statement),
+            'public_key_sha256' => $verified['fingerprint'], 'statement_sha256' => hash('sha256', $statement),
             'signature' => $signature, 'substantive_review' => $substantiveReview, 'attested_on' => $date,
             'trusted_signature_verified' => true, 'physical_fact_automatically_verified' => false,
             'closure_authorized' => false];
