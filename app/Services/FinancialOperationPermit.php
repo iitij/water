@@ -22,6 +22,7 @@ final class FinancialOperationPermit
 {
     public const ISSUE = 'financial_issue_operation_permit';
     public const CONSUME = 'financial_consume_operation_permit';
+    public const ISSUE_REFUND_SOURCE = 'financial_issue_refund_source_permit';
 
     public function install(): void
     {
@@ -80,6 +81,18 @@ final class FinancialOperationPermit
             SAVEPOINT water_operation_permit;
             ROLLBACK TO SAVEPOINT water_operation_permit;
             RELEASE SAVEPOINT water_operation_permit;";
+        $bankKinds = "BINARY p_operation IN (BINARY 'bank_statement_import', BINARY 'bank_statement_match', BINARY 'bank_fee_record')";
+        $sourceKind = "BINARY p_operation = BINARY 'refund_source_attestation'";
+        $sourceCommon = str_replace($bankKinds, $sourceKind, $common);
+        $consumeCommon = str_replace($bankKinds, "({$bankKinds} OR {$sourceKind})", $common);
+        DB::unprepared('CREATE PROCEDURE '.self::ISSUE_REFUND_SOURCE.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+            {$sourceCommon}
+            {$transaction}
+            INSERT INTO financial_operation_permits
+                (ticket_hash, operation_type, actor_id, period_id, fence_epoch, period_version, payload_hash, expires_at)
+            VALUES (SHA2(p_ticket, 256), p_operation, p_actor, p_period, scope_epoch, current_version,
+                p_payload_hash, UTC_TIMESTAMP(6) + INTERVAL 120 SECOND);
+            END");
         DB::unprepared('CREATE PROCEDURE '.self::ISSUE.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
             {$common}
             {$transaction}
@@ -89,7 +102,7 @@ final class FinancialOperationPermit
                 p_payload_hash, UTC_TIMESTAMP(6) + INTERVAL 120 SECOND);
             END");
         DB::unprepared('CREATE PROCEDURE '.self::CONSUME.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
-            {$common}
+            {$consumeCommon}
             {$transaction}
             UPDATE financial_operation_permits SET consumed_at = UTC_TIMESTAMP(6)
                 WHERE ticket_hash = SHA2(p_ticket, 256) AND operation_type = p_operation
