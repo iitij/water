@@ -3080,6 +3080,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $deny('INSERT INTO treasury_bank_collections (id) SELECT id FROM treasury_bank_collections WHERE 1 = 0');
                 $deny('INSERT INTO treasury_late_cash_receipts (id) SELECT id FROM treasury_late_cash_receipts WHERE 1 = 0');
                 $this->assertDatabaseCount('treasury_bank_collections', 1);
+                $atomicCollection = \App\Models\AuditEvent::query()->where('event', 'treasury.bank_collection_confirmed')
+                    ->where('entity_id', (string) $cleared['bank']['collection']['id'])->sole();
+                $atomicClaim = \App\Models\AuditEvent::query()->where('event', 'noncash_claim.cleared')
+                    ->where('entity_id', (string) $claimId)->sole();
+                $this->assertSame('internal', $atomicCollection->source);
+                $this->assertSame('internal', $atomicClaim->source);
+                $this->assertSame((int) $cleared['bank']['collection']['id'], (int) $atomicClaim->after['bank_collection_id']);
+                $this->assertSame((int) $cleared['bank']['posting']['id'], (int) $atomicCollection->after['posting_id']);
+                $this->assertFalse($atomicCollection->after['subscriber_posting_created']);
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $claim['sync_uuid'])->count());
                 $this->assertDatabaseCount('financial_posting_operations', 40);
                 $this->assertDatabaseCount('financial_posting_events', 46);
@@ -3135,6 +3144,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertJsonPath('review.status', 'approved')->assertJsonPath('review.settlement_method', 'separate_handover')->json();
                 $this->postJson($latePath, $lateClear, $reviewHeaders)->assertOk()
                     ->assertJsonPath('receipt.id', $lateResult['receipt']['id'])->assertJsonPath('posting.id', $lateResult['posting']['id']);
+                $atomicCash = \App\Models\AuditEvent::query()->where('event', 'treasury.late_cash_received')
+                    ->where('entity_id', (string) $lateResult['receipt']['id'])->sole();
+                $this->assertSame('internal', $atomicCash->source);
+                $this->assertSame((int) $lateResult['posting']['id'], (int) $atomicCash->after['posting_id']);
+                $this->assertFalse($atomicCash->after['original_till_changed']);
                 $this->assertDatabaseHas('payments', ['sync_uuid' => $late['sync_uuid'], 'amount' => '0.13',
                     'payment_date' => '2027-01-31', 'cash_session_id' => null]);
                 $this->assertSame($lateBefore + 13, $ledger->accountBalanceMinor($autoSubscriber));

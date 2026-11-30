@@ -799,10 +799,12 @@ final class BankReconciliationService
             }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkCollectionPosting($posting)) throw new \LogicException('Bank collection proof inconsistent.');
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_collection_confirmed', [
-                'entity_type' => 'treasury_bank_collection', 'entity_id' => $collectionId, 'actor_user_id' => $actor->id,
-                'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_collection_confirmed', [
+                    'entity_type' => 'treasury_bank_collection', 'entity_id' => $collectionId, 'actor_user_id' => $actor->id,
+                    'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
+                ]);
+            }
             if ($gatedWriter !== null) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return ['collection' => (array) DB::table('treasury_bank_collections')->find($collectionId),
                 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];

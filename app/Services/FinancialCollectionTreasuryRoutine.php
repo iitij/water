@@ -160,6 +160,13 @@ final class FinancialCollectionTreasuryRoutine
                         INSERT INTO bank_statement_matches (bank_statement_line_id, treasury_posting_id, matched_by, evidence, created_at, updated_at)
                         VALUES (p_destination, posting_value, p_actor, p_evidence, p_recorded, p_recorded);
                         SET match_value = LAST_INSERT_ID();
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'treasury.bank_collection_confirmed','treasury_bank_collection',CAST(document_value AS CHAR),
+                            JSON_OBJECT('treasury_account_id',account_value,'bank_statement_line_id',p_destination,
+                                'payment_id',payment_value,'subscriber_id',subscriber_value,'receipt_number',receipt_value,
+                                'payment_reference',instrument_value,'payment_method',method_value,'amount_minor',minor_value,
+                                'cleared_on',CAST(p_date AS CHAR),'reference',p_reference,'evidence',p_evidence,'approved_by',p_actor,
+                                'posting_id',posting_value,'match_id',match_value,'subscriber_posting_created',JSON_EXTRACT('false','
                     ELSE
                         SELECT id, opening_on INTO account_value, opening_value FROM treasury_accounts
                             WHERE id = p_destination AND channel = 'cash' FOR UPDATE;
@@ -182,6 +189,85 @@ final class FinancialCollectionTreasuryRoutine
                             effective_on, evidence_reference, posted_by, created_at, updated_at)
                         VALUES (account_value, document_value, 'late_cash_receipt', minor_value, p_date, p_reference, p_actor, p_recorded, p_recorded);
                         SET posting_value = LAST_INSERT_ID();
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'treasury.late_cash_received','treasury_late_cash_receipt',CAST(document_value AS CHAR),
+                            JSON_OBJECT('late_receipt_review_id',review_value,'treasury_account_id',account_value,
+                                'amount_minor',minor_value,'received_on',CAST(p_date AS CHAR),'reference',p_reference,
+                                'evidence',p_evidence,'received_by',p_actor,'payment_id',payment_value,'posting_id',posting_value,
+                                'original_till_changed',JSON_EXTRACT('false','$')),
+                            'internal',p_recorded,p_recorded,p_recorded);
+                    END IF;
+                    RELEASE SAVEPOINT water_collection_treasury;
+                    SELECT document_value AS document_id, posting_value AS posting_id, match_value AS match_id;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__PAYMENT_TYPE__' => $paymentType, '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
+        ]));
+    }
+
+    public function append(string $kind, int $subject, int $destination, int $actor,
+        string $reference, string $evidence, string $date): array
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        if ($context['effective_on'] !== $date) throw new \DomainException('collection_treasury_date_mismatch');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        try {
+            $statement->execute([$kind, $context['period_id'], $subject, $destination, $actor,
+                $reference, $evidence, $date, now()->format('Y-m-d H:i:s')]);
+            $row = $statement->fetch(\PDO::FETCH_ASSOC);
+        } finally {
+            $statement->closeCursor();
+        }
+        if (! is_array($row) || (int) $row['document_id'] <= 0 || (int) $row['posting_id'] <= 0
+            || ($kind === 'bank' && (int) $row['match_id'] <= 0)) {
+            throw new \DomainException('collection_treasury_result_invalid');
+        }
+        return [(int) $row['document_id'], (int) $row['posting_id'], (int) $row['match_id']];
+    }
+}
+)),
+                            'internal',p_recorded,p_recorded,p_recorded);
+                        IF claim_value IS NOT NULL THEN
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            SELECT p_actor,'noncash_claim.cleared','noncash_collection_claim',CAST(c.id AS CHAR),
+                                JSON_OBJECT('status',c.status,'payment_id',c.payment_id,'decided_by',c.decided_by,
+                                    'decision_evidence',c.decision_evidence,'decided_at',CAST(c.decided_at AS CHAR),
+                                    'updated_at',CAST(c.updated_at AS CHAR),'bank_collection_id',document_value),
+                                'internal',p_recorded,p_recorded,p_recorded
+                            FROM noncash_collection_claims c WHERE c.id = claim_value;
+                        END IF;
+                    ELSE
+                        SELECT id, opening_on INTO account_value, opening_value FROM treasury_accounts
+                            WHERE id = p_destination AND channel = 'cash' FOR UPDATE;
+                        IF account_value IS NULL OR opening_value > p_date OR method_value <> 'cash'
+                            OR NOT EXISTS (SELECT 1 FROM late_receipt_reviews v JOIN cash_sessions c ON c.id = v.cash_session_id
+                                WHERE v.id = review_value AND v.collector_id = payer_value
+                                AND c.state = 'approved' AND c.user_id = payer_value AND c.closed_at IS NOT NULL
+                                AND DATE(DATE_ADD(c.closed_at, INTERVAL 3 HOUR)) <= p_date
+                                AND v.subscriber_id = subscriber_value AND v.invoice_id <=> invoice_value
+                                AND BINARY v.sync_uuid = BINARY sync_value AND v.amount * 100 = minor_value
+                                AND v.payment_date = p_date AND (BINARY v.reference_number <=> BINARY instrument_value) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_late_cash_receipts WHERE late_receipt_review_id = review_value FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection treasury cash decision invalid';
+                        END IF;
+                        INSERT INTO treasury_late_cash_receipts (late_receipt_review_id, treasury_account_id, amount_minor,
+                            received_on, reference, evidence, received_by, created_at, updated_at)
+                        VALUES (review_value, account_value, minor_value, p_date, p_reference, p_evidence, p_actor, p_recorded, p_recorded);
+                        SET document_value = LAST_INSERT_ID();
+                        INSERT INTO treasury_postings (treasury_account_id, treasury_late_cash_receipt_id, kind, amount_minor,
+                            effective_on, evidence_reference, posted_by, created_at, updated_at)
+                        VALUES (account_value, document_value, 'late_cash_receipt', minor_value, p_date, p_reference, p_actor, p_recorded, p_recorded);
+                        SET posting_value = LAST_INSERT_ID();
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'treasury.late_cash_received','treasury_late_cash_receipt',CAST(document_value AS CHAR),
+                            JSON_OBJECT('late_receipt_review_id',review_value,'treasury_account_id',account_value,
+                                'amount_minor',minor_value,'received_on',CAST(p_date AS CHAR),'reference',p_reference,
+                                'evidence',p_evidence,'received_by',p_actor,'payment_id',payment_value,'posting_id',posting_value,
+                                'original_till_changed',JSON_EXTRACT('false','$')),
+                            'internal',p_recorded,p_recorded,p_recorded);
                     END IF;
                     RELEASE SAVEPOINT water_collection_treasury;
                     SELECT document_value AS document_id, posting_value AS posting_id, match_value AS match_id;

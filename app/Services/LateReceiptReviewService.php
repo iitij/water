@@ -313,10 +313,12 @@ final class LateReceiptReviewService
             }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkCashPosting($posting)) throw new \LogicException('Late cash receipt posting inconsistent.');
-            $this->requiredAudit('treasury.late_cash_received', [
-                'entity_type' => 'treasury_late_cash_receipt', 'entity_id' => $receiptId, 'actor_user_id' => $actor->id,
-                'after' => $record + ['payment_id' => $approved['payment_id'], 'posting_id' => $postingId, 'original_till_changed' => false],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                $this->requiredAudit('treasury.late_cash_received', [
+                    'entity_type' => 'treasury_late_cash_receipt', 'entity_id' => $receiptId, 'actor_user_id' => $actor->id,
+                    'after' => $record + ['payment_id' => $approved['payment_id'], 'posting_id' => $postingId, 'original_till_changed' => false],
+                ]);
+            }
             return ['review' => $approved, 'receipt' => (array) DB::table('treasury_late_cash_receipts')->find($receiptId), 'posting' => (array) $posting];
         }, 3);
     }

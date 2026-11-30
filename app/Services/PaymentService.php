@@ -852,10 +852,12 @@ class PaymentService
             if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision);
             else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $reference, $evidence, $gatedWriter);
-            app(TreasuryRegisterService::class)->requiredAudit('noncash_claim.cleared', [
-                'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
-                'after' => $decision + ['bank_collection_id' => $result['collection']['id']],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('noncash_claim.cleared', [
+                    'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
+                    'after' => $decision + ['bank_collection_id' => $result['collection']['id']],
+                ]);
+            }
             FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', $id, 'cleared');
             return ['claim' => (array) DB::table('noncash_collection_claims')->find($id), 'payment_id' => $payment->id, 'bank' => $result];
         }, 3);
