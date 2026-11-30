@@ -919,6 +919,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame('routine_and_entrypoint_exclusivity_unverified', $writerInventory['raw_sql_exclusivity_blocker']);
             $this->assertTrue($writerInventory['operation_write_surface']['no_direct_financial_dml']);
             $this->assertSame(0, $writerInventory['operation_write_surface']['financial_direct_rights']);
+            $this->assertSame('restricted_writer_not_implemented', $writerInventory['known_operational_gaps']['held_cash_release']['status']);
+            $this->assertContains('completed_cash_refund', $writerInventory['known_operational_gaps']['held_cash_release']['blocks']);
+            $this->assertSame('successful_restricted_end_to_end_execution_unverified',
+                $writerInventory['known_operational_gaps']['signed_cash_refund']['status']);
             $this->assertSame([], $writerInventory['operation_write_surface']['unclassified']);
             $surface = $writerInventory['runtime_direct_dml_surface'];
             $this->assertTrue($surface['observed']);
