@@ -186,7 +186,11 @@ final class FinancialInvoiceProjectionRoutine
             if ($key === 'updated_at') continue;
             $stored = $actual->getAttributes()[$key] ?? null;
             $matches = match ($key) {
-                'amount_paid' => \App\Support\AccountMoney::stored($actual, 'amount_paid') === \App\Support\AccountMoney::stored($invoice, 'amount_paid'),
+                // Compare persisted cents to the requested dirty value, not the
+                // model's pre-transition raw original (which is intentionally unchanged).
+                'amount_paid' => \App\Support\AccountMoney::stored($actual, 'amount_paid')
+                    === \App\Support\MoneyBoundary::readDecimal($value, \App\Support\DecimalDomain::D12,
+                        $invoice->getConnection()->getDriverName(), signed: true),
                 'voided_by' => (int) $stored === (int) $value,
                 default => $stored === $value,
             };
