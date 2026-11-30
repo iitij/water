@@ -28,6 +28,10 @@ class LogApiRequests
 
     public function handle(Request $request, Closure $next): Response
     {
+        // Internal capability responses must never enter API request/response logs.
+        if (\App\Services\RefundPermitTransport::isPrivatePath($request->path())) {
+            return $next($request);
+        }
         $requestId = (string) Str::uuid();
         $startTime = microtime(true);
         $requestTime = now()->format('Y-m-d H:i:s');
