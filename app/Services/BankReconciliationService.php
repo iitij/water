@@ -782,18 +782,21 @@ final class BankReconciliationService
                 ->where('amount_minor', $line->amount_minor)
                 ->whereNotIn('id', DB::table('bank_statement_matches')->select('treasury_posting_id'))->exists(),
                 409, 'يوجد إيداع غير مطابق بالقيمة نفسها؛ يلزم مراجعة احتمال الازدواجية.');
-            $collectionId = DB::table('treasury_bank_collections')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
-            $postingId = DB::table('treasury_postings')->insertGetId([
-                'treasury_account_id' => $account->id, 'treasury_bank_collection_id' => $collectionId,
-                'kind' => 'bank_collection', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
-                'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
-            $matchId = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
-                ? app(FinancialBankMatchRoutine::class)->automatic($lineId, $postingId, (int) $actor->id, $evidence)
-                : DB::table('bank_statement_matches')->insertGetId([
-                    'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
-                    'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                [$collectionId, $postingId, $matchId] = app(FinancialCollectionTreasuryRoutine::class)
+                    ->append('bank', $paymentId, $lineId, (int) $actor->id, $reference, $evidence, $line->booked_on);
+            } else {
+                $collectionId = DB::table('treasury_bank_collections')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+                $postingId = DB::table('treasury_postings')->insertGetId([
+                    'treasury_account_id' => $account->id, 'treasury_bank_collection_id' => $collectionId,
+                    'kind' => 'bank_collection', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
+                    'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
                 ]);
+                $matchId = DB::table('bank_statement_matches')->insertGetId([
+                        'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                        'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
+                    ]);
+            }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkCollectionPosting($posting)) throw new \LogicException('Bank collection proof inconsistent.');
             app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_collection_confirmed', [

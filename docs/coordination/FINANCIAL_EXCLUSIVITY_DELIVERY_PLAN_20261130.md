@@ -59,3 +59,7 @@ At 4d6c50b all three workflows passed. New manual matches use the same independe
 ## Bank fee checkpoint
 
 At 5307410 all three workflows passed. This package introduces the independently authorized fee operation (fee, treasury posting, bank match, audit and canonical registry envelope in one transaction), routes the candidate API through the existing independent bank process and removes direct INSERT on treasury_bank_fees. The integrated fixture independently recomputes the stored registry and fee provenance using the existing PHP verifiers. 30 direct INSERT tables remain in the candidate manifest; bank collection and shared posting/registry authority still need migration. No production activation.
+
+## Collection treasury effects checkpoint
+
+All three workflows passed at 0e391f7. This package replaces direct insertion of bank collections and separately received late cash documents with a fixed treasury operation derived from the linked decision, receipt and ledger inside the existing gate-first transaction. It also writes the associated treasury posting and bank match atomically. It removes the two direct document grants and the now unused runtime automatic-match routine grant; existing PHP decision, audit and registry checks still run. The parent claim/review and payment effects are still writable under the runtime account; the new procedure is source-constrained, not independently authorized end-to-end. 28 direct INSERT tables remain in the candidate manifest, pending testing. No production activation.

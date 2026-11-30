@@ -195,7 +195,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_operation\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_allocation_snapshot\x60 TO 'runtime'@'localhost'",
-            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_match_bank_source\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_collection_treasury\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_subscriber_balance\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60settlement_basis\x60, \x60expected_amount\x60, \x60counted_amount\x60, \x60variance_amount\x60, \x60state\x60, \x60closed_at\x60, \x60closing_notes\x60, \x60approved_at\x60, \x60approved_by\x60, \x60approval_notes\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60cash_sessions\x60 TO 'runtime'@'localhost'",
@@ -205,7 +205,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
         foreach (['squares' => 'UPDATE', 'historical_invoice_corrections' => 'INSERT',
             'held_cash_release_journal' => 'INSERT', 'settings' => 'UPDATE',
-            'transactions' => 'INSERT', 'meters' => 'INSERT', 'payments' => 'DELETE', 'document_sequences' => 'INSERT',
+            'transactions' => 'INSERT', 'treasury_bank_collections' => 'INSERT', 'treasury_late_cash_receipts' => 'INSERT', 'meters' => 'INSERT', 'payments' => 'DELETE', 'document_sequences' => 'INSERT',
             'treasury_held_cash_payout_cancellations' => 'UPDATE'] as $table => $right) {
             $grant = "GRANT {$right} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             self::assertTrue($service->evaluate('water_test', [...$safe, $grant], true)['accepted']);

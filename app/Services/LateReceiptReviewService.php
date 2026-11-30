@@ -293,12 +293,17 @@ final class LateReceiptReviewService
             $record = ['late_receipt_review_id' => $id, 'treasury_account_id' => $accountId,
                 'amount_minor' => $this->receiptMinor($approved['amount']), 'received_on' => $receivedOn,
                 'reference' => $reference, 'evidence' => $evidence, 'received_by' => $actor->id];
-            $receiptId = DB::table('treasury_late_cash_receipts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
-            $postingId = DB::table('treasury_postings')->insertGetId([
-                'treasury_account_id' => $accountId, 'treasury_late_cash_receipt_id' => $receiptId,
-                'kind' => 'late_cash_receipt', 'amount_minor' => $record['amount_minor'], 'effective_on' => $receivedOn,
-                'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                [$receiptId, $postingId] = app(FinancialCollectionTreasuryRoutine::class)
+                    ->append('cash', $id, $accountId, (int) $actor->id, $reference, $evidence, $receivedOn);
+            } else {
+                $receiptId = DB::table('treasury_late_cash_receipts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+                $postingId = DB::table('treasury_postings')->insertGetId([
+                    'treasury_account_id' => $accountId, 'treasury_late_cash_receipt_id' => $receiptId,
+                    'kind' => 'late_cash_receipt', 'amount_minor' => $record['amount_minor'], 'effective_on' => $receivedOn,
+                    'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkCashPosting($posting)) throw new \LogicException('Late cash receipt posting inconsistent.');
             $this->requiredAudit('treasury.late_cash_received', [

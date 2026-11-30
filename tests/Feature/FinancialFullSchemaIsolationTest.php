@@ -2906,6 +2906,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(5030, $register->inspect($actor, (int) $collectionBankId)['provisional_recorded_balance_minor']);
                 $this->assertDatabaseCount('transactions', $beforeBankLedger + 1);
                 $this->assertDatabaseCount('treasury_postings', $beforeBankPostings + 1);
+                $deny('INSERT INTO treasury_bank_collections (id) SELECT id FROM treasury_bank_collections WHERE 1 = 0');
+                $deny('INSERT INTO treasury_late_cash_receipts (id) SELECT id FROM treasury_late_cash_receipts WHERE 1 = 0');
                 $this->assertDatabaseCount('treasury_bank_collections', 1);
                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $claim['sync_uuid'])->count());
                 $this->assertDatabaseCount('financial_posting_operations', 40);

@@ -47,9 +47,7 @@ final class FinancialPostingSurface
         ],
         'collection_settlements' => [
             'late_receipt_reviews',
-            'treasury_late_cash_receipts',
             'noncash_collection_claims',
-            'treasury_bank_collections',
         ],
         'bank_reconciliation' => [
         ],
