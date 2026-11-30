@@ -2027,6 +2027,91 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('transactions', 3);
             $this->assertDatabaseCount('financial_posting_operations', 18);
             $this->assertDatabaseCount('financial_posting_events', 21);
+            // Exercise restoration using the real credit and allocation rows.
+            // A temporary synthetic release anchor is installed by the fixture
+            // administrator, then every change is rolled back. This does not
+            // establish restricted release authorization or activate a release.
+            $restorationCounts = [];
+            foreach (['held_cash_release_proposals', 'held_cash_release_journal', 'held_cash_shadow_reinstatements',
+                'payment_allocation_revisions', 'payment_allocations'] as $table) {
+                $restorationCounts[$table] = DB::table($table)->count();
+            }
+            $db->setDefaultConnection($admin);
+            DB::beginTransaction();
+            try {
+                $creditRow = DB::table('treasury_held_cash_credits')->where('operation_uuid', $creditUuid)->sole();
+                $revision = DB::table('payment_allocation_revisions')->where('subscriber_id', $subscriber->id)
+                    ->orderByDesc('revision')->first();
+                $this->assertNotNull($revision);
+                $integrity = app(\App\Services\AllocationSnapshotIntegrity::class);
+                $this->assertTrue($integrity->valid($revision));
+                $rows = [];
+                $applied = 0;
+                $heldTotal = 0;
+                foreach (DB::table('payment_allocations')->where('revision_id', $revision->id)->orderBy('position')->get() as $row) {
+                    $member = ['payment_id' => $row->payment_id === null ? null : (int) $row->payment_id,
+                        'account_transfer_id' => $row->account_transfer_id === null ? null : (int) $row->account_transfer_id];
+                    if ($row->held_cash_credit_id !== null) $member['held_cash_credit_id'] = (int) $row->held_cash_credit_id;
+                    $member += ['invoice_id' => $row->invoice_id === null ? null : (int) $row->invoice_id, 'amount_minor' => (int) $row->amount_minor];
+                    $rows[] = $member;
+                    if (($member['held_cash_credit_id'] ?? null) === (int) $creditRow->id) {
+                        $heldTotal += $member['amount_minor'];
+                        if ($member['invoice_id'] !== null) $applied += $member['amount_minor'];
+                    }
+                }
+                $this->assertSame(300, $heldTotal);
+                $this->assertGreaterThan(0, $applied);
+                $restoreProposal = '10000061-1111-4111-8111-111111111111';
+                $restoreOperation = '10000062-1111-4111-8111-111111111111';
+                $restorePeriod = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+                DB::table('held_cash_release_proposals')->insert([
+                    'operation_uuid' => $restoreProposal, 'credit_id' => $creditRow->id,
+                    'treasury_account_id' => $toId, 'subscriber_id' => $subscriber->id,
+                    'revision_id' => $revision->id, 'period_id' => $restorePeriod, 'proposed_by' => $actor->id,
+                    'allocation_hash' => $revision->allocation_hash, 'amount_minor' => $applied, 'applied_minor' => $applied,
+                    'recorded_balance_minor' => 12325, 'pending_refunds_minor' => 0, 'protected_minor' => 300,
+                    'effective_on' => $date, 'reference' => 'QA-RESTORE-TEMPORARY',
+                    'evidence' => 'Temporary isolated restoration test anchor',
+                ]);
+                $anchorId = DB::table('held_cash_release_journal')->insertGetId([
+                    'proposal_uuid' => $restoreProposal, 'credit_id' => $creditRow->id,
+                    'treasury_account_id' => $toId, 'revision_id' => $revision->id, 'period_id' => $restorePeriod,
+                    'kind' => 'release', 'amount_minor' => $applied, 'applied_minor' => $applied,
+                    'before_minor' => 0, 'after_minor' => $applied, 'allocation_hash' => $revision->allocation_hash,
+                    'effective_on' => $date, 'operation_uuid' => $restoreOperation, 'actor_id' => $receiver->id,
+                    'evidence' => 'Temporary isolated restoration test anchor',
+                ]);
+                $reduced = array_values(array_filter($rows, fn ($row) => ($row['held_cash_credit_id'] ?? null) !== (int) $creditRow->id));
+                $reduced[] = ['payment_id' => null, 'account_transfer_id' => null, 'held_cash_credit_id' => (int) $creditRow->id,
+                    'invoice_id' => null, 'amount_minor' => $heldTotal];
+                $append = function (array $members) use ($subscriber, $restorePeriod, $integrity): int {
+                    $allocated = array_sum(array_column(array_filter($members, fn ($m) => $m['invoice_id'] !== null), 'amount_minor'));
+                    $available = array_sum(array_column($members, 'amount_minor'));
+                    $payload = json_encode([(int) $subscriber->id, $available, $allocated, $available-$allocated, $members], JSON_THROW_ON_ERROR);
+                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?,?,?,?)');
+                    try {
+                        $stmt->execute([(int) $subscriber->id, $restorePeriod, $payload, '2026-11-25 08:30:00']);
+                        $id = (int) $stmt->fetchColumn();
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                    $this->assertTrue($integrity->valid(DB::table('payment_allocation_revisions')->where('id', $id)->sole()));
+                    return $id;
+                };
+                $reducedId = $append($reduced);
+                $reducedRevision = DB::table('payment_allocation_revisions')->where('id', $reducedId)->sole();
+                $this->assertDatabaseHas('held_cash_shadow_reinstatements', ['journal_id' => $anchorId,
+                    'revision_id' => $reducedId, 'allocation_hash' => $reducedRevision->allocation_hash,
+                    'before_minor' => $applied, 'applied_minor' => 0, 'after_minor' => 0]);
+                $increasedId = $append($rows);
+                $this->assertSame(1, DB::table('held_cash_shadow_reinstatements')->where('journal_id', $anchorId)->count());
+                $this->assertSame(0, app(\App\Services\HeldCashShadowReinstatement::class)->afterAnchor(
+                    DB::table('held_cash_release_journal')->where('id', $anchorId)->sole(), $creditRow, $increasedId));
+            } finally {
+                DB::rollBack();
+                $use('runtime');
+            }
+            foreach ($restorationCounts as $table => $countBefore) $this->assertDatabaseCount($table, $countBefore);
             // Resolve the till surplus by proving a receipt already included
             // in its physical count, without receiving the same cash twice.
             $late = app(\App\Services\LateReceiptReviewService::class);
