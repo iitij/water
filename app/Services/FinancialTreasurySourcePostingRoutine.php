@@ -110,6 +110,12 @@ final class FinancialTreasurySourcePostingRoutine
                         IF(BINARY p_kind=BINARY 'payment_refund',p_source,NULL),p_kind,
                         v_amount,p_day,v_reference,p_actor,p_recorded,p_recorded);
                     SET v_result=LAST_INSERT_ID();
+                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                    VALUES (p_actor,'treasury.posted','treasury_posting',CAST(v_result AS CHAR),
+                        JSON_OBJECT('treasury_account_id',p_account,'cash_handover_id',IF(BINARY p_kind=BINARY 'cash_handover',p_source,NULL),
+                            'payment_refund_id',IF(BINARY p_kind=BINARY 'payment_refund',p_source,NULL),'kind',p_kind,
+                            'amount_minor',v_amount,'effective_on',CAST(p_day AS CHAR),'evidence_reference',v_reference),
+                        'internal',p_recorded,p_recorded,p_recorded);
                     RELEASE SAVEPOINT water_treasury_source;
                     SELECT v_result AS id;
                 END;

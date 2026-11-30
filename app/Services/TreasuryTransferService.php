@@ -140,10 +140,12 @@ final class TreasuryTransferService
                 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
                 ]);
             }
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.transfer_dispatched', [
-                'entity_type' => 'treasury_transfer', 'entity_id' => $id, 'actor_user_id' => $actor->id,
-                'after' => $record + ['posting_id' => $posting, 'in_transit_minor' => $record['amount_minor']],
-            ]);
+            if (! (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '')) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.transfer_dispatched', [
+                    'entity_type' => 'treasury_transfer', 'entity_id' => $id, 'actor_user_id' => $actor->id,
+                    'after' => $record + ['posting_id' => $posting, 'in_transit_minor' => $record['amount_minor']],
+                ]);
+            }
             return $this->result(DB::table('treasury_transfers')->find($id));
         }, 3);
     }
@@ -189,10 +191,12 @@ final class TreasuryTransferService
                 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
                 ]);
             }
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.transfer_received', [
-                'entity_type' => 'treasury_transfer_receipt', 'entity_id' => $receiptId, 'actor_user_id' => $actor->id,
-                'after' => $record + ['posting_id' => $posting, 'in_transit_minor' => 0],
-            ]);
+            if (! (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '')) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.transfer_received', [
+                    'entity_type' => 'treasury_transfer_receipt', 'entity_id' => $receiptId, 'actor_user_id' => $actor->id,
+                    'after' => $record + ['posting_id' => $posting, 'in_transit_minor' => 0],
+                ]);
+            }
             return $this->result($transfer);
         }, 3);
     }

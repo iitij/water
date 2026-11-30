@@ -34,6 +34,7 @@ final class FinancialTreasuryCustodyRoutine
                 DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE issuance_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE doc_id BIGINT UNSIGNED;
+                DECLARE posting_id BIGINT UNSIGNED;
                 DECLARE custody_first_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE custody_second_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE from_value BIGINT UNSIGNED;
@@ -98,6 +99,11 @@ final class FinancialTreasuryCustodyRoutine
                             opening_evidence,opened_by,created_at,updated_at)
                         VALUES (p_code,p_name,p_channel,p_day,p_minor,p_reference,p_evidence,p_actor,p_recorded,p_recorded);
                         SET doc_id = LAST_INSERT_ID();
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'treasury.opened','treasury_account',CAST(doc_id AS CHAR),
+                            JSON_OBJECT('code',p_code,'name',p_name,'channel',p_channel,'opening_on',CAST(p_day AS CHAR),
+                                'opening_minor',p_minor,'opening_reference',p_reference,'opening_evidence',p_evidence,'opened_by',p_actor),
+                            'internal',p_recorded,p_recorded,p_recorded);
                     ELSE
                         IF p_code IS NOT NULL OR p_name IS NOT NULL OR p_channel IS NOT NULL OR p_minor <= 0 THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury movement invalid';
@@ -120,6 +126,13 @@ final class FinancialTreasuryCustodyRoutine
                             INSERT INTO treasury_postings (treasury_account_id,treasury_transfer_id,kind,amount_minor,
                                 effective_on,evidence_reference,posted_by,created_at,updated_at)
                             VALUES (p_first,doc_id,'internal_transfer_out',-p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
+                            SET posting_id = LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'treasury.transfer_dispatched','treasury_transfer',CAST(doc_id AS CHAR),
+                                JSON_OBJECT('from_account_id',p_first,'to_account_id',p_second,'amount_minor',p_minor,
+                                    'reference',p_reference,'dispatched_on',CAST(p_day AS CHAR),'evidence',p_evidence,
+                                    'dispatched_by',p_actor,'posting_id',posting_id,'in_transit_minor',p_minor),
+                                'internal',p_recorded,p_recorded,p_recorded);
                         ELSEIF BINARY p_kind = BINARY 'receive' THEN
                             SELECT id,from_account_id,to_account_id,dispatched_by,dispatched_on,amount_minor,reference
                                 INTO custody_first_id,from_value,to_value,actor_value,date_value,amount_value,reference_value
@@ -144,6 +157,13 @@ final class FinancialTreasuryCustodyRoutine
                             INSERT INTO treasury_postings (treasury_account_id,treasury_transfer_receipt_id,kind,
                                 amount_minor,effective_on,evidence_reference,posted_by,created_at,updated_at)
                             VALUES (to_value,doc_id,'internal_transfer_in',p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
+                            SET posting_id = LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'treasury.transfer_received','treasury_transfer_receipt',CAST(doc_id AS CHAR),
+                                JSON_OBJECT('treasury_transfer_id',p_first,'amount_minor',p_minor,'reference',p_reference,
+                                    'received_on',CAST(p_day AS CHAR),'evidence',p_evidence,'received_by',p_actor,
+                                    'posting_id',posting_id,'in_transit_minor',0),
+                                'internal',p_recorded,p_recorded,p_recorded);
                         ELSE
                             SELECT id,user_id,DATE(closed_at),counted_amount,expected_amount,variance_amount
                                 INTO custody_first_id,actor_value,date_value,counted_value,expected_value,variance_value

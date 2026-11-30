@@ -111,9 +111,11 @@ final class TreasuryRegisterService
             } else {
                 $id = DB::table('treasury_accounts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             }
-            $this->requiredAudit('treasury.opened', [
-                'entity_type' => 'treasury_account', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
-            ]);
+            if (! (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '')) {
+                $this->requiredAudit('treasury.opened', [
+                    'entity_type' => 'treasury_account', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
+                ]);
+            }
             return (array) DB::table('treasury_accounts')->find($id);
         }, 3);
     }
@@ -210,9 +212,11 @@ final class TreasuryRegisterService
                 : DB::table('treasury_postings')->insertGetId($record + [
                     'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
                 ]);
-            $this->requiredAudit('treasury.posted', [
-                'entity_type' => 'treasury_posting', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                $this->requiredAudit('treasury.posted', [
+                    'entity_type' => 'treasury_posting', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
+                ]);
+            }
             return (array) DB::table('treasury_postings')->find($id);
         }, 3);
     }
