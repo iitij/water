@@ -249,14 +249,14 @@ final class FinancialCashControlRoutine
                             AND BINARY entity_type = BINARY 'custody_shortage_recovery' AND BINARY source = BINARY 'internal'
                             AND occurred_at <= p_recorded FOR UPDATE;
                         IF v_proposal IS NULL OR NOT COALESCE(
-                            JSON_TYPE(JSON_EXTRACT(v_proposal,'$.session_id')) = 'INTEGER'
-                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.collector_id')) = 'INTEGER'
-                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.count_approval_id')) = 'INTEGER'
-                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.account_id')) = 'INTEGER'
-                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.proposed_by')) = 'INTEGER'
-                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.shortage_minor')) = 'INTEGER'
+                            JSON_TYPE(JSON_EXTRACT(v_proposal,'$.session_id')) IN ('INTEGER','UNSIGNED INTEGER')
+                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.collector_id')) IN ('INTEGER','UNSIGNED INTEGER')
+                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.count_approval_id')) IN ('INTEGER','UNSIGNED INTEGER')
+                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.account_id')) IN ('INTEGER','UNSIGNED INTEGER')
+                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.proposed_by')) IN ('INTEGER','UNSIGNED INTEGER')
+                            AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.shortage_minor')) IN ('INTEGER','UNSIGNED INTEGER')
                             AND (JSON_EXTRACT(v_proposal,'$.recovery_minor') IS NULL
-                                OR JSON_TYPE(JSON_EXTRACT(v_proposal,'$.recovery_minor')) = 'INTEGER')
+                                OR JSON_TYPE(JSON_EXTRACT(v_proposal,'$.recovery_minor')) IN ('INTEGER','UNSIGNED INTEGER'))
                             AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.reference')) = 'STRING'
                             AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.evidence')) = 'STRING'
                             AND JSON_TYPE(JSON_EXTRACT(v_proposal,'$.operation_uuid')) = 'STRING',0) THEN
