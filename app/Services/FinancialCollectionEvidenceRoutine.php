@@ -152,6 +152,14 @@ final class FinancialCollectionEvidenceRoutine
                                 p_method,p_reference,p_reason,p_notes,'pending',p_recorded,p_updated);
                         END IF;
                         SET v_result = LAST_INSERT_ID();
+                        IF BINARY p_family = BINARY 'claim' THEN
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'noncash_claim.submitted','noncash_collection_claim',CAST(v_result AS CHAR),
+                                JSON_OBJECT('sync_uuid',p_uuid,'subscriber_id',p_subscriber,'invoice_id',p_invoice,
+                                    'submitted_by',p_actor,'amount_minor',p_minor,'payment_method',p_method,
+                                    'instrument_reference',p_reference,'instrument_on',CAST(p_source_day AS CHAR),'notes',p_notes),
+                                'internal',p_updated,p_recorded,p_updated);
+                        END IF;
                     ELSE
                         IF p_uuid IS NOT NULL OR p_subscriber IS NOT NULL OR p_invoice IS NOT NULL OR p_session IS NOT NULL
                             OR p_meter IS NOT NULL OR p_minor IS NOT NULL OR p_method IS NOT NULL OR p_source_day IS NOT NULL
@@ -241,6 +249,13 @@ final class FinancialCollectionEvidenceRoutine
                             END IF;
                         END IF;
                         SET v_result=p_id;
+                        IF BINARY p_family = BINARY 'claim' AND BINARY p_action = BINARY 'reject' THEN
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'noncash_claim.rejected','noncash_collection_claim',CAST(v_result AS CHAR),
+                                JSON_OBJECT('status','rejected','decided_by',p_actor,'decision_evidence',p_evidence,
+                                    'decided_at',CAST(p_recorded AS CHAR),'updated_at',CAST(p_updated AS CHAR)),
+                                'internal',p_updated,p_recorded,p_updated);
+                        END IF;
                     END IF;
                     RELEASE SAVEPOINT water_collection_evidence;
                     SELECT v_result AS id;

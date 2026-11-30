@@ -70,10 +70,12 @@ final class NonCashClaimService
             $id = FinancialCollectionEvidenceRoutine::enabled()
                 ? app(FinancialCollectionEvidenceRoutine::class)->submit('claim', $document)
                 : DB::table('noncash_collection_claims')->insertGetId($document);
-            app(AuditLogger::class)->recordRequired('noncash_claim.submitted', [
-                'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
-                'after' => $record,
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('noncash_claim.submitted', [
+                    'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
+                    'after' => $record,
+                ]);
+            }
             FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', (int) $id, 'submitted');
             return (array) DB::table('noncash_collection_claims')->find($id);
         });
@@ -108,9 +110,11 @@ final class NonCashClaimService
                 'decided_at' => now(), 'updated_at' => now()];
             if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision);
             else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
-            app(AuditLogger::class)->recordRequired('noncash_claim.rejected', [
-                'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $decision,
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('noncash_claim.rejected', [
+                    'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $decision,
+                ]);
+            }
             FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', $id, 'rejected');
             return (array) DB::table('noncash_collection_claims')->find($id);
         });

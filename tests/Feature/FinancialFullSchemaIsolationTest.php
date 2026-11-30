@@ -3256,6 +3256,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertDatabaseHas($table, ['id' => $id, 'status' => 'rejected', 'payment_id' => null]);
                     $this->assertSame(1, DB::table('audit_events')->where('event', $event)
                         ->where('entity_id', (string) $id)->count());
+                    if ($table === 'noncash_collection_claims') {
+                        foreach (['noncash_claim.submitted', 'noncash_claim.rejected'] as $atomicEvent) {
+                            $atomicAudit = \App\Models\AuditEvent::query()->where('event', $atomicEvent)
+                                ->where('entity_id', (string) $id)->sole();
+                            $this->assertSame('internal', $atomicAudit->source);
+                            $this->assertSame((int) ($atomicEvent === 'noncash_claim.submitted' ? $saved->submitted_by : $saved->decided_by),
+                                (int) $atomicAudit->actor_user_id);
+                        }
+                    }
                 }
                 $this->postJson('/api/noncash-claims/'.$rejectedClaimId.'/clear', $clear, $reviewHeaders)->assertStatus(409);
                 $this->postJson('/api/late-receipt-reviews/'.$rejectedLateId.'/clear-cash', $lateClear, $reviewHeaders)->assertStatus(409);
