@@ -54,7 +54,11 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         self::assertTrue($report['observed']);
         self::assertSame([], $report['unclassified']);
         self::assertSame(count($surface['writes']), $report['financial_direct_rights'] + count($report['activity_rights']));
-        self::assertFalse($report['no_direct_financial_dml']);
+        self::assertTrue($report['no_direct_financial_dml']);
+        self::assertSame(0, $report['financial_direct_rights']);
+        self::assertFalse($service->evaluatePostingWriteManifest('water_test', array_merge($grants, [
+            "GRANT INSERT ON \x60water_test\x60.\x60audit_events\x60 TO 'runtime'@'localhost'",
+        ]))['accepted']);
         $mapped = \App\Services\FinancialPostingSurface::insertTables();
         self::assertSame(count($mapped), count(array_unique($mapped)));
         $actual = array_column(array_filter($surface['writes'], static fn ($w) => $w['right'] === 'INSERT'), 'table');
