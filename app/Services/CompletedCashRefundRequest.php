@@ -341,9 +341,24 @@ final class CompletedCashRefundRequest
                 if ($variance !== $expected || app(HeldCashRecordedLiquidityEvidence::class)->balance($p['account_id'], $date) !== $recorded) {
                     throw new DomainException('completed_refund_resolution_stale_count');
                 }
-                $revision = $this->recordDocument(self::RESOLUTION_REVISED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid.':'.$countId,
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $revision = app(FinancialReceiptCorrectionRoutine::class)->reviseCompletedRefund(
+                        (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence, $previous, $groupRevisionHash);
+                    $actual = $revision->after;
+                    if (! is_array($actual) || count($actual) !== count($proof)) {
+                        throw new DomainException('completed_refund_resolution_conflict');
+                    }
+                    foreach ($proof as $key => $value) {
+                        if (! array_key_exists($key, $actual) || $actual[$key] !== $value) {
+                            throw new DomainException('completed_refund_resolution_conflict');
+                        }
+                    }
+                    FinancialWriteGate::recordRefundDocument($revision);
+                } else {
+                    $revision = $this->recordDocument(self::RESOLUTION_REVISED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid.':'.$countId,
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 $this->proposalChain($row, $decision);
                 return ['created' => true, 'proposal_id' => (int) $revision->id,
                     'resolution_proposal' => $proof, 'incident_unresolved' => true];
