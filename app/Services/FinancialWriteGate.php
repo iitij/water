@@ -1350,6 +1350,14 @@ final class FinancialWriteGate
                     $this->assertInvoiceDetails($invoiceDetailBefore);
                     $this->assertDocumentReservations($sequenceBefore, $sourcesBefore);
                     $this->assertBalanceProjections($balanceBefore, $sourcesBefore);
+                    // Reconstruct active-release reserves only after the
+                    // ledger, source, allocation and projection checks. Each
+                    // newly appended revision is checked in the same transaction.
+                    foreach (self::$current['allocation_revisions'] as $revisionId => $write) {
+                        $subscriber = \App\Models\Subscriber::query()->lockForUpdate()
+                            ->findOrFail((int) $write['revision']['subscriber_id']);
+                        app(ActiveHeldCashRelease::class)->afterAllocation($subscriber, (int) $revisionId, true);
+                    }
                 }
                 return $result;
             } finally {
