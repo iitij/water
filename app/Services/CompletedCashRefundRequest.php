@@ -1568,9 +1568,18 @@ final class CompletedCashRefundRequest
                     return ['created' => false, 'attestation_id' => (int) $old->id, 'attestation' => $proof,
                         'incident_unresolved' => true, 'financial_posting_created' => false, 'spending_authorized' => false];
                 }
-                $row = $this->recordDocument(self::SOURCE_ATTESTED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $p['sha256'],
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $row = app(FinancialReceiptCorrectionRoutine::class)->attestRefundSource(
+                        $proposal, $document, $review, (int) $actor->id, $request->entity_id, $proof);
+                    if ($this->proposalHash($row->after) !== $this->proposalHash($proof)) {
+                        throw new DomainException('completed_refund_source_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($row);
+                } else {
+                    $row = $this->recordDocument(self::SOURCE_ATTESTED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $p['sha256'],
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 return ['created' => true, 'attestation_id' => (int) $row->id, 'attestation' => $proof,
                     'incident_unresolved' => true, 'financial_posting_created' => false, 'spending_authorized' => false];
             });
