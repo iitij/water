@@ -16,11 +16,23 @@ use Illuminate\Support\Facades\DB;
 final class CollectionSettlementDocument
 {
     public function locked(User $actor, string $kind, int $id, int $destination, ?int $lineId,
-        string $day, string $reference, ?string $bankReference, string $evidence): array
+        string $day, string $reference, ?string $bankReference, string $evidence, ?int $verifierConnection = null): array
     {
         if (DB::transactionLevel() !== 1 || ! DB::connection()->getPdo()->inTransaction()
             || ! in_array($kind, ['claim', 'late_bank', 'late_cash'], true)) {
             throw new DomainException('settlement_document_context');
+        }
+        if ($verifierConnection !== null) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifierConnection);
+        } else {
+            FinancialWriteGate::currentContext();
+        }
+        $reference = mb_strtoupper(trim($reference));
+        $bankReference = $bankReference === null ? null : mb_strtoupper(trim($bankReference));
+        $evidence = trim($evidence);
+        if (mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000
+            || ($kind === 'late_bank' && $reference === $bankReference)) {
+            throw new DomainException('settlement_document_input');
         }
         $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
         $period = DB::table('financial_periods')->where('scope_key', 'water')
@@ -56,6 +68,17 @@ final class CollectionSettlementDocument
             ? MoneyBoundary::readMinor($source->amount_minor, true, DecimalDomain::D12)
             : MoneyBoundary::readDecimal($source->amount, DecimalDomain::D12, DB::getDriverName());
         $sourceDay = $kind === 'claim' ? $source->instrument_on : $source->payment_date;
+        if ($minor <= 0 || DB::table('payments')->where('sync_uuid', $source->sync_uuid)->exists()
+            || DB::table('financial_posting_operations')->where('operation_uuid', $source->sync_uuid)->exists()) {
+            throw new DomainException('settlement_document_source');
+        }
+        if ($kind !== 'claim') {
+            $session = DB::table('cash_sessions')->where('id', $source->cash_session_id)->lockForUpdate()->first();
+            if (! $session || $session->state !== 'approved' || (int) $session->user_id !== (int) $source->collector_id
+                || ! $session->closed_at) {
+                throw new DomainException('settlement_document_session');
+            }
+        }
         $cash = $kind === 'late_cash';
         if ($cash) {
             if ($lineId !== null || $source->payment_method !== 'cash' || $sourceDay !== $day) {
@@ -74,7 +97,15 @@ final class CollectionSettlementDocument
                 || DB::table('bank_statement_matches')->where('bank_statement_line_id', $lineId)->exists()) {
                 throw new DomainException('settlement_document_destination');
             }
-            app(BankReconciliationService::class)->assertEvidenceRangeOpen($statement->from_date, $statement->to_date);
+            $bank = app(BankReconciliationService::class);
+            if ($verifierConnection !== null) {
+                $bank->assertVerifierEvidenceRangeOpen($statement->from_date, $statement->to_date, $verifierConnection);
+            } else {
+                $bank->assertEvidenceRangeOpen($statement->from_date, $statement->to_date);
+            }
+            if (! $bank->inspect($actor, $destination)['statement_integrity_matches']) {
+                throw new DomainException('settlement_document_destination');
+            }
             $accountId = (int) $statement->treasury_account_id;
         }
         $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
@@ -92,6 +123,10 @@ final class CollectionSettlementDocument
             'reason' => $kind === 'claim' ? null : $source->reason, 'notes' => $source->notes,
             'created_at' => $source->created_at,
         ];
+        $identity['destination_account_id'] = $accountId;
+        $identity['destination_opening_on'] = $account->opening_on;
+        $identity['statement_hash'] = $cash ? null : $statement->content_hash;
+        $identity['bank_line_reference'] = $cash ? null : $line->bank_reference;
         ksort($identity, SORT_STRING);
         return [
             'operation' => $kind, 'actor_id' => (int) $actor->id, 'source_id' => $id,
