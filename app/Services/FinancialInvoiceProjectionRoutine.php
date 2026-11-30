@@ -24,7 +24,7 @@ final class FinancialInvoiceProjectionRoutine
         $sql = <<<'SQL'
             (IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_action VARCHAR(16),
              IN p_actor BIGINT UNSIGNED, IN p_reason TEXT, IN p_day DATE, IN p_recorded DATETIME)
-            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+            MODIFIES SQL DATA SQL SECURITY DEFINER main: BEGIN
                 DECLARE scope_value VARCHAR(64) DEFAULT NULL;
                 DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE issuer_value BIGINT UNSIGNED DEFAULT NULL;
@@ -42,6 +42,10 @@ final class FinancialInvoiceProjectionRoutine
                 DECLARE grace_value TEXT DEFAULT '14';
                 DECLARE grace_days INT;
                 DECLARE strict_value TEXT DEFAULT '0';
+                DECLARE proof_value JSON DEFAULT NULL;
+                DECLARE selected_value JSON DEFAULT NULL;
+                DECLARE uuid_value VARCHAR(36) DEFAULT NULL;
+                DECLARE selected_count INT DEFAULT 0;
                 SAVEPOINT water_invoice_transition;
                 ROLLBACK TO SAVEPOINT water_invoice_transition;
                 BEGIN
@@ -52,7 +56,7 @@ final class FinancialInvoiceProjectionRoutine
                     END;
                     IF NOT COALESCE(p_id > 0 AND p_day IS NOT NULL AND p_recorded IS NOT NULL
                         AND p_day IN (DATE(p_recorded), DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)))
-                        AND BINARY p_action IN (BINARY 'allocation', BINARY 'status', BINARY 'cancel'), 0)
+                        AND BINARY p_action IN (BINARY 'allocation', BINARY 'status', BINARY 'cancel', BINARY 'prove_issue'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice transition request invalid';
                     END IF;
@@ -75,7 +79,63 @@ final class FinancialInvoiceProjectionRoutine
                         OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = subscriber_value AND deleted_at IS NULL FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice transition source invalid';
                     END IF;
-                    IF BINARY p_action = BINARY 'cancel' THEN
+                    IF BINARY p_action = BINARY 'prove_issue' THEN
+                        IF NOT COALESCE(p_actor>0 AND JSON_VALID(p_reason),0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT (EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web')
+                                OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id=m.role_id
+                                    JOIN permissions q ON q.id=rp.permission_id WHERE m.model_id=p_actor
+                                    AND HEX(m.model_type)='__USER_TYPE__' AND BINARY q.name=BINARY 'Create:Invoice' AND q.guard_name='web')
+                                OR EXISTS (SELECT 1 FROM model_has_permissions m JOIN permissions q ON q.id=m.permission_id
+                                    WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                    AND BINARY q.name=BINARY 'Create:Invoice' AND q.guard_name='web')) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issue proof authority invalid';
+                        END IF;
+                        SET uuid_value=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.operation_uuid'));
+                        SET selected_value=JSON_EXTRACT(p_reason,'$.selected_reading_ids');
+                        IF NOT COALESCE(JSON_LENGTH(p_reason)=2 AND REGEXP_LIKE(uuid_value,
+                            '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                            AND JSON_TYPE(selected_value) IN ('NULL','ARRAY'),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issue proof input invalid';
+                        END IF;
+                        IF JSON_TYPE(selected_value)='ARRAY' THEN
+                            SELECT COUNT(DISTINCT r.id) INTO selected_count FROM JSON_TABLE(selected_value,'$[*]'
+                                COLUMNS (reading_id BIGINT PATH '$' ERROR ON EMPTY ERROR ON ERROR)) j
+                                JOIN readings r ON r.id=j.reading_id AND r.invoice_id=p_id
+                                AND r.meter_id=meter_value AND r.is_invoiced=1 AND r.deleted_at IS NULL FOR UPDATE;
+                            IF selected_count=0 OR selected_count<>JSON_LENGTH(selected_value) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issue proof readings invalid';
+                            END IF;
+                        END IF;
+                        SELECT JSON_OBJECT('operation_uuid',o.operation_uuid,'subscriber_id',i.subscriber_id,
+                            'meter_id',i.meter_id,'notes',i.notes,'selected_reading_ids',selected_value)
+                            INTO proof_value FROM invoices i JOIN transactions t ON t.reference_id=i.id
+                                AND HEX(t.reference_type)='__INVOICE_TYPE__' AND t.type='invoice'
+                                AND t.subscriber_id=i.subscriber_id AND t.meter_id=i.meter_id
+                                AND t.amount=-i.total_amount AND t.deleted_at IS NULL
+                            JOIN financial_posting_operations o ON o.operation_uuid=uuid_value AND o.scope_key='water'
+                                AND o.period_id=p_period AND o.effective_on=i.bill_date
+                            JOIN financial_posting_events e ON e.operation_uuid=o.operation_uuid
+                                AND e.scope_key='water' AND e.source_type='ledger_transaction' AND e.leg='subscriber'
+                                AND e.source_id=CAST(t.id AS CHAR) AND e.amount_minor=-i.total_amount*100
+                            WHERE i.id=p_id AND i.bill_date=p_day AND i.invoice_type='meter'
+                                AND EXISTS (SELECT 1 FROM readings r WHERE r.invoice_id=i.id AND r.meter_id=i.meter_id
+                                    AND r.is_invoiced=1 AND r.deleted_at IS NULL FOR UPDATE)
+                                AND NOT EXISTS (SELECT 1 FROM financial_posting_events x
+                                    WHERE x.operation_uuid=o.operation_uuid AND x.id<>e.id)
+                                AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.invoice_issued'
+                                    AND a.entity_id=CAST(i.id AS CHAR) AND HEX(a.entity_type)='__INVOICE_TYPE__') FOR UPDATE;
+                        IF proof_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issue proof source invalid';
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.invoice_issued',CONVERT(UNHEX('__INVOICE_TYPE__') USING utf8mb4),
+                            CAST(p_id AS CHAR),proof_value,'internal',p_recorded,p_recorded,p_recorded);
+                        RELEASE SAVEPOINT water_invoice_transition;
+                        LEAVE main;
+                    ELSEIF BINARY p_action = BINARY 'cancel' THEN
                         IF retired_value IS NOT NULL OR NOT COALESCE(p_actor > 0 AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000, 0)
                             OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
                             OR NOT (EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
@@ -147,6 +207,20 @@ final class FinancialInvoiceProjectionRoutine
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
             '__INVOICE_TYPE__' => strtoupper(bin2hex(Invoice::class)), '__KEY__' => chr(96).'key'.chr(96),
         ]));
+    }
+
+    public function proveIssue(Invoice $invoice, int $actor, string $uuid, ?array $selected): void
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?)');
+        try {
+            $statement->execute([$context['period_id'], $invoice->id, 'prove_issue', $actor,
+                json_encode(['operation_uuid'=>$uuid,'selected_reading_ids'=>$selected], JSON_THROW_ON_ERROR),
+                $context['effective_on'], now()->utc()->format('Y-m-d H:i:s')]);
+        } finally {
+            $statement->closeCursor();
+        }
     }
 
     public function allocation(Invoice $invoice): void

@@ -86,13 +86,17 @@ final class GatedInvoiceTransferWriter
                 && $leg['amount_minor'] === -AccountMoney::stored($invoice, 'total_amount')
                 && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $leg['amount_minor']),
                 'gated_invoice_effect_mismatch');
-            app(AuditLogger::class)->recordRequired('financial.invoice_issued', [
-                'entity_type' => Invoice::class, 'entity_id' => $invoice->id, 'actor_user_id' => $actor->id,
-                'after' => ['operation_uuid' => $uuid, 'subscriber_id' => $subscriberId, 'meter_id' => $meterId, 'notes' => $notes,
-                    'selected_reading_ids' => $selectedReadingIds],
-            ]);
-            $this->checkIssueAudit($invoice, $actor, $uuid, $selectedReadingIds);
             $this->need($this->registry->record($context, $uuid, [$leg], $now), 'gated_invoice_operation_conflict');
+            if (FinancialCashControlRoutine::enabled()) {
+                app(FinancialInvoiceProjectionRoutine::class)->proveIssue($invoice, (int) $actor->id, $uuid, $selectedReadingIds);
+            } else {
+                app(AuditLogger::class)->recordRequired('financial.invoice_issued', [
+                    'entity_type' => Invoice::class, 'entity_id' => $invoice->id, 'actor_user_id' => $actor->id,
+                    'after' => ['operation_uuid' => $uuid, 'subscriber_id' => $subscriberId, 'meter_id' => $meterId, 'notes' => $notes,
+                        'selected_reading_ids' => $selectedReadingIds],
+                ]);
+            }
+            $this->checkIssueAudit($invoice, $actor, $uuid, $selectedReadingIds);
             FinancialWriteGate::recordInvoiceDetails((int) $invoice->id, 'issue', $invoice->readings()->pluck('id')->all());
             return ['invoice' => $invoice, 'registry_created' => true];
         });
