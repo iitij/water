@@ -980,6 +980,47 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($sourceAuditBefore, DB::table('audit_events')->where('event',
                     'financial.completed_cash_refund_source_attested')->orderBy('id')->get()->all());
             }
+            // Even matching bytes from a source-attestation permit may not
+            // authorize a group approval. The batch procedure owns consumption.
+            $batchPayload = \App\Services\FinancialReceiptCorrectionRoutine::signedBatchPayload(
+                900000003, 900000004, [], [], $sourceEvidence, '2026-11-25');
+            $batchTicket = bin2hex(random_bytes(32));
+            $wrongKindTicket = bin2hex(random_bytes(32));
+            try {
+                $db->setDefaultConnection('full_refund_verifier');
+                foreach ([[$batchTicket, 'refund_batch_approval'], [$wrongKindTicket, 'refund_source_attestation']] as [$ticketValue, $kind]) {
+                    DB::transaction(fn () => $callPermit('financial_issue_refund_source_permit',
+                        [$ticketValue, $kind, (int) $actor->id, $sourcePeriod, hash('sha256', $batchPayload)]));
+                }
+            } finally {
+                $db->setDefaultConnection('full_runtime');
+                $db->purge('full_refund_verifier');
+            }
+            $batchAuditBefore = DB::table('audit_events')->where('event', 'financial.completed_cash_refund_batch_approved')->orderBy('id')->get()->all();
+            foreach ([
+                [$wrongKindTicket, $sourceEvidence, 'Financial permit missing, expired, used or mismatched'],
+                [$batchTicket, $sourceEvidence.' changed', 'Signed refund batch permit payload mismatch'],
+                [$batchTicket, $sourceEvidence, 'Refund batch binding invalid'],
+                [$batchTicket, $sourceEvidence, 'Refund batch binding invalid'],
+            ] as [$ticketValue, $confirmationValue, $expectedError]) {
+                try {
+                    DB::transaction(fn () => DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)', [
+                        $sourcePeriod, 'approve_batch', 900000004, $actor->id, 900000003, null, 'signed settlement', null,
+                        '2026-11-25', json_encode(['permit' => $ticketValue, 'payload' => $batchPayload], JSON_THROW_ON_ERROR),
+                        $confirmationValue, '2026-11-25 08:30:00',
+                    ]));
+                    $this->fail('Invalid signed batch permit committed.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame($expectedError, $error->errorInfo[2]);
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseHas('financial_operation_permits', [
+                    'ticket_hash' => hash('sha256', $batchTicket), 'consumed_at' => null,
+                ]);
+                $this->assertEquals($batchAuditBefore, DB::table('audit_events')->where('event',
+                    'financial.completed_cash_refund_batch_approved')->orderBy('id')->get()->all());
+            }
             $signedAuditBefore = DB::table('audit_events')->whereIn('event', [
                 'financial.completed_cash_refund_source_attested', 'financial.completed_cash_refund_batch_approved',
             ])->orderBy('id')->get()->all();
