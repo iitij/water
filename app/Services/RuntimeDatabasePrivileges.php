@@ -294,9 +294,6 @@ final class RuntimeDatabasePrivileges
                     'late_receipt_reviews' => ['status', 'payment_id', 'decided_by', 'decided_at', 'settlement_method',
                         'evidence_reference', 'bank_clearance_reference', 'evidence', 'updated_at'],
                     'invoices' => ['amount_paid', 'status', 'voided_at', 'void_reason', 'voided_by', 'updated_at'],
-                    'payments' => ['voided_at', 'void_reason', 'voided_by', 'voided_via', 'void_requested_at',
-                        'void_requested_by', 'void_request_reason', 'void_decision_notes', 'void_decided_by',
-                        'void_decided_at', 'updated_at'],
                     'readings' => ['is_invoiced', 'invoice_id', 'image_path', 'updated_at']];
                 $columns = array_map(static fn ($column) => trim(trim($column), chr(96)), explode(',', $activity[2]));
                 $table = $activity[3];
@@ -309,7 +306,7 @@ final class RuntimeDatabasePrivileges
                 $issues[] = 'runtime_activity_columns_forbidden';
                 continue;
             }
-            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_refresh_(?:meter|subscriber)_balance|financial_append_source_ledger|financial_record_operation|financial_append_allocation_snapshot|financial_append_collection_treasury|financial_issue_receipt_document)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
+            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_refresh_(?:meter|subscriber)_balance|financial_append_source_ledger|financial_record_operation|financial_append_allocation_snapshot|financial_append_collection_treasury|financial_issue_receipt_document|financial_transition_receipt)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                 continue;
             }
             if (is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_read_trigger_metadata\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {

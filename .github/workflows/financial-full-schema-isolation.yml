@@ -80,7 +80,7 @@ jobs:
           test -n "$QA_CONTAINER"
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
           php artisan migrate:fresh --force
-          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install();'
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install(); app(App\Services\FinancialReceiptLifecycleRoutine::class)->install();'
       - name: Provision restricted identities and negative grant fixture
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
@@ -122,7 +122,6 @@ jobs:
           GRANT INSERT, UPDATE (amount_paid, status, voided_at, void_reason, voided_by, updated_at) ON water_test.invoices TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.invoice_items TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.invoice_tariff_lines TO 'water_full_runtime'@'%';
-          GRANT UPDATE (voided_at, void_reason, voided_by, voided_via, void_requested_at, void_requested_by, void_request_reason, void_decision_notes, void_decided_by, void_decided_at, updated_at) ON water_test.payments TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_source_ledger TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_allocation_snapshot TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.audit_events TO 'water_full_runtime'@'%';
@@ -147,6 +146,7 @@ jobs:
           GRANT INSERT ON water_test.treasury_postings TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_collection_treasury TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_issue_receipt_document TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_transition_receipt TO 'water_full_runtime'@'%';
           GRANT INSERT, UPDATE (status, payment_id, decided_by, decision_evidence, decided_at, updated_at) ON water_test.noncash_collection_claims TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.payment_refunds TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.payment_account_transfers TO 'water_full_runtime'@'%';

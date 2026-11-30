@@ -296,7 +296,8 @@ class PaymentService
                 'void_reason' => $reason,
                 'voided_by' => $userId,
                 'voided_via' => $source,
-            ])->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+            ]);
+            $this->persistVoidTransition($payment, $gatedWriter);
 
             // Preserve the existing unregistered legacy path; the registered
             // path already appended the reversal above.
@@ -335,6 +336,16 @@ class PaymentService
      * حدّ الإلغاء المالي: السند الذي يبلغ هذا المبلغ أو يتجاوزه يحتاج اعتماد مشرف.
      * القيمة صفر تعني أن الخاصية معطّلة (سلوك v1 متوافق).
      */
+    private function persistVoidTransition(Payment $payment, ?GatedReceiptVoidWriter $writer): void
+    {
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            if ($writer === null) throw new \DomainException('gated_void_writer_required');
+            app(FinancialReceiptLifecycleRoutine::class)->transition($payment, $writer);
+            return;
+        }
+        $payment->saveQuietly(['financial_receipt_void_writer' => $writer]);
+    }
+
     private function voidApprovalThresholdMinor(): int
     {
         // Only an explicitly valid zero disables approval. A malformed setting
@@ -443,7 +454,7 @@ class PaymentService
                 'source' => $source,
             ]);
             if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
-            $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+            $this->persistVoidTransition($payment, $gatedWriter);
 
             return ['payment' => $payment->fresh(), 'pending' => true];
         }, 3);
@@ -517,7 +528,7 @@ class PaymentService
                     'source' => $source,
                 ]);
                 if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
-                $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+                $this->persistVoidTransition($payment, $gatedWriter);
 
                 return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
             }
@@ -543,7 +554,7 @@ class PaymentService
                 'source' => $source,
             ]);
             if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
-            $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+            $this->persistVoidTransition($payment, $gatedWriter);
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
         }, 3);

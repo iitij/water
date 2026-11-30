@@ -67,3 +67,7 @@ All three workflows passed at 0e391f7. This package replaces direct insertion of
 ## Shared receipt document checkpoint
 
 MySQL full schema and review isolation passed at 61547dd. Candidate replaces the shared receipt INSERT in PaymentService with a fixed procedure for ordinary cash, pending claim and late receipt review sources. The existing outer transaction still performs allocation, ledger, decision and registry verification. Runtime direct payment INSERT is removed, narrow lifecycle UPDATE retained and combined INSERT+UPDATE bypass denied by the manifest. The procedure is source-constrained and does not yet independently authenticate the full operation. 27 direct INSERT tables remain in this untested candidate. No production activation.
+
+## Receipt lifecycle checkpoint
+
+MySQL full schema and review isolation passed at e4c66b2. The new candidate removes direct payment UPDATE as well as the previously removed INSERT. Four fixed lifecycle transitions preserve existing audit and reversal triggers, approval threshold, actor permissions, separation of decision actors, and gate rollback checks. Direct table mutation tests now expect database permission denial; the source-only untracked request test exercises the procedure. 27 INSERT tables remain; five financial UPDATE tables remain. Independent authorization of complete parent operations and production provisioning remain open.

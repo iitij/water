@@ -18,7 +18,6 @@ final class FinancialPostingSurface
             'invoices',
             'invoice_items',
             'invoice_tariff_lines',
-            'payments',
             'payment_refunds',
             'payment_account_transfers',
         ],
@@ -64,8 +63,7 @@ final class FinancialPostingSurface
 
     public static function insertTables(): array
     {
-        // Payments still have reviewed lifecycle UPDATE rights, but no direct INSERT.
-        return array_values(array_diff(array_merge(...array_values(self::INSERT_FAMILIES)), ['payments']));
+        return array_merge(...array_values(self::INSERT_FAMILIES));
     }
 
     /** Classify every observed right, fail closed on unknown/malformed rights.

@@ -1,0 +1,197 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\Payment;
+use Illuminate\Support\Facades\DB;
+
+/** Fixed receipt lifecycle transitions. Existing database audit/reversal
+ * triggers and the outer gate remain mandatory. This is a source-constrained
+ * procedure, not independent authorization of the entire void operation. */
+final class FinancialReceiptLifecycleRoutine
+{
+    public const NAME = 'financial_transition_receipt';
+
+    public function install(): void
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql') {
+            throw new \LogicException('Receipt lifecycle routine requires candidate MySQL.');
+        }
+        $sql = <<<'SQL'
+            (IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_action VARCHAR(16),
+             IN p_actor BIGINT UNSIGNED, IN p_reason TEXT, IN p_notes TEXT,
+             IN p_via VARCHAR(16), IN p_stamp DATETIME, IN p_updated DATETIME)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
+                DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE issuance_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE source_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE session_id_value BIGINT UNSIGNED;
+                DECLARE requester_value BIGINT UNSIGNED;
+                DECLARE request_reason_value TEXT;
+                DECLARE requested_value DATETIME;
+                DECLARE voided_value DATETIME;
+                DECLARE voider_value BIGINT UNSIGNED;
+                DECLARE via_value VARCHAR(32);
+                DECLARE decided_value DATETIME;
+                DECLARE minor_value BIGINT;
+                DECLARE threshold_value TEXT DEFAULT '0';
+                DECLARE threshold_minor DECIMAL(65,0);
+                SAVEPOINT water_receipt_lifecycle;
+                ROLLBACK TO SAVEPOINT water_receipt_lifecycle;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_receipt_lifecycle;
+                        RELEASE SAVEPOINT water_receipt_lifecycle;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(p_id > 0 AND p_actor > 0 AND p_stamp IS NOT NULL AND p_updated IS NOT NULL
+                        AND BINARY p_action IN (BINARY 'request', BINARY 'void', BINARY 'approve', BINARY 'reject'), 0)
+                        OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition invalid';
+                    END IF;
+                    SELECT scope_key INTO locked_scope FROM financial_scopes WHERE scope_key = 'water'
+                        AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
+                        AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
+                    SELECT id INTO locked_period FROM financial_periods WHERE id = p_period AND scope_key = 'water'
+                        AND state = 'OPEN' AND start_on = CONCAT(month, '-01') AND next_on = DATE_ADD(start_on, INTERVAL 1 MONTH)
+                        AND DATE(DATE_ADD(p_stamp, INTERVAL 3 HOUR)) >= start_on
+                        AND DATE(DATE_ADD(p_stamp, INTERVAL 3 HOUR)) < next_on
+                        AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
+                    SELECT id INTO issuance_id FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    SELECT id, cash_session_id, void_requested_by, void_request_reason, void_requested_at,
+                        voided_at, voided_by, voided_via, void_decided_at, amount * 100
+                        INTO source_id, session_id_value, requester_value, request_reason_value, requested_value,
+                        voided_value, voider_value, via_value, decided_value, minor_value
+                        FROM payments WHERE id = p_id AND deleted_at IS NULL AND payment_method = 'cash' FOR UPDATE;
+                    IF locked_scope IS NULL OR locked_period IS NULL OR issuance_id IS NULL OR source_id IS NULL
+                        OR minor_value <= 0 OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM payment_account_transfers WHERE payment_id = p_id FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM payment_refunds WHERE payment_id = p_id FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM closed_cash_corrections WHERE duplicate_of_id = p_id FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE payment_id = p_id AND status = 'approved' FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM treasury_bank_collections WHERE payment_id = p_id FOR UPDATE)
+                        OR NOT EXISTS (SELECT 1 FROM transactions x JOIN financial_posting_events e
+                            ON e.source_type = 'ledger_transaction' AND e.leg = 'subscriber' AND e.scope_key = 'water'
+                            AND BINARY e.source_id = BINARY CAST(x.id AS CHAR)
+                            WHERE x.reference_id = p_id AND HEX(x.reference_type) = '__PAYMENT_TYPE__'
+                            AND x.type = 'payment' AND x.deleted_at IS NULL AND x.amount * 100 = minor_value
+                            AND e.amount_minor = minor_value FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition source invalid';
+                    END IF;
+                    -- These are the same operation permissions used by the
+                    -- existing writer. The caller still cannot prove its own identity.
+                    IF NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                        WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                        AND BINARY r.guard_name = BINARY 'web' AND r.name IN ('super_admin','admin') FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM permissions q WHERE BINARY q.guard_name = BINARY 'web'
+                            AND ((BINARY p_action = BINARY 'request' OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'gated'))
+                                AND q.name IN ('Void:Payment','void_payment')
+                                OR (BINARY p_action IN (BINARY 'approve', BINARY 'reject') OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'approval'))
+                                AND q.name IN ('payments.void.approve','Approve:Payment','approve_payment'))
+                            AND (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id = q.id
+                                AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
+                                OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions r ON r.role_id = m.role_id
+                                    WHERE r.permission_id = q.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')) FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition actor invalid';
+                    END IF;
+                    IF BINARY p_action = BINARY 'request' OR (BINARY p_action = BINARY 'void' AND BINARY p_via = BINARY 'gated') THEN
+                        SELECT value INTO threshold_value FROM settings WHERE BINARY __KEY__ = BINARY 'void_approval_threshold' FOR UPDATE;
+                        IF NOT COALESCE(REGEXP_LIKE(threshold_value, '^[0-9]{1,12}([.][0-9]{1,2})?$', 'c'), 0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt approval threshold invalid';
+                        END IF;
+                        SET threshold_minor = CAST(threshold_value AS DECIMAL(14,2)) * 100;
+                    END IF;
+                    IF BINARY p_action = BINARY 'request' THEN
+                        IF voided_value IS NOT NULL OR requested_value IS NOT NULL
+                            OR threshold_minor <= 0 OR minor_value < threshold_minor
+                            OR NOT COALESCE(CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000, 0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt request invalid';
+                        END IF;
+                        UPDATE payments SET void_requested_at = p_stamp, void_requested_by = p_actor,
+                            void_request_reason = p_reason, void_decision_notes = NULL, void_decided_by = NULL,
+                            void_decided_at = NULL, updated_at = p_updated WHERE id = p_id;
+                    ELSEIF BINARY p_action = BINARY 'void' THEN
+                        IF voided_value IS NOT NULL OR NOT COALESCE(CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000, 0)
+                            OR NOT COALESCE((BINARY p_via = BINARY 'gated' AND requested_value IS NULL
+                                AND (threshold_minor = 0 OR minor_value < threshold_minor))
+                                OR (BINARY p_via = BINARY 'approval' AND requested_value IS NOT NULL
+                                    AND requester_value <> p_actor AND BINARY request_reason_value = BINARY p_reason), 0)
+                            OR (session_id_value IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cash_sessions
+                                WHERE id = session_id_value AND state = 'open' FOR UPDATE)) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt void invalid';
+                        END IF;
+                        UPDATE payments SET voided_at = p_stamp, voided_by = p_actor, void_reason = p_reason,
+                            voided_via = p_via, updated_at = p_updated WHERE id = p_id;
+                    ELSE
+                        IF requested_value IS NULL OR requester_value IS NULL OR requester_value = p_actor
+                            OR decided_value IS NOT NULL OR (p_notes IS NOT NULL AND CHAR_LENGTH(p_notes) > 1000)
+                            OR NOT COALESCE((BINARY p_action = BINARY 'approve' AND voided_value IS NOT NULL
+                                AND voider_value = p_actor AND BINARY via_value = BINARY 'approval')
+                                OR (BINARY p_action = BINARY 'reject' AND voided_value IS NULL), 0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt decision invalid';
+                        END IF;
+                        IF BINARY p_action = BINARY 'approve' THEN
+                            UPDATE payments SET void_decision_notes = p_notes, void_decided_by = p_actor,
+                                void_decided_at = p_stamp, updated_at = p_updated WHERE id = p_id;
+                        ELSE
+                            UPDATE payments SET void_requested_at = NULL, void_requested_by = NULL, void_request_reason = NULL,
+                                void_decision_notes = p_notes, void_decided_by = p_actor, void_decided_at = p_stamp,
+                                updated_at = p_updated WHERE id = p_id;
+                        END IF;
+                    END IF;
+                    IF ROW_COUNT() <> 1 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition not persisted';
+                    END IF;
+                    RELEASE SAVEPOINT water_receipt_lifecycle;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
+            '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)), '__KEY__' => chr(96).'key'.chr(96),
+        ]));
+    }
+
+    public function transition(Payment $payment, GatedReceiptVoidWriter $writer): void
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        if (! $writer->allowsMutation($payment)) throw new \DomainException('receipt_transition_context_invalid');
+        $context = FinancialWriteGate::currentContext();
+        $attributes = $payment->getAttributes();
+        if ($payment->isDirty('voided_at') && $payment->voided_at !== null) {
+            [$action, $actor, $reason, $notes, $via, $stamp] = ['void', $payment->voided_by,
+                $payment->void_reason, null, $payment->voided_via, $attributes['voided_at']];
+        } elseif ($payment->isDirty('void_requested_at') && $payment->void_requested_at !== null) {
+            [$action, $actor, $reason, $notes, $via, $stamp] = ['request', $payment->void_requested_by,
+                $payment->void_request_reason, null, null, $attributes['void_requested_at']];
+        } elseif ($payment->isDirty('void_decided_at') && $payment->void_decided_at !== null) {
+            [$action, $actor, $reason, $notes, $via, $stamp] = [$payment->isVoided() ? 'approve' : 'reject',
+                $payment->void_decided_by, null, $payment->void_decision_notes, null, $attributes['void_decided_at']];
+        } else {
+            throw new \DomainException('receipt_transition_invalid');
+        }
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        try {
+            $statement->execute([$context['period_id'], $payment->id, $action, $actor, $reason, $notes,
+                $via, $stamp, $payment->freshTimestampString()]);
+        } finally {
+            $statement->closeCursor();
+        }
+        $actual = Payment::query()->findOrFail($payment->id);
+        foreach ($payment->getDirty() as $key => $value) {
+            if ($key !== 'updated_at' && ($actual->getAttributes()[$key] ?? null) !== $value) {
+                // PDO may represent integral IDs as strings; normalize only
+                // numeric identity fields, not reason/timestamp bytes.
+                if (! in_array($key, ['voided_by', 'void_requested_by', 'void_decided_by'], true)
+                    || (int) ($actual->getAttributes()[$key] ?? 0) !== (int) ($value ?? 0)) {
+                    throw new \DomainException('receipt_transition_result_mismatch');
+                }
+            }
+        }
+        $payment->setRawAttributes($actual->getAttributes(), true);
+    }
+}

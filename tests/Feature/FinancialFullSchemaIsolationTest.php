@@ -332,6 +332,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $deny('UPDATE squares SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
                     $deny('INSERT INTO payments (id) SELECT id FROM payments WHERE 1 = 0');
+                    $deny('UPDATE payments SET void_requested_at = void_requested_at WHERE 1 = 0');
+                    $deny('UPDATE payments SET voided_at = voided_at WHERE 1 = 0');
                     foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at', 'balance', 'updated_at'] as $column) {
                         $deny("UPDATE meters SET {$column} = {$column} WHERE 1 = 0");
                     }
@@ -659,8 +661,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             foreach ([
                 ['invoices', (int) $invoice['invoice']->id, ['total_amount' => '0.11'], 1143, 'UPDATE command denied'],
                 ['invoices', (int) $invoice['invoice']->id, ['bill_date' => '2026-11-24'], 1143, 'UPDATE command denied'],
-                ['payments', (int) $receiptId, ['amount' => '0.05'], 1143, 'UPDATE command denied'],
-                ['payments', (int) $receiptId, ['payment_date' => '2026-11-24'], 1143, 'UPDATE command denied'],
+                ['payments', (int) $receiptId, ['amount' => '0.05'], 1142, 'UPDATE command denied'],
+                ['payments', (int) $receiptId, ['payment_date' => '2026-11-24'], 1142, 'UPDATE command denied'],
                 ['invoices', (int) $invoice['invoice']->id, ['amount_paid' => '0.05'], 1644, 'Registered invoice projection requires financial evidence'],
             ] as [$table, $sourceId, $change, $expectedCode, $message]) {
                 $before = DB::table($table)->where('id', $sourceId)->sole();
@@ -2360,7 +2362,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $voidBefore = DB::table('payments')->where('id', $reversalPayment->id)->sole();
                 try {
                     app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
-                        now()->toDateTimeImmutable(), function () use ($reversalPayment, $actor): void {
+                        now()->toDateTimeImmutable(), function (array $context) use ($reversalPayment, $actor): void {
                             $stamp = now()->format('Y-m-d H:i:s');
                             $reason = 'Synthetic untracked void request';
                             DB::table('audit_events')->insert([
@@ -2369,9 +2371,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 'source' => 'gated', 'after' => json_encode(['reason' => $reason, 'requested_at' => $stamp], JSON_THROW_ON_ERROR),
                                 'occurred_at' => now(),
                             ]);
-                            DB::table('payments')->where('id', $reversalPayment->id)->update([
-                                'void_requested_at' => $stamp, 'void_requested_by' => $actor->id, 'void_request_reason' => $reason,
-                            ]);
+                            $statement = DB::connection()->getPdo()->prepare('CALL financial_transition_receipt(?, ?, ?, ?, ?, ?, ?, ?, ?)');
+                            try {
+                                $statement->execute([$context['period_id'], $reversalPayment->id, 'request',
+                                    $actor->id, $reason, null, null, $stamp, $stamp]);
+                            } finally {
+                                $statement->closeCursor();
+                            }
                         });
                     $this->fail('Untracked void request committed.');
                 } catch (DomainException $error) {
