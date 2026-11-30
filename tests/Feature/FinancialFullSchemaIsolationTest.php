@@ -2283,10 +2283,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'evidence' => 'Synthetic independently verified counted receipt evidence'];
             $treasuryHttp($decisionPath, $decisionPayload, $surplusToken)->assertForbidden();
             $this->assertDatabaseCount('payments', 1);
+            $approvedCountedResponse = $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken);
+            $this->assertSame(200, $approvedCountedResponse->getStatusCode(),
+                (string) $approvedCountedResponse->json('message'));
+            $approvedCountedResponse->assertJsonPath('review.status', 'approved');
             $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken)
                 ->assertOk()->assertJsonPath('review.status', 'approved');
-            $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken)
-                ->assertOk()->assertJsonPath('review.status', 'approved');
+            $afterCountedLiquidity = app(\App\Services\HeldCashReleaseReadiness::class)->withinPreview($toId,$postingNow,
+                fn()=>app(\App\Services\ActiveHeldCashRelease::class)->currentLiquidity($toId));
+            $this->assertSame(12325,$afterCountedLiquidity['recorded_balance_minor']);
+            $this->assertGreaterThanOrEqual(0,$afterCountedLiquidity['active_released_minor']);
+            $this->assertLessThanOrEqual(1,$afterCountedLiquidity['active_released_minor']);
             $counted = $postCounted();
             $this->assertFalse($counted['registry_created']);
             $this->assertSame(200, $counted['allocation']['allocated_minor']);
