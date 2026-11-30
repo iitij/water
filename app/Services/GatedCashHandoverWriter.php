@@ -168,11 +168,15 @@ final class GatedCashHandoverWriter
             $this->need($created === ! $replay, 'gated_handover_operation_conflict');
             if ($variance > 0) {
                 if ($created) {
-                    app(AuditLogger::class)->recordRequired('financial.handover_surplus_reserved', [
-                        'entity_type' => CashHandover::class, 'entity_id' => $handover->id,
-                        'actor_user_id' => $actor->id,
-                        'after' => HandoverSurplusReservation::proof($handover, (object) $posting, $uuid, $variance, (int) $approval->id),
-                    ]);
+                    if (FinancialCashControlRoutine::enabled()) {
+                        app(FinancialTreasurySourcePostingRoutine::class)->reserveSurplus($handover, $accountId, (int) $actor->id);
+                    } else {
+                        app(AuditLogger::class)->recordRequired('financial.handover_surplus_reserved', [
+                            'entity_type' => CashHandover::class, 'entity_id' => $handover->id,
+                            'actor_user_id' => $actor->id,
+                            'after' => HandoverSurplusReservation::proof($handover, (object) $posting, $uuid, $variance, (int) $approval->id),
+                        ]);
+                    }
                 }
                 $this->need(app(HandoverSurplusReservation::class)->forAccount($accountId) >= $variance,
                     'gated_handover_surplus_reserve_invalid');
