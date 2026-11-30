@@ -189,7 +189,8 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         $service = new RuntimeDatabasePrivileges();
         $safe = [self::USAGE,
             "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
-            "GRANT INSERT ON \x60water_test\x60.\x60treasury_held_cash_payout_cancellations\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_cash_control\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_held_cash\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_meter_balance\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_operation\x60 TO 'runtime'@'localhost'",
@@ -227,6 +228,14 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             $result = $service->evaluatePostingWriteManifest('water_test', [...$safe, $grant]);
             self::assertFalse($result['accepted']);
             self::assertContains('runtime_manifest_forbidden:'.$table.':'.strtolower($right), $result['issues']);
+        }
+        foreach (['custody_shortage_recoveries', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments',
+            'treasury_held_cash_liabilities', 'treasury_held_cash_assignments', 'treasury_held_cash_payout_authorizations',
+            'treasury_held_cash_payout_cancellations', 'treasury_held_cash_payouts', 'treasury_held_cash_credits'] as $table) {
+            $grant = "GRANT INSERT ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            $result = $service->evaluatePostingWriteManifest('water_test', [...$safe, $grant]);
+            self::assertFalse($result['accepted']);
+            self::assertContains('runtime_manifest_forbidden:'.$table.':insert', $result['issues']);
         }
         foreach (['meters', 'subscribers', 'document_sequences', 'cash_sessions', 'noncash_collection_claims', 'late_receipt_reviews', 'invoices', 'payments', 'readings'] as $table) {
             $broadUpdate = "GRANT UPDATE ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
