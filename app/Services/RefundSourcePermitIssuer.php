@@ -56,6 +56,8 @@ final class RefundSourcePermitIssuer
             'USAGE ON *.*', 'SELECT, LOCK TABLES ON `'.$escaped.'`.*',
             'EXECUTE ON PROCEDURE `'.$schema.'`.`'.FinancialOperationPermit::ISSUE_REFUND_SOURCE.'`',
             'EXECUTE ON PROCEDURE `'.$schema.'`.`'.FinancialTriggerMetadata::ROUTINE.'`',
+            'UPDATE (last_seen_at, updated_at) ON `'.$schema.'`.`devices`',
+            'UPDATE (last_used_at, updated_at) ON `'.$schema.'`.`personal_access_tokens`',
         ];
         $seen = [];
         foreach ($pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(\PDO::FETCH_COLUMN) as $grant) {
