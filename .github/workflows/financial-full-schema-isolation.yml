@@ -72,6 +72,8 @@ jobs:
         run: |
           php -l app/Services/FinancialDocumentSequenceProtection.php
           php -l tests/Feature/FinancialFullSchemaIsolationTest.php
+      - name: Verify signed refund trust and canonical binding
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RefundSourceSignatureVerifierTest.php
       - name: Migrate disposable real schema and install protection
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
