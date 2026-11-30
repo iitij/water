@@ -318,19 +318,21 @@ class PaymentService
                 $this->recalculateInvoices($payment->subscriber, $payment->meter_id);
             }
 
-            $voidAudit = app(AuditLogger::class)->recordRequired('payment.voided', [
-                'entity_type' => Payment::class,
-                'entity_id' => $payment->id,
-                'before' => $before,
-                'after' => [
-                    'voided_at' => optional($payment->voided_at)->toIso8601String(),
-                    'void_reason' => $reason,
-                    'voided_by' => $userId,
-                ],
-                'actor_user_id' => $userId,
-                'source' => $source,
-            ]);
-            if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.voided', [
+                    'entity_type' => Payment::class,
+                    'entity_id' => $payment->id,
+                    'before' => $before,
+                    'after' => [
+                        'voided_at' => optional($payment->voided_at)->toIso8601String(),
+                        'void_reason' => $reason,
+                        'voided_by' => $userId,
+                    ],
+                    'actor_user_id' => $userId,
+                    'source' => $source,
+                ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            }
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
         });
