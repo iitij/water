@@ -1,0 +1,65 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\Unit;
+
+use App\Services\CompletedCashRefundRequest;
+use App\Services\RefundSourceSignatureVerifier;
+use DomainException;
+use Tests\TestCase;
+
+final class RefundSourceSignatureVerifierTest extends TestCase
+{
+    public function test_current_binding_verifies_exact_bytes_and_rejects_substitutions(): void
+    {
+        $pair = sodium_crypto_sign_seed_keypair(str_repeat('A', SODIUM_CRYPTO_SIGN_SEEDBYTES));
+        $other = sodium_crypto_sign_seed_keypair(str_repeat('B', SODIUM_CRYPTO_SIGN_SEEDBYTES));
+        $key = sodium_crypto_sign_publickey($pair);
+        config(['financial_candidate.refund_source_public_keys' => ['issuer-1' => base64_encode($key)]]);
+        $document = ['document_reference' => 'REF-1', 'sha256' => str_repeat('a',64), 'claimed_amount' => '12.34'];
+        ksort($document, SORT_STRING);
+        $statement = CompletedCashRefundRequest::sourceStatement($document, 'issuer-1', 'REF-1');
+        $binding = ['document' => json_encode($document, JSON_THROW_ON_ERROR), 'statement' => $statement,
+            'issuer' => 'issuer-1', 'source_reference' => 'REF-1',
+            'signature' => base64_encode(sodium_crypto_sign_detached($statement, sodium_crypto_sign_secretkey($pair))),
+            'key_fingerprint' => hash('sha256', $key)];
+        $verifier = app(RefundSourceSignatureVerifier::class);
+        $this->assertSame(['encoded_key' => base64_encode($key), 'fingerprint' => hash('sha256', $key),
+            'statement' => $statement], $verifier->verifyCurrentBinding($document, $binding));
+        foreach ([
+            ['document' => json_encode(array_reverse($document, true), JSON_THROW_ON_ERROR)],
+            ['statement' => $statement.' '],
+            ['issuer' => 'issuer-2'],
+            ['source_reference' => 'REF-2'],
+            ['key_fingerprint' => str_repeat('f',64)],
+            ['signature' => base64_encode(sodium_crypto_sign_detached($statement, sodium_crypto_sign_secretkey($other))),
+                'key_fingerprint' => hash('sha256', sodium_crypto_sign_publickey($other))],
+        ] as $changed) {
+            try {
+                $verifier->verifyCurrentBinding($document, array_replace($binding, $changed));
+                $this->fail('Altered binding accepted.');
+            } catch (DomainException $error) {
+                $this->assertStringStartsWith('completed_refund_source_', $error->getMessage());
+            }
+        }
+        $this->expectException(DomainException::class);
+        $verifier->verifyCurrentBinding(array_replace($document, ['claimed_amount' => '12.35']), $binding);
+    }
+
+    public function test_archive_is_historical_only_and_revocation_blocks_live_verification(): void
+    {
+        $pair = sodium_crypto_sign_seed_keypair(str_repeat('C', SODIUM_CRYPTO_SIGN_SEEDBYTES));
+        $key = sodium_crypto_sign_publickey($pair);
+        $fingerprint = hash('sha256', $key);
+        $document = ['sha256' => str_repeat('a',64)];
+        $statement = CompletedCashRefundRequest::sourceStatement($document, 'issuer-1', 'REF-1');
+        $signature = base64_encode(sodium_crypto_sign_detached($statement, sodium_crypto_sign_secretkey($pair)));
+        config(['financial_candidate.refund_source_public_keys' => [],
+            'financial_candidate.refund_source_archived_public_keys' => ['issuer-1' => [$fingerprint => base64_encode($key)]]]);
+        $verifier = app(RefundSourceSignatureVerifier::class);
+        $this->assertSame($fingerprint, $verifier->verifyHistorical($document, 'issuer-1', 'REF-1', $signature, $fingerprint)['fingerprint']);
+        $this->expectExceptionMessage('completed_refund_source_untrusted');
+        $verifier->verifyCurrent($document, 'issuer-1', 'REF-1', $signature);
+    }
+}
