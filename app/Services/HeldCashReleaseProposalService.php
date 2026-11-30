@@ -60,8 +60,14 @@ final class HeldCashReleaseProposalService
                 // a financial posting operation or a receipt sync identifier.
                 $this->need(! DB::table('held_cash_release_proposals')->where('reference', $reference)->exists(),
                     'held_release_proposal_conflict');
-                $this->need(DB::table('held_cash_release_proposals')->insert($row), 'held_release_proposal_write');
-                $this->audit('treasury.held_release_proposed', $uuid, $row, 'proposed_by');
+                if (FinancialHeldCashRoutine::enabled()) {
+                    app(FinancialHeldCashRoutine::class)->releaseProposal($row);
+                    $this->verifyAudit('treasury.held_release_proposed', $uuid, $row, 'proposed_by');
+                    FinancialWriteGate::recordHeldReleaseDocument('proposal', $uuid, $accountId);
+                } else {
+                    $this->need(DB::table('held_cash_release_proposals')->insert($row), 'held_release_proposal_write');
+                    $this->audit('treasury.held_release_proposed', $uuid, $row, 'proposed_by');
+                }
                 return $this->result($row, true);
             });
     }
@@ -95,8 +101,14 @@ final class HeldCashReleaseProposalService
                     $this->verifyAudit('treasury.held_release_withdrawn', $uuid, (array) $old, 'withdrawn_by');
                     return $this->result($row, false);
                 }
-                $this->need(DB::table('held_cash_release_withdrawals')->insert($row), 'held_release_proposal_write');
-                $this->audit('treasury.held_release_withdrawn', $uuid, $row, 'withdrawn_by');
+                if (FinancialHeldCashRoutine::enabled()) {
+                    app(FinancialHeldCashRoutine::class)->releaseWithdrawal($row, $accountId, (int) $proposal->credit_id);
+                    $this->verifyAudit('treasury.held_release_withdrawn', $uuid, $row, 'withdrawn_by');
+                    FinancialWriteGate::recordHeldReleaseDocument('withdrawal', $uuid, $accountId);
+                } else {
+                    $this->need(DB::table('held_cash_release_withdrawals')->insert($row), 'held_release_proposal_write');
+                    $this->audit('treasury.held_release_withdrawn', $uuid, $row, 'withdrawn_by');
+                }
                 return $this->result($row, true);
             });
     }
@@ -353,6 +365,38 @@ final class HeldCashReleaseProposalService
             fn (array $proof): array => $this->verifyLocked($proof));
     }
 
+    /** Recheck the persisted non-operative document at commit under the original gate. */
+    public function verifyNewReleaseDocumentLocked(string $kind, string $uuid, int $accountId): void
+    {
+        $proof = app(HeldCashReleaseReadiness::class)->lockedPreview($accountId);
+        $this->verifyLocked($proof);
+        $proposal = DB::table('held_cash_release_proposals')->where('operation_uuid', $uuid)->lockForUpdate()->sole();
+        $credit = $this->credit($proof, (int) $proposal->credit_id);
+        $this->need((int) $proposal->treasury_account_id === $accountId, 'held_release_coverage_source');
+        if ($kind === 'proposal') {
+            $this->need((int) $proposal->period_id === $proof['period_id']
+                && $proposal->effective_on === $proof['effective_on']
+                && (int) $proposal->revision_id === $credit['revision_id']
+                && hash_equals($proposal->allocation_hash, $credit['allocation_hash'])
+                && SignedMinor::parse($proposal->applied_minor) === $credit['applied_minor']
+                && SignedMinor::parse($proposal->recorded_balance_minor) === $proof['recorded_balance_minor']
+                && SignedMinor::parse($proposal->pending_refunds_minor) === $proof['pending_refunds_minor']
+                && SignedMinor::parse($proposal->protected_minor) === $proof['protected_minor']
+                && SignedMinor::parse($proposal->amount_minor) <= $proof['candidate_additional_release_minor'],
+                'held_release_proposal_stale');
+        } elseif ($kind === 'withdrawal') {
+            $withdrawal = DB::table('held_cash_release_withdrawals')->where('proposal_uuid', $uuid)->lockForUpdate()->sole();
+            $this->need((int) $withdrawal->period_id === $proof['period_id']
+                && $withdrawal->effective_on === $proof['effective_on']
+                && (int) $withdrawal->revision_id === $credit['revision_id']
+                && hash_equals($withdrawal->allocation_hash, $credit['allocation_hash'])
+                && SignedMinor::parse($withdrawal->applied_minor) === $credit['applied_minor'],
+                'held_release_withdrawal_identity');
+        } else {
+            throw new DomainException('held_release_proposal_conflict');
+        }
+    }
+
     private function verifyLocked(array $proof): array
     {
         $protection = app(HeldCashReleaseDocumentProtection::class);
@@ -457,7 +501,8 @@ final class HeldCashReleaseProposalService
     private function authorize(User $actor): void
     {
         $this->need(app(HeldCashReleaseDocumentProtection::class)->active(), 'held_release_protection_missing');
-        app(TreasuryRegisterService::class)->authorize(User::query()->findOrFail($actor->id));
+        FinancialActorBoundary::assertHttpActor($actor);
+        app(TreasuryRegisterService::class)->authorize(User::query()->lockForUpdate()->findOrFail($actor->id));
     }
 
     private function audit(string $event, string $id, array $row, string $actor): void
