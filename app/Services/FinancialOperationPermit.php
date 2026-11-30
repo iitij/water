@@ -1,0 +1,125 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use Illuminate\Support\Facades\DB;
+
+/**
+ * Independent, payload-bound operation authorization primitive.
+ *
+ * The issuer connection is trusted to authenticate the business actor and
+ * authorize the exact canonical request BEFORE issuing. The raw permit is
+ * random and must only be delivered to the intended operation executor.
+ * Never grant the posting identity EXECUTE on issue/consume themselves.
+ * Consume is intended to be called only by a reviewed atomic business
+ * procedure, in the same transaction as ALL its financial effects.
+ *
+ * This staging/QA primitive is not an activation of any business operation.
+ */
+final class FinancialOperationPermit
+{
+    public const ISSUE = 'financial_issue_operation_permit';
+    public const CONSUME = 'financial_consume_operation_permit';
+
+    public function install(): void
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql') {
+            throw new \LogicException('Permit installation requires candidate MySQL environment.');
+        }
+        DB::unprepared("CREATE TABLE financial_operation_permits (
+            ticket_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            operation_type VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            actor_id BIGINT UNSIGNED NOT NULL,
+            period_id BIGINT UNSIGNED NOT NULL,
+            fence_epoch BIGINT UNSIGNED NOT NULL,
+            period_version BIGINT UNSIGNED NOT NULL,
+            payload_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            expires_at DATETIME(6) NOT NULL,
+            consumed_at DATETIME(6) NULL
+        ) ENGINE=InnoDB");
+        // Initially allow only the selected end-to-end pilot operation.
+        // New names must be introduced with their actual atomic procedures.
+        $parameters = '(IN p_ticket CHAR(64), IN p_operation VARCHAR(64), IN p_actor BIGINT UNSIGNED,
+            IN p_period BIGINT UNSIGNED, IN p_payload_hash CHAR(64))';
+        $common = "
+            DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
+            DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
+            DECLARE locked_actor BIGINT UNSIGNED DEFAULT NULL;
+            DECLARE scope_epoch BIGINT UNSIGNED DEFAULT NULL;
+            DECLARE current_version BIGINT UNSIGNED DEFAULT NULL;
+            IF NOT COALESCE(REGEXP_LIKE(p_ticket, '^[0-9a-f]{64}$', 'c')
+                AND REGEXP_LIKE(p_payload_hash, '^[0-9a-f]{64}$', 'c')
+                AND BINARY p_operation = BINARY 'bank_statement_import'
+                AND p_actor > 0 AND p_period > 0, 0) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial permit identity invalid';
+            END IF;
+            SELECT scope_key, fence_epoch INTO locked_scope, scope_epoch
+                FROM financial_scopes WHERE scope_key = 'water' AND mode = 'ACTIVE'
+                AND active_freeze_uuid IS NULL AND currency = 'YER' AND timezone = 'Asia/Aden'
+                AND calendar_version = 1 FOR UPDATE;
+            SELECT id, version INTO locked_period, current_version FROM financial_periods
+                WHERE id = p_period AND scope_key = 'water' AND state = 'OPEN'
+                AND start_on = CONCAT(month, '-01') AND next_on = DATE_ADD(start_on, INTERVAL 1 MONTH)
+                AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
+                AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period
+                    AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
+            SELECT id INTO locked_actor FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE;
+            IF locked_scope IS NULL OR locked_period IS NULL OR locked_actor IS NULL THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial permit destination invalid';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                WHERE m.model_id = p_actor AND BINARY m.model_type = BINARY CONVERT(UNHEX('".strtoupper(bin2hex(\App\Models\User::class))."') USING utf8mb4)
+                AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE) THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial permit actor unauthorized';
+            END IF;";
+        // Both calls must be made inside an explicit transaction. In
+        // autocommit mode the savepoint cannot survive to the next statement.
+        $transaction = "
+            SAVEPOINT water_operation_permit;
+            ROLLBACK TO SAVEPOINT water_operation_permit;
+            RELEASE SAVEPOINT water_operation_permit;";
+        DB::unprepared('CREATE PROCEDURE '.self::ISSUE.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+            {$common}
+            {$transaction}
+            INSERT INTO financial_operation_permits
+                (ticket_hash, operation_type, actor_id, period_id, fence_epoch, period_version, payload_hash, expires_at)
+            VALUES (SHA2(p_ticket, 256), p_operation, p_actor, p_period, scope_epoch, current_version,
+                p_payload_hash, UTC_TIMESTAMP(6) + INTERVAL 120 SECOND);
+            END");
+        DB::unprepared('CREATE PROCEDURE '.self::CONSUME.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+            {$common}
+            {$transaction}
+            UPDATE financial_operation_permits SET consumed_at = UTC_TIMESTAMP(6)
+                WHERE ticket_hash = SHA2(p_ticket, 256) AND operation_type = p_operation
+                AND actor_id = p_actor AND period_id = p_period
+                AND fence_epoch = scope_epoch AND period_version = current_version
+                AND payload_hash = p_payload_hash AND consumed_at IS NULL
+                AND expires_at >= UTC_TIMESTAMP(6);
+            IF ROW_COUNT() <> 1 THEN
+                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial permit missing, expired, used or mismatched';
+            END IF;
+            END");
+    }
+
+    /** Invoke ONLY on the independently authenticated issuer connection.
+     * Caller is responsible for full request authorization and validation.
+     * The grant boundary prevents this call using the ordinary runtime. */
+    public function issue(int $actorId, int $periodId, string $operation, string $canonicalPayload): string
+    {
+        if (DB::transactionLevel() !== 0 || $canonicalPayload === '') {
+            throw new \DomainException('financial_permit_issuer_context_invalid');
+        }
+        $ticket = bin2hex(random_bytes(32));
+        DB::transaction(function () use ($ticket, $actorId, $periodId, $operation, $canonicalPayload): void {
+            $statement = DB::connection()->getPdo()->prepare('CALL '.self::ISSUE.'(?, ?, ?, ?, ?)');
+            try {
+                $statement->execute([$ticket, $operation, $actorId, $periodId, hash('sha256', $canonicalPayload)]);
+            } finally {
+                $statement->closeCursor();
+            }
+        });
+        return $ticket;
+    }
+}

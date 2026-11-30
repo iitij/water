@@ -62,6 +62,68 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $treasuryReceiverToken = $receiver->createToken('qa-treasury-receiver')->plainTextToken;
         $collectorToken = $collector->createToken('qa-custody-collector')->plainTextToken;
         $surplusToken = $surplusCollector->createToken('qa-surplus-collector')->plainTextToken;
+        // Prove the independent authorization capability before giving any
+        // atomic business routine permission to consume it. No runtime or
+        // public route is enabled by this test.
+        config(['database.connections.full_authorizer' => array_replace(config('database.connections.'.$admin), [
+            'url' => null, 'username' => 'water_full_authorizer', 'password' => 'disposable_full_authorizer', 'timezone' => '+00:00',
+        ])]);
+        $permitPeriod = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+        $permitPayload = '{"account":17,"reference":"QA-PERMIT","lines":[]}';
+        $permitHash = hash('sha256', $permitPayload);
+        $callPermit = static function (string $routine, array $args): void {
+            $statement = DB::connection()->getPdo()->prepare('CALL '.$routine.'(?, ?, ?, ?, ?)');
+            try {
+                $statement->execute($args);
+            } finally {
+                $statement->closeCursor();
+            }
+        };
+        try {
+            $db->setDefaultConnection('full_authorizer');
+            $ticket = app(\App\Services\FinancialOperationPermit::class)->issue((int) $actor->id,
+                $permitPeriod, 'bank_statement_import', $permitPayload);
+            $args = [$ticket, 'bank_statement_import', (int) $actor->id, $permitPeriod, $permitHash];
+            try {
+                DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $args));
+                $this->fail('Issuer could consume a permit.');
+            } catch (\PDOException $error) {
+                $this->assertSame(1370, (int) $error->errorInfo[1]);
+            }
+            $db->setDefaultConnection($admin);
+            $this->assertDatabaseHas('financial_operation_permits', [
+                'ticket_hash' => hash('sha256', $ticket), 'payload_hash' => $permitHash, 'consumed_at' => null,
+            ]);
+            foreach ([array_replace($args, [2 => (int) $collector->id]),
+                array_replace($args, [4 => str_repeat('0', 64)])] as $wrong) {
+                try {
+                    DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $wrong));
+                    $this->fail('Mismatched permit consumed.');
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame('Financial permit missing, expired, used or mismatched', $error->errorInfo[2]);
+                }
+            }
+            DB::beginTransaction();
+            try {
+                $callPermit('financial_consume_operation_permit', $args);
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $ticket))->sole()->consumed_at);
+            } finally {
+                DB::rollBack();
+            }
+            $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $ticket), 'consumed_at' => null]);
+            DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $args));
+            try {
+                DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $args));
+                $this->fail('Used permit replayed.');
+            } catch (\PDOException $error) {
+                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                $this->assertSame('Financial permit missing, expired, used or mismatched', $error->errorInfo[2]);
+            }
+        } finally {
+            $db->setDefaultConnection($admin);
+            $db->purge('full_authorizer');
+        }
         $settings = ['database.financial_runtime_identity' => 'water_full_runtime@%',
             'database.financial_reader_identity' => 'water_full_reader@%',
             'database.financial_review_worker_identity' => 'water_full_review@%',
@@ -92,6 +154,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         };
         $now = new DateTimeImmutable('2026-12-01T00:00:00+03:00');
         try {
+            $use('runtime');
+            foreach (['financial_issue_operation_permit', 'financial_consume_operation_permit'] as $routine) {
+                try {
+                    DB::transaction(fn () => $callPermit($routine, $args));
+                    $this->fail('Posting identity gained direct permit routine access.');
+                } catch (\PDOException $error) {
+                    $this->assertSame(1370, (int) $error->errorInfo[1]);
+                }
+            }
+            $deny('INSERT INTO financial_operation_permits (ticket_hash) SELECT ticket_hash FROM financial_operation_permits WHERE 1 = 0');
+            $deny('UPDATE financial_operation_permits SET consumed_at = NULL WHERE 1 = 0');
+            $deny('DELETE FROM financial_operation_permits WHERE 1 = 0');
             $use('reader');
             $readerPolicy = app(\App\Services\FinancialNonWriterPrivileges::class);
             $writers = ['water_full_runtime@%', 'water_full_review@%', 'water_full_close@%'];
