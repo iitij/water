@@ -1,0 +1,90 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use DomainException;
+use Illuminate\Support\Facades\DB;
+
+/** Candidate-only independent issuer; no ordinary runtime connection can issue.
+ * The caller must validate the full signed document under locks before issuing.
+ * Deployment must isolate this process and its credentials. */
+final class RefundSourcePermitIssuer
+{
+    public function enter(): int
+    {
+        if (DB::transactionLevel() !== 0) throw new DomainException('refund_source_verifier_context');
+        return $this->identity();
+    }
+
+    private function identity(): int
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql'
+            || config('database.financial_refund_verifier_worker') !== true
+            || config('database.financial_http_write_worker') === true
+            || config('database.financial_review_worker') === true
+            || config('database.financial_close_worker') === true
+            || config('database.financial_bank_import_worker') === true
+            || config('database.financial_front_read_worker') === true) {
+            throw new DomainException('refund_source_verifier_process_required');
+        }
+        $expected = config('database.financial_refund_verifier_identity');
+        $identities = [$expected, config('database.financial_runtime_identity'),
+            config('database.financial_review_worker_identity'), config('database.financial_close_worker_identity'),
+            config('database.financial_bank_authorizer_identity'), config('database.financial_bank_executor_identity')];
+        foreach ($identities as $identity) {
+            if (! is_string($identity) || ! preg_match('/\A[A-Za-z0-9_]+@[A-Za-z0-9_.:%-]+\z/', $identity)) {
+                throw new DomainException('refund_source_verifier_identity_invalid');
+            }
+        }
+        if (count(array_unique(array_map(fn ($v) => explode('@', $v, 2)[0], $identities))) !== count($identities)) {
+            throw new DomainException('refund_source_verifier_identity_overlap');
+        }
+        $pdo = DB::connection()->getPdo();
+        $schema = $pdo->query('SELECT DATABASE()')->fetchColumn();
+        if (! is_string($schema) || ! preg_match('/\A[A-Za-z0-9_]+\z/', $schema)
+            || $pdo->query('SELECT CURRENT_USER()')->fetchColumn() !== $expected
+            || ! app(RuntimeDatabasePrivileges::class)->noActiveRoles($pdo->query('SELECT CURRENT_ROLE()')->fetchColumn())
+            || $pdo->query('SELECT @@SESSION.time_zone')->fetchColumn() !== '+00:00'
+            || (int) $pdo->query('SELECT @@SESSION.foreign_key_checks')->fetchColumn() !== 1
+            || (int) $pdo->query('SELECT @@SESSION.unique_checks')->fetchColumn() !== 1) {
+            throw new DomainException('refund_source_verifier_identity_invalid');
+        }
+        $escaped = str_replace('_', '\\_', $schema);
+        $allowed = [
+            'USAGE ON *.*', 'SELECT, LOCK TABLES ON `'.$escaped.'`.*',
+            'EXECUTE ON PROCEDURE `'.$schema.'`.`'.FinancialOperationPermit::ISSUE_REFUND_SOURCE.'`',
+            'EXECUTE ON PROCEDURE `'.$schema.'`.`'.FinancialTriggerMetadata::ROUTINE.'`',
+        ];
+        $seen = [];
+        foreach ($pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(\PDO::FETCH_COLUMN) as $grant) {
+            if (! preg_match('/\AGRANT (.+) TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant), $match)
+                || ! in_array($match[1], $allowed, true)) {
+                throw new DomainException('refund_source_verifier_grants_invalid');
+            }
+            $seen[] = $match[1];
+        }
+        if (array_diff($allowed, $seen) !== []) throw new DomainException('refund_source_verifier_grants_missing');
+        return spl_object_id($pdo);
+    }
+
+    public function issueLocked(int $connection, int $actor, int $period, string $payload): string
+    {
+        if (DB::transactionLevel() !== 1 || $this->identity() !== $connection || $payload === '') {
+            throw new DomainException('refund_source_verifier_context');
+        }
+        $ticket = bin2hex(random_bytes(32));
+        try {
+            $statement = DB::connection()->getPdo()->prepare('CALL '.FinancialOperationPermit::ISSUE_REFUND_SOURCE.'(?,?,?,?,?)');
+            try {
+                $statement->execute([$ticket, 'refund_source_attestation', $actor, $period, hash('sha256', $payload)]);
+            } finally {
+                $statement->closeCursor();
+            }
+        } catch (\Throwable) {
+            throw new DomainException('refund_source_permit_issue_rejected');
+        }
+        return $ticket;
+    }
+}
