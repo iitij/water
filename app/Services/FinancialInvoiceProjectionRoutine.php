@@ -160,8 +160,32 @@ final class FinancialInvoiceProjectionRoutine
                                 AND DATE(DATE_ADD(t.created_at, INTERVAL 3 HOUR)) = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)) FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice cancellation evidence invalid';
                         END IF;
+                        SELECT COALESCE((SELECT JSON_ARRAYAGG(r.id) OVER (ORDER BY r.id
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                            FROM readings r WHERE r.invoice_id=p_id AND r.deleted_at IS NULL LIMIT 1),JSON_ARRAY())
+                            INTO selected_value;
+                        SELECT COALESCE((SELECT JSON_ARRAYAGG(JSON_OBJECT(
+                            'id',r.id,'meter_id',r.meter_id,'retired_meter_id',r.retired_meter_id,'retired_meter_code',r.retired_meter_code,
+                            'reading_date',CONCAT(CAST(r.reading_date AS CHAR),'T00:00:00.000000Z'),
+                            'actual_reading_date',CONCAT(CAST(r.actual_reading_date AS CHAR),'T00:00:00.000000Z'),
+                            'previous_reading',CAST(r.previous_reading AS CHAR),'current_reading',CAST(r.current_reading AS CHAR),
+                            'consumption_units',CAST(r.consumption_units AS CHAR),
+                            'is_invoiced',JSON_EXTRACT(IF(r.is_invoiced=1,'true','false'),'$'),'invoice_id',r.invoice_id,
+                            'created_by',r.created_by,'period_start',CAST(r.period_start AS CHAR),'period_end',CAST(r.period_end AS CHAR),
+                            'period_basis',r.period_basis,'submitted_period_start',CAST(r.submitted_period_start AS CHAR),
+                            'submitted_period_end',CAST(r.submitted_period_end AS CHAR),'sync_uuid',r.sync_uuid,'image_path',r.image_path,
+                            'created_at',DATE_FORMAT(r.created_at,'%Y-%m-%dT%H:%i:%s.000000Z'),
+                            'updated_at',DATE_FORMAT(r.updated_at,'%Y-%m-%dT%H:%i:%s.000000Z'),'deleted_at',NULL))
+                            OVER (ORDER BY r.id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+                            FROM readings r WHERE r.invoice_id=p_id AND r.deleted_at IS NULL LIMIT 1),JSON_ARRAY())
+                            INTO proof_value;
+                        SET proof_value=JSON_OBJECT('status',status_value,'amount_paid',CAST(paid_value AS CHAR),
+                            'total_amount',CAST(total_value AS CHAR),'reading_ids',selected_value,'readings',proof_value);
                         UPDATE invoices SET status = 'cancelled', amount_paid = 0, voided_at = p_recorded,
                             void_reason = p_reason, voided_by = p_actor, updated_at = p_recorded WHERE id = p_id;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'invoice.cancelled',CONVERT(UNHEX('__INVOICE_TYPE__') USING utf8mb4),CAST(p_id AS CHAR),
+                            proof_value,JSON_OBJECT('status','cancelled','reason',p_reason),'internal',p_recorded,p_recorded,p_recorded);
                     ELSE
                         IF p_actor IS NOT NULL OR p_reason IS NOT NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice projection request invalid';

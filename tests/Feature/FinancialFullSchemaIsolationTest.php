@@ -2550,6 +2550,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $cancel = ['reason' => 'Synthetic erroneous January invoice', 'operation_uuid' => '65555555-5555-4555-8555-555555555555'];
                 $this->postJson($cancelPath, ['reason' => $cancel['reason']], $requestHeaders)->assertUnprocessable();
                 $this->postJson($cancelPath, $cancel, $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
+                $cancelAudit = \App\Models\AuditEvent::query()->where('event','invoice.cancelled')
+                    ->where('after->reason',$cancel['reason'])->sole();
+                $this->assertSame('internal',$cancelAudit->source);
+                $this->assertNotEmpty($cancelAudit->before['readings']);
+                $this->assertSame($cancelAudit->before['reading_ids'],array_column($cancelAudit->before['readings'],'id'));
+                $this->assertSame('cancelled',$cancelAudit->after['status']);
                 $this->postJson($cancelPath, $cancel, $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
                 $this->assertDatabaseCount('financial_posting_operations', 24);
                 $this->assertDatabaseCount('financial_posting_events', 27);

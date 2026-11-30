@@ -80,14 +80,16 @@ final class InvoiceCancellationService
                 $invoice->readings()->update(['invoice_id' => null, 'is_invoiced' => false]);
             }
             app(PaymentService::class)->recalculateInvoices($subscriber);
-            app(AuditLogger::class)->recordRequired('invoice.cancelled', [
-                'entity_type' => Invoice::class,
-                'entity_id' => $invoice->id,
-                'before' => $before,
-                'after' => ['status' => 'cancelled', 'reason' => $reason],
-                'actor_user_id' => $actorId,
-                'source' => $source,
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('invoice.cancelled', [
+                    'entity_type' => Invoice::class,
+                    'entity_id' => $invoice->id,
+                    'before' => $before,
+                    'after' => ['status' => 'cancelled', 'reason' => $reason],
+                    'actor_user_id' => $actorId,
+                    'source' => $source,
+                ]);
+            }
 
             return $invoice->fresh();
         }, 3);
