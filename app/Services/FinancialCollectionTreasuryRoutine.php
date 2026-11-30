@@ -49,6 +49,7 @@ final class FinancialCollectionTreasuryRoutine
                 DECLARE opening_value DATE;
                 DECLARE ledger_count BIGINT;
                 DECLARE decision_payload JSON;
+                DECLARE prior_payload JSON DEFAULT NULL;
                 SAVEPOINT water_collection_treasury;
                 ROLLBACK TO SAVEPOINT water_collection_treasury;
                 BEGIN
@@ -177,6 +178,32 @@ final class FinancialCollectionTreasuryRoutine
                             INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                             VALUES (p_actor,'noncash_claim.cleared','noncash_collection_claim',CAST(claim_value AS CHAR),
                                 decision_payload,'internal',p_recorded,p_recorded,p_recorded);
+                        ELSE
+                            SELECT JSON_OBJECT('id',v.id,'sync_uuid',v.sync_uuid,'cash_session_id',v.cash_session_id,
+                                'collector_id',v.collector_id,'subscriber_id',v.subscriber_id,'invoice_id',v.invoice_id,
+                                'submitted_meter_id',v.submitted_meter_id,'amount',CAST(v.amount AS CHAR),
+                                'payment_date',CAST(v.payment_date AS CHAR),'payment_method',v.payment_method,
+                                'reference_number',v.reference_number,'reason',v.reason,'notes',v.notes,'status','pending',
+                                'payment_id',NULL,'decided_by',NULL,'decided_at',NULL,'settlement_method',NULL,
+                                'evidence_reference',NULL,'bank_clearance_reference',NULL,'evidence',NULL,
+                                'created_at',CAST(v.created_at AS CHAR),'updated_at',CAST(a.updated_at AS CHAR)),
+                                JSON_OBJECT('status',v.status,'payment_id',v.payment_id,'decided_by',v.decided_by,
+                                    'decided_at',CAST(v.decided_at AS CHAR),'settlement_method',v.settlement_method,
+                                    'evidence_reference',v.evidence_reference,'bank_clearance_reference',v.bank_clearance_reference,
+                                    'evidence',v.evidence,'updated_at',CAST(v.updated_at AS CHAR),
+                                    'new_cash_movement',JSON_EXTRACT('false','$'),'bank_collection_id',document_value)
+                                INTO prior_payload,decision_payload
+                                FROM late_receipt_reviews v JOIN audit_events a ON a.event = 'late_receipt.submitted'
+                                    AND a.entity_type = 'late_receipt_review' AND a.entity_id = CAST(v.id AS CHAR)
+                                    AND a.actor_user_id = v.collector_id AND a.created_at = v.created_at
+                                    AND a.updated_at >= v.created_at AND a.updated_at <= v.decided_at
+                                WHERE v.id = review_value FOR UPDATE;
+                            IF prior_payload IS NULL OR decision_payload IS NULL THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Late bank submission audit missing';
+                            END IF;
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'late_receipt.approved','late_receipt_review',CAST(review_value AS CHAR),
+                                prior_payload,decision_payload,'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
                     ELSE
                         SELECT id, opening_on INTO account_value, opening_value FROM treasury_accounts

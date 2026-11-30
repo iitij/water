@@ -937,12 +937,14 @@ class PaymentService
             if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
             else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $bankReference, $evidence, $gatedWriter);
-            app(TreasuryRegisterService::class)->requiredAudit('late_receipt.approved', [
-                'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'actor_user_id' => $actor->id,
-                'before' => (array) $review, 'after' => $decision + [
-                    'new_cash_movement' => false, 'bank_collection_id' => $result['collection']['id'],
-                ],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('late_receipt.approved', [
+                    'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'actor_user_id' => $actor->id,
+                    'before' => (array) $review, 'after' => $decision + [
+                        'new_cash_movement' => false, 'bank_collection_id' => $result['collection']['id'],
+                    ],
+                ]);
+            }
             FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', $id, 'approved');
             return ['review' => (array) DB::table('late_receipt_reviews')->find($id), 'bank' => $result];
         }, 3);

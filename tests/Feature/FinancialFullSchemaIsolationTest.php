@@ -3191,11 +3191,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('transactions', $lateBankLedger);
                 $this->assertDatabaseCount('treasury_postings', $lateBankPostings);
                 $this->assertSame($lateBankBefore, $ledger->accountBalanceMinor($autoSubscriber));
+                $lateBankBefore = (array) DB::table('late_receipt_reviews')->where('id', $lateBankId)->sole();
                 $lateBankResult = $this->postJson($lateBankPath, $bankClear, $reviewHeaders)->assertOk()
                     ->assertJsonPath('review.status', 'approved')->assertJsonPath('review.settlement_method', 'verified_non_cash')->json();
                 $this->postJson($lateBankPath, $bankClear, $reviewHeaders)->assertOk()
                     ->assertJsonPath('review.payment_id', $lateBankResult['review']['payment_id'])
                     ->assertJsonPath('bank.collection.id', $lateBankResult['bank']['collection']['id']);
+                $lateBankAudit = \App\Models\AuditEvent::query()->where('event', 'late_receipt.approved')
+                    ->where('entity_id', (string) $lateBankId)->sole();
+                $this->assertSame('internal', $lateBankAudit->source);
+                $this->assertEquals($lateBankBefore, $lateBankAudit->before);
+                $this->assertSame((int) $lateBankResult['bank']['collection']['id'], (int) $lateBankAudit->after['bank_collection_id']);
+                $this->assertFalse($lateBankAudit->after['new_cash_movement']);
                 $this->postJson($lateBankPath, array_replace($bankClear, ['evidence_reference' => 'QA-JAN-CHANGED-REVIEW']),
                     $reviewHeaders)->assertStatus(409);
                 $this->assertDatabaseHas('payments', ['id' => $lateBankResult['review']['payment_id'],
