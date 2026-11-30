@@ -364,9 +364,24 @@ final class CompletedCashRefundRequest
             }
             return ['created' => false, 'proposal_id' => (int) $old->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
         }
-        $created = $this->recordDocument(self::RESOLUTION_PROPOSED, [
-            'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
-            'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+        if (FinancialCashControlRoutine::enabled()) {
+            $created = app(FinancialReceiptCorrectionRoutine::class)->proposeCompletedRefund(
+                (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence);
+            $actual = $created->after;
+            if (! is_array($actual) || count($actual) !== count($proof)) {
+                throw new DomainException('completed_refund_resolution_conflict');
+            }
+            foreach ($proof as $key => $value) {
+                if (! array_key_exists($key, $actual) || $actual[$key] !== $value) {
+                    throw new DomainException('completed_refund_resolution_conflict');
+                }
+            }
+            FinancialWriteGate::recordRefundDocument($created);
+        } else {
+            $created = $this->recordDocument(self::RESOLUTION_PROPOSED, [
+                'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
+                'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+        }
         return ['created' => true, 'proposal_id' => (int) $created->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
     }
 
