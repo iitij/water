@@ -39,6 +39,9 @@ final class FinancialReceiptLifecycleRoutine
                 DECLARE minor_value BIGINT;
                 DECLARE threshold_value TEXT DEFAULT '0';
                 DECLARE threshold_minor DECIMAL(65,0);
+                DECLARE receipt_number_value VARCHAR(255);
+                DECLARE audit_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE gated_audit_id BIGINT UNSIGNED DEFAULT NULL;
                 SAVEPOINT water_receipt_lifecycle;
                 ROLLBACK TO SAVEPOINT water_receipt_lifecycle;
                 BEGIN
@@ -63,9 +66,9 @@ final class FinancialReceiptLifecycleRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuance_id FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
                     SELECT id, cash_session_id, void_requested_by, void_request_reason, void_requested_at,
-                        voided_at, voided_by, voided_via, void_decided_at, amount * 100
+                        voided_at, voided_by, voided_via, void_decided_at, amount * 100, receipt_number
                         INTO source_id, session_id_value, requester_value, request_reason_value, requested_value,
-                        voided_value, voider_value, via_value, decided_value, minor_value
+                        voided_value, voider_value, via_value, decided_value, minor_value, receipt_number_value
                         FROM payments WHERE id = p_id AND deleted_at IS NULL AND payment_method = 'cash' FOR UPDATE;
                     IF locked_scope IS NULL OR locked_period IS NULL OR issuance_id IS NULL OR source_id IS NULL
                         OR minor_value <= 0 OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
@@ -111,6 +114,12 @@ final class FinancialReceiptLifecycleRoutine
                             OR NOT COALESCE(CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000, 0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt request invalid';
                         END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'payment.void_requested',CONVERT(UNHEX('__PAYMENT_TYPE__') USING utf8mb4),
+                            CAST(p_id AS CHAR),JSON_OBJECT('receipt_number',receipt_number_value,'requested_at',CAST(p_stamp AS CHAR),
+                                'amount',minor_value/100.00,'reason',p_reason,'threshold',threshold_minor/100.00,
+                                'threshold_minor',CAST(threshold_minor AS SIGNED)),'gated',p_stamp,p_stamp,p_stamp);
+                        SET audit_id=LAST_INSERT_ID();
                         UPDATE payments SET void_requested_at = p_stamp, void_requested_by = p_actor,
                             void_request_reason = p_reason, void_decision_notes = NULL, void_decided_by = NULL,
                             void_decided_at = NULL, updated_at = p_updated WHERE id = p_id;
@@ -134,6 +143,14 @@ final class FinancialReceiptLifecycleRoutine
                                 OR (BINARY p_action = BINARY 'reject' AND voided_value IS NULL), 0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt decision invalid';
                         END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,IF(BINARY p_action=BINARY 'approve','payment.void_approved','payment.void_rejected'),
+                            CONVERT(UNHEX('__PAYMENT_TYPE__') USING utf8mb4),CAST(p_id AS CHAR),
+                            IF(BINARY p_action=BINARY 'approve',
+                                JSON_OBJECT('receipt_number',receipt_number_value,'decided_at',CAST(p_stamp AS CHAR),'reason',request_reason_value,'notes',p_notes),
+                                JSON_OBJECT('receipt_number',receipt_number_value,'decided_at',CAST(p_stamp AS CHAR),'notes',p_notes)),
+                            'gated',p_stamp,p_stamp,p_stamp);
+                        SET audit_id=LAST_INSERT_ID();
                         IF BINARY p_action = BINARY 'approve' THEN
                             UPDATE payments SET void_decision_notes = p_notes, void_decided_by = p_actor,
                                 void_decided_at = p_stamp, updated_at = p_updated WHERE id = p_id;
@@ -146,7 +163,15 @@ final class FinancialReceiptLifecycleRoutine
                     IF ROW_COUNT() <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transition not persisted';
                     END IF;
+                    IF BINARY p_action=BINARY 'request' THEN
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.void_request_gated',CONVERT(UNHEX('__PAYMENT_TYPE__') USING utf8mb4),
+                            CAST(p_id AS CHAR),JSON_OBJECT('reason',p_reason,'requested_at',CAST(p_stamp AS CHAR)),
+                            'gated',p_stamp,p_stamp,p_stamp);
+                        SET gated_audit_id=LAST_INSERT_ID();
+                    END IF;
                     RELEASE SAVEPOINT water_receipt_lifecycle;
+                    SELECT audit_id, gated_audit_id;
                 END;
             END
             SQL;
@@ -178,8 +203,17 @@ final class FinancialReceiptLifecycleRoutine
         try {
             $statement->execute([$context['period_id'], $payment->id, $action, $actor, $reason, $notes,
                 $via, $stamp, $payment->freshTimestampString()]);
+            $proof = $statement->fetch(\PDO::FETCH_ASSOC);
         } finally {
             $statement->closeCursor();
+        }
+        if ($action !== 'void') {
+            $ids = [$proof['audit_id'] ?? null];
+            if ($action === 'request') $ids[] = $proof['gated_audit_id'] ?? null;
+            foreach ($ids as $id) {
+                if ((int) $id <= 0) throw new \DomainException('receipt_transition_audit_missing');
+                FinancialWriteGate::recordReceiptVoidAudit(\App\Models\AuditEvent::query()->findOrFail($id));
+            }
         }
         $actual = Payment::query()->findOrFail($payment->id);
         foreach ($payment->getDirty() as $key => $value) {
