@@ -82,11 +82,13 @@ final class GatedReceiptVoidWriter
                     }
                     $result = $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this));
                     $this->need($result['pending'], 'gated_void_expected_pending');
-                    $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_request_gated', [
-                        'entity_type' => Payment::class, 'entity_id' => $payment->id, 'actor_user_id' => $actor->id,
-                        'after' => ['reason' => $reason, 'requested_at' => $result['payment']->getRawOriginal('void_requested_at')],
-                    ]);
-                    FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+                    if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                        $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_request_gated', [
+                            'entity_type' => Payment::class, 'entity_id' => $payment->id, 'actor_user_id' => $actor->id,
+                            'after' => ['reason' => $reason, 'requested_at' => $result['payment']->getRawOriginal('void_requested_at')],
+                        ]);
+                        FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+                    }
                     return $result + ['request_id' => $this->requestProof($result['payment']), 'registry_created' => false];
                 }
                 $this->unused($uuid);
