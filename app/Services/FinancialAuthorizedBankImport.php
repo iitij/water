@@ -26,7 +26,7 @@ final class FinancialAuthorizedBankImport
             MODIFIES SQL DATA SQL SECURITY DEFINER
             BEGIN
                 DECLARE doc JSON;
-                DECLARE lines JSON;
+                DECLARE statement_members JSON;
                 DECLARE member JSON;
                 DECLARE account_id BIGINT UNSIGNED;
                 DECLARE account_open DATE DEFAULT NULL;
@@ -65,9 +65,9 @@ final class FinancialAuthorizedBankImport
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Bank import payload invalid';
                     END IF;
                     SET doc = JSON_EXTRACT(p_payload, '$[0]');
-                    SET lines = JSON_EXTRACT(p_payload, '$[1]');
+                    SET statement_members = JSON_EXTRACT(p_payload, '$[1]');
                     IF NOT COALESCE(JSON_TYPE(doc) = 'OBJECT' AND JSON_LENGTH(doc) = 8
-                        AND JSON_TYPE(lines) = 'ARRAY' AND JSON_LENGTH(lines) <= 1000
+                        AND JSON_TYPE(statement_members) = 'ARRAY' AND JSON_LENGTH(statement_members) <= 1000
                         AND JSON_TYPE(JSON_EXTRACT(doc, '$.treasury_account_id')) IN ('INTEGER', 'UNSIGNED INTEGER')
                         AND JSON_TYPE(JSON_EXTRACT(doc, '$.imported_by')) IN ('INTEGER', 'UNSIGNED INTEGER')
                         AND JSON_UNQUOTE(JSON_EXTRACT(doc, '$.imported_by')) = CAST(p_actor AS CHAR)
@@ -88,7 +88,7 @@ final class FinancialAuthorizedBankImport
                     SET to_on = JSON_UNQUOTE(JSON_EXTRACT(doc, '$.to_date'));
                     SET opening = JSON_UNQUOTE(JSON_EXTRACT(doc, '$.opening_minor'));
                     SET closing = JSON_UNQUOTE(JSON_EXTRACT(doc, '$.closing_minor'));
-                    SET line_count = JSON_LENGTH(lines);
+                    SET line_count = JSON_LENGTH(statement_members);
                     SET recorded = UTC_TIMESTAMP();
                     SELECT id INTO issuance_id FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
                     SELECT opening_on INTO account_open FROM treasury_accounts WHERE id = account_id AND channel = 'bank' FOR UPDATE;
@@ -113,7 +113,7 @@ final class FinancialAuthorizedBankImport
                         p_actor, digest, recorded, recorded);
                     SET new_id = LAST_INSERT_ID();
                     WHILE i < line_count DO
-                        SET member = JSON_EXTRACT(lines, CONCAT('$[', i, ']'));
+                        SET member = JSON_EXTRACT(statement_members, CONCAT('$[', i, ']'));
                         IF NOT COALESCE(JSON_TYPE(member) = 'OBJECT' AND JSON_LENGTH(member) = 5
                             AND JSON_TYPE(JSON_EXTRACT(member, '$.treasury_account_id')) IN ('INTEGER', 'UNSIGNED INTEGER')
                             AND JSON_UNQUOTE(JSON_EXTRACT(member, '$.treasury_account_id')) = CAST(account_id AS CHAR)
