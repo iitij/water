@@ -62,6 +62,13 @@ final class FinancialLedgerInsertRoutine
                 DECLARE refund_balance DECIMAL(65,0);
                 DECLARE refund_payload JSON DEFAULT NULL;
                 SAVEPOINT water_ledger_append;
+                -- In autocommit mode the savepoint cannot survive the next
+                -- statement. Verify it before reading or changing any source.
+                BEGIN
+                    DECLARE EXIT HANDLER FOR 1305
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append requires a caller transaction';
+                    ROLLBACK TO SAVEPOINT water_ledger_append;
+                END;
                 BEGIN
                 DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
                     ROLLBACK TO SAVEPOINT water_ledger_append;
