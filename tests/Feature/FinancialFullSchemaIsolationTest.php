@@ -2159,6 +2159,40 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $use('runtime');
             }
             foreach ($restorationCounts as $table => $countBefore) $this->assertDatabaseCount($table, $countBefore);
+            // The decision remains non-operative. A different reviewer must
+            // approve a current proposal, and a withdrawn proposal is invalid.
+            $decisionProposal = '10000064-1111-4111-8111-111111111111';
+            $decisionUuid = '10000065-1111-4111-8111-111111111111';
+            $decisionEvidence = 'Synthetic independently reviewed shadow release decision';
+            $proposer = \App\Models\User::query()->findOrFail($actor->id);
+            $approver = \App\Models\User::query()->findOrFail($receiver->id);
+            $this->actingAs($proposer,'sanctum');
+            $this->assertTrue($releaseService->propose($proposer,$toId,$releaseCreditId,1,$decisionProposal,
+                'QA-HELD-SHADOW-DECISION',$releaseEvidence,$postingNow)['created']);
+            try {
+                $releaseService->recordRelease($proposer,$toId,$decisionProposal,$decisionUuid,$decisionEvidence,$postingNow);
+                $this->fail('Proposer approved own shadow release.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_release_journal_proposal',$error->getMessage());
+            }
+            $this->actingAs($approver,'sanctum');
+            try {
+                $releaseService->recordRelease($approver,$toId,$releaseUuid,$decisionUuid,$decisionEvidence,$postingNow);
+                $this->fail('Withdrawn proposal received a shadow decision.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_release_journal_proposal',$error->getMessage());
+            }
+            $decision = $releaseService->recordRelease($approver,$toId,$decisionProposal,$decisionUuid,$decisionEvidence,$postingNow);
+            $this->assertTrue($decision['created']);
+            $this->assertFalse($decision['active_release_recorded']);
+            $this->assertFalse($decision['spending_release_authorized']);
+            $this->assertDatabaseHas('held_cash_release_journal',['operation_uuid'=>$decisionUuid,'proposal_uuid'=>$decisionProposal,
+                'before_minor'=>0,'after_minor'=>1,'actor_id'=>$approver->id]);
+            $this->assertDatabaseCount('held_cash_active_releases',0);
+            $this->assertDatabaseCount('financial_posting_operations',18);
+            $this->assertDatabaseCount('financial_posting_events',21);
+            $this->assertSame(12325,$register->inspect($actor,$toId)['provisional_recorded_balance_minor']);
+            app('auth')->forgetGuards();
             // Resolve the till surplus by proving a receipt already included
             // in its physical count, without receiving the same cash twice.
             $late = app(\App\Services\LateReceiptReviewService::class);
