@@ -2936,8 +2936,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $openedAudit = \App\Models\AuditEvent::query()->where('event','cash_session.opened')
                     ->where('entity_id',(string) $newSessionId)->sole();
                 $this->assertSame('internal',$openedAudit->source);
-                $this->assertEquals(app(\App\Services\CashSessionService::class)->summary(
-                    \App\Models\CashSession::findOrFail($newSessionId)), $openedAudit->after);
+                $this->assertEquals(json_decode(json_encode(app(\App\Services\CashSessionService::class)->summary(
+                    \App\Models\CashSession::findOrFail($newSessionId)), JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR), $openedAudit->after);
                 $this->postJson('/api/cash-sessions', [], $lossCollectorHeaders)
                     ->assertUnprocessable()->assertJsonValidationErrors('cash_session');
                 $this->assertDatabaseCount('cash_sessions', $sessionsBeforeOpening + 1);
