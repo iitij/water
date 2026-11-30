@@ -62,6 +62,12 @@ final class FinancialCashControlRoutine
                 DECLARE v_recovery BIGINT DEFAULT NULL;
                 DECLARE v_shortage BIGINT DEFAULT NULL;
                 DECLARE v_prior DECIMAL(65,0) DEFAULT NULL;
+                DECLARE v_loss_source JSON;
+                DECLARE v_prior_proof JSON;
+                DECLARE v_loss_reason TEXT;
+                DECLARE v_loss_payload TEXT;
+                DECLARE v_loss_proposal BIGINT UNSIGNED;
+                DECLARE v_recovery_count INT;
                 SAVEPOINT water_cash_control;
                 ROLLBACK TO SAVEPOINT water_cash_control;
                 BEGIN
@@ -72,7 +78,7 @@ final class FinancialCashControlRoutine
                     END;
                     IF NOT COALESCE(p_actor > 0 AND p_target > 0 AND p_recorded IS NOT NULL
                         AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
-                        AND BINARY p_kind IN (BINARY 'count', BINARY 'review', BINARY 'adjust', BINARY 'recover', BINARY 'propose_recover'), 0)
+                        AND BINARY p_kind IN (BINARY 'count', BINARY 'review', BINARY 'adjust', BINARY 'recover', BINARY 'propose_recover', BINARY 'propose_loss', BINARY 'approve_loss'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash control request invalid';
                     END IF;
@@ -93,7 +99,92 @@ final class FinancialCashControlRoutine
                             AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web') THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash control authority invalid';
                     END IF;
-                    IF BINARY p_kind = BINARY 'propose_recover' THEN
+                    IF BINARY p_kind IN (BINARY 'propose_loss',BINARY 'approve_loss') THEN
+                        IF NOT COALESCE(p_minor IS NULL AND p_balance IS NULL AND p_hash IS NULL
+                            AND p_reference IS NULL AND p_accept IS NULL AND p_classification IS NULL
+                            AND p_reason IS NULL AND JSON_VALID(p_evidence),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage loss request invalid';
+                        END IF;
+                        SET v_session=p_target;
+                        SELECT user_id,approved_by,CAST(-variance_amount*100 AS SIGNED)
+                            INTO v_collector,v_approved_by,v_shortage FROM cash_sessions
+                            WHERE id=v_session AND state='approved' AND settlement_basis='physical_cash'
+                            AND closed_at IS NOT NULL AND approved_at>=closed_at AND approved_at<=p_recorded
+                            AND counted_amount>=0 AND expected_amount>=0
+                            AND variance_amount=counted_amount-expected_amount AND variance_amount<0 FOR UPDATE;
+                        SELECT a.id INTO v_approval FROM audit_events a JOIN cash_sessions c ON c.id=v_session
+                            WHERE a.event='cash_session.approved' AND HEX(a.entity_type)='__SESSION_TYPE__'
+                            AND BINARY a.entity_id=BINARY CAST(v_session AS CHAR) AND a.actor_user_id=v_approved_by
+                            AND a.occurred_at<=p_recorded
+                            AND JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.state'))='approved'
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.expected_amount')) AS DECIMAL(14,2))=c.expected_amount
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.counted_amount')) AS DECIMAL(14,2))=c.counted_amount
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.variance_amount')) AS DECIMAL(14,2))=c.variance_amount FOR UPDATE;
+                        SELECT COALESCE(SUM(amount_minor),0),COUNT(*) INTO v_prior,v_recovery_count
+                            FROM custody_shortage_recoveries WHERE cash_session_id=v_session FOR UPDATE;
+                        IF NOT COALESCE(v_collector>0 AND v_approved_by>0 AND v_approved_by<>v_collector
+                            AND p_actor<>v_collector AND v_approval>0 AND v_prior>=0 AND v_shortage>v_prior,0)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.custody_shortage_recovery_proposed'
+                                AND JSON_EXTRACT(a.`after`,'$.session_id')=v_session
+                                AND NOT EXISTS (SELECT 1 FROM custody_shortage_recoveries r WHERE r.proposal_id=a.id) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM custody_shortage_recoveries r
+                                WHERE r.cash_session_id=v_session AND (r.effective_on>p_day OR r.count_approval_id<>v_approval) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.custody_shortage_loss_approved'
+                                AND BINARY a.entity_id=BINARY CAST(v_session AS CHAR) FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage loss source invalid';
+                        END IF;
+                        SET v_loss_source=JSON_OBJECT('session_id',v_session,'collector_id',v_collector,
+                            'count_approval_id',v_approval,'shortage_minor',v_shortage);
+                        IF BINARY p_kind=BINARY 'propose_loss' THEN
+                            SET v_prior_proof=JSON_EXTRACT(p_evidence,'$.prior_recovery');
+                            SET v_loss_reason=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.reason'));
+                            SET v_evidence=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.evidence'));
+                            IF NOT COALESCE(JSON_LENGTH(p_evidence)=3
+                                AND CHAR_LENGTH(TRIM(v_loss_reason)) BETWEEN 10 AND 1000
+                                AND CHAR_LENGTH(TRIM(v_evidence)) BETWEEN 10 AND 2000
+                                AND ((v_recovery_count=0 AND JSON_TYPE(v_prior_proof)='NULL')
+                                    OR (v_recovery_count>0 AND JSON_EXTRACT(v_prior_proof,'$.recovered_minor')=v_prior
+                                        AND JSON_UNQUOTE(JSON_EXTRACT(v_prior_proof,'$.effective_on'))<=CAST(p_day AS CHAR))),0)
+                                OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.custody_shortage_loss_proposed'
+                                    AND BINARY a.entity_id=BINARY CAST(v_session AS CHAR) FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage loss proposal invalid';
+                            END IF;
+                            SET v_proposal=JSON_MERGE_PATCH(v_loss_source,JSON_OBJECT('proposed_by',p_actor,
+                                'proposed_on',CAST(p_day AS CHAR),'reason',v_loss_reason,'evidence',v_evidence));
+                            SET v_proposal=JSON_SET(v_proposal,'$.prior_recovery',v_prior_proof);
+                        ELSE
+                            SELECT a.id,a.actor_user_id,a.`after` INTO v_loss_proposal,v_proposer,v_proposal
+                                FROM audit_events a WHERE a.event='financial.custody_shortage_loss_proposed'
+                                AND a.entity_type='custody_shortage_loss' AND a.source='internal'
+                                AND BINARY a.entity_id=BINARY CAST(v_session AS CHAR)
+                                AND a.occurred_at<=p_recorded FOR UPDATE;
+                            SET v_prior_proof=JSON_EXTRACT(v_proposal,'$.prior_recovery');
+                            SET v_loss_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(v_loss_proposal>0 AND v_proposer>0 AND v_proposer NOT IN(p_actor,v_collector)
+                                AND JSON_LENGTH(p_evidence)=1 AND JSON_VALID(v_loss_payload)
+                                AND JSON_CONTAINS(v_proposal,v_loss_source)
+                                AND JSON_EXTRACT(v_proposal,'$.proposed_by')=v_proposer
+                                AND JSON_UNQUOTE(JSON_EXTRACT(v_proposal,'$.proposed_on'))<=CAST(p_day AS CHAR)
+                                AND ((v_recovery_count=0 AND JSON_TYPE(v_prior_proof)='NULL')
+                                    OR (v_recovery_count>0 AND JSON_EXTRACT(v_prior_proof,'$.recovered_minor')=v_prior
+                                        AND JSON_UNQUOTE(JSON_EXTRACT(v_prior_proof,'$.effective_on'))<=CAST(p_day AS CHAR)))
+                                AND CAST(v_loss_payload AS JSON)=IF(v_recovery_count=0,
+                                    JSON_ARRAY(v_loss_source,v_proposer,JSON_EXTRACT(v_proposal,'$.proposed_on'),
+                                        JSON_EXTRACT(v_proposal,'$.reason'),JSON_EXTRACT(v_proposal,'$.evidence')),
+                                    JSON_ARRAY(v_loss_source,v_proposer,JSON_EXTRACT(v_proposal,'$.proposed_on'),
+                                        JSON_EXTRACT(v_proposal,'$.reason'),JSON_EXTRACT(v_proposal,'$.evidence'),v_prior_proof)),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage loss approval invalid';
+                            END IF;
+                            SET v_proposal=JSON_OBJECT('source',CONCAT('loss:',v_session),'minor',CAST(v_shortage-v_prior AS SIGNED),
+                                'kind','confirmed_loss','treasury_minor',0,'proposed_by',v_proposer,'approved_by',p_actor,
+                                'collector_id',v_collector,'evidence_hash',SHA2(v_loss_payload,256),
+                                'proposal_id',v_loss_proposal,'approved_on',CAST(p_day AS CHAR));
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,IF(BINARY p_kind=BINARY 'propose_loss','financial.custody_shortage_loss_proposed','financial.custody_shortage_loss_approved'),
+                            'custody_shortage_loss',CAST(v_session AS CHAR),v_proposal,'internal',p_recorded,p_recorded,p_recorded);
+                        SET v_document=LAST_INSERT_ID();
+                    ELSEIF BINARY p_kind = BINARY 'propose_recover' THEN
                         IF NOT COALESCE(p_minor BETWEEN 1 AND 99999999999999 AND p_balance > 0
                             AND REGEXP_LIKE(p_hash,'^[0-9a-f]{64}$','c')
                             AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
@@ -359,6 +450,15 @@ final class FinancialCashControlRoutine
             reason: $record['reason'], date: $date);
         $this->verify('treasury_cash_adjustments', $id, $record + ['adjusted_on' => $date]);
         return [$id, $posting];
+    }
+
+    public function shortageLoss(string $kind, int $session, int $actor, array $binding): \App\Models\AuditEvent
+    {
+        if (! in_array($kind, ['propose_loss', 'approve_loss'], true)) {
+            throw new \DomainException('shortage_loss_input');
+        }
+        [$id] = $this->call($kind, $actor, $session, evidence: json_encode($binding, JSON_THROW_ON_ERROR));
+        return \App\Models\AuditEvent::query()->findOrFail($id);
     }
 
     public function proposeRecovery(array $intent): \App\Models\AuditEvent
