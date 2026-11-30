@@ -64,7 +64,8 @@ final class FinancialPostingSurface
 
     public static function insertTables(): array
     {
-        return array_merge(...array_values(self::INSERT_FAMILIES));
+        // Payments still have reviewed lifecycle UPDATE rights, but no direct INSERT.
+        return array_values(array_diff(array_merge(...array_values(self::INSERT_FAMILIES)), ['payments']));
     }
 
     /** Classify every observed right, fail closed on unknown/malformed rights.

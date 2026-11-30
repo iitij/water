@@ -750,7 +750,10 @@ class PaymentService
             }
             $this->issuingReceipt = $payment;
             try {
-                if (! $payment->save(['financial_receipt_service' => $this])) {
+                if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                    app(FinancialReceiptDocumentRoutine::class)->issue($payment, $this,
+                        $lateReviewId !== null ? 'late' : ($clearedClaim ? 'claim' : 'cash'), $lateReviewId, $money->minor);
+                } elseif (! $payment->save(['financial_receipt_service' => $this])) {
                     throw new \RuntimeException('Receipt was not persisted.');
                 }
                 $this->distributePayment($payment);

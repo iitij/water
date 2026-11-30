@@ -331,6 +331,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame([], $report[$role]['posting_manifest_issues']);
                     $deny('UPDATE squares SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
+                    $deny('INSERT INTO payments (id) SELECT id FROM payments WHERE 1 = 0');
                     foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at', 'balance', 'updated_at'] as $column) {
                         $deny("UPDATE meters SET {$column} = {$column} WHERE 1 = 0");
                     }

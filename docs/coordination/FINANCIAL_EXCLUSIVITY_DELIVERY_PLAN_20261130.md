@@ -63,3 +63,7 @@ At 5307410 all three workflows passed. This package introduces the independently
 ## Collection treasury effects checkpoint
 
 All three workflows passed at 0e391f7. This package replaces direct insertion of bank collections and separately received late cash documents with a fixed treasury operation derived from the linked decision, receipt and ledger inside the existing gate-first transaction. It also writes the associated treasury posting and bank match atomically. It removes the two direct document grants and the now unused runtime automatic-match routine grant; existing PHP decision, audit and registry checks still run. The parent claim/review and payment effects are still writable under the runtime account; the new procedure is source-constrained, not independently authorized end-to-end. 28 direct INSERT tables remain in the candidate manifest, pending testing. No production activation.
+
+## Shared receipt document checkpoint
+
+MySQL full schema and review isolation passed at 61547dd. Candidate replaces the shared receipt INSERT in PaymentService with a fixed procedure for ordinary cash, pending claim and late receipt review sources. The existing outer transaction still performs allocation, ledger, decision and registry verification. Runtime direct payment INSERT is removed, narrow lifecycle UPDATE retained and combined INSERT+UPDATE bypass denied by the manifest. The procedure is source-constrained and does not yet independently authenticate the full operation. 27 direct INSERT tables remain in this untested candidate. No production activation.
