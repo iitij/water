@@ -31,6 +31,7 @@ final class GatedTreasuryTransferWriter
         return $this->gate->withinOpenPeriod('water', $data['dispatched_on'], $now,
             function (array $context) use ($actor, $data, $uuid, $now): array {
                 $this->lock($uuid);
+                $actor = FinancialActorBoundary::lock($actor);
                 $existing = DB::table('treasury_transfers')->where('reference', mb_strtoupper(trim($data['reference'])))
                     ->lockForUpdate()->first();
                 $this->checkReplay($uuid, $existing ? $this->posting('treasury_transfer_id', (int) $existing->id) : null);
@@ -46,6 +47,7 @@ final class GatedTreasuryTransferWriter
         return $this->gate->withinOpenPeriod('water', $data['received_on'], $now,
             function (array $context) use ($actor, $transferId, $data, $uuid, $now): array {
                 $this->lock($uuid);
+                $actor = FinancialActorBoundary::lock($actor);
                 $transfer = DB::table('treasury_transfers')->where('id', $transferId)->lockForUpdate()->first();
                 $this->need($transfer !== null, 'gated_transfer_dispatch_missing');
                 $dispatch = $this->posting('treasury_transfer_id', $transferId);

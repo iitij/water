@@ -44,7 +44,7 @@ final class GatedCashReceiptWriter
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
                     'gated_cash_issuance_lock_missing');
                 // Isolated candidate lock order. Unfenced legacy writers still use subscriber-first.
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 $subscriber = Subscriber::query()->lockForUpdate()->findOrFail($subscriberId);
                 abort_unless($actor->hasRole('super_admin') || $actor->can('Create:Payment'), 403);
                 $this->need(! DB::table('late_receipt_reviews')->where('sync_uuid', $uuid)->exists()

@@ -509,6 +509,37 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame('0.10', $invoice['invoice']->total_amount);
             // Create one receipt through the actual dedicated HTTP writer
             // and replay through a different supported entrypoint.
+            // A different privileged account must not substitute for the
+            // authenticated actor, and an absent HTTP actor must be rejected.
+            $resolver = request()->getUserResolver();
+            config(['database.financial_http_write_worker' => true]);
+            try {
+                request()->setUserResolver(fn () => $actor);
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($actor, $collector): void {
+                        $this->assertSame($actor->id, \App\Services\FinancialActorBoundary::lock($actor)->id);
+                        try {
+                            \App\Services\FinancialActorBoundary::lock($collector);
+                            $this->fail('Authenticated actor substituted by another privileged account.');
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
+                            $this->assertSame(403, $error->getStatusCode());
+                        }
+                    });
+                request()->setUserResolver(fn () => null);
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function () use ($actor): void {
+                        try {
+                            \App\Services\FinancialActorBoundary::lock($actor);
+                            $this->fail('Unauthenticated HTTP financial actor accepted.');
+                        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
+                            $this->assertSame(403, $error->getStatusCode());
+                        }
+                    });
+                $this->assertSame(0, DB::transactionLevel());
+            } finally {
+                request()->setUserResolver($resolver);
+                config(['database.financial_http_write_worker' => false]);
+            }
             config(['database.financial_http_write_worker' => true]);
             app('auth')->forgetGuards();
             try {

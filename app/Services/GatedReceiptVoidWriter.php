@@ -207,7 +207,7 @@ final class GatedReceiptVoidWriter
             $this->need($active, 'receipt_void_write_protection_missing');
             DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
             $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null, 'gated_void_issuance_lock');
-            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            $actor = FinancialActorBoundary::lock($actor);
             $candidate = Payment::query()->findOrFail($id);
             $subscriber = Subscriber::query()->lockForUpdate()->findOrFail($candidate->subscriber_id);
             $payment = Payment::query()->lockForUpdate()->findOrFail($id);

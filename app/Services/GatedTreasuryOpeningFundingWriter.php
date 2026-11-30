@@ -31,6 +31,7 @@ final class GatedTreasuryOpeningFundingWriter
         return $this->gate->withinOpenPeriod('water', $data['opening_on'], $now,
             function (array $context) use ($actor, $data, $uuid, $now): array {
                 $this->lock($uuid);
+                $actor = FinancialActorBoundary::lock($actor);
                 $existing = DB::table('treasury_accounts')->where('code', mb_strtoupper(trim($data['code'])))
                     ->lockForUpdate()->first();
                 $this->checkReplay($uuid, 'treasury_opening', 'opening', $existing ? (int) $existing->id : null);
@@ -50,6 +51,7 @@ final class GatedTreasuryOpeningFundingWriter
         return $this->gate->withinOpenPeriod('water', $date, $now,
             function (array $context) use ($collector, $issuer, $accountId, $amount, $reference, $evidence, $uuid, $now, $squareId, $notes): array {
                 $this->lock($uuid);
+                $issuer = FinancialActorBoundary::lock($issuer);
                 $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
                 $this->need($account !== null, 'gated_funding_account_missing');
                 $opening = $this->evidence->opening($accountId, $account->opening_on);
