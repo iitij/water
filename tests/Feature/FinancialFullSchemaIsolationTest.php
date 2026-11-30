@@ -124,70 +124,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $db->setDefaultConnection($admin);
             $db->purge('full_authorizer');
         }
-        // The source verifier can issue only source-attestation permits; the bank
-        // authorizer must not gain that capability through its existing routine.
-        config(['database.connections.full_refund_verifier' => array_replace(config('database.connections.'.$admin), [
-            'url' => null, 'username' => 'water_full_refund_verifier', 'password' => 'disposable_full_refund_verifier', 'timezone' => '+00:00',
-        ])]);
-        $sourceTicket = bin2hex(random_bytes(32));
-        $sourceArgs = [$sourceTicket, 'refund_source_attestation', (int) $actor->id, $permitPeriod, $permitHash];
-        try {
-            $db->setDefaultConnection('full_authorizer');
-            try {
-                DB::transaction(fn () => $callPermit('financial_issue_refund_source_permit', $sourceArgs));
-                $this->fail('Bank authorizer could issue a source permit.');
-            } catch (\PDOException $error) {
-                $this->assertSame(1370, (int) $error->errorInfo[1]);
-            }
-            try {
-                DB::transaction(fn () => $callPermit('financial_issue_operation_permit', $sourceArgs));
-                $this->fail('Bank permit routine accepted source authority.');
-            } catch (\PDOException $error) {
-                $this->assertSame(1644, (int) $error->errorInfo[1]);
-            }
-            $db->setDefaultConnection('full_refund_verifier');
-            DB::transaction(fn () => $callPermit('financial_issue_refund_source_permit', $sourceArgs));
-            foreach (['financial_issue_operation_permit', 'financial_consume_operation_permit', 'financial_issue_refund_source_permit'] as $routine) {
-                try {
-                    DB::transaction(fn () => $callPermit($routine, $sourceArgs));
-                    $this->fail('Source verifier obtained other permit authority.');
-                } catch (\PDOException $error) {
-                    $this->assertSame(1370, (int) $error->errorInfo[1]);
-                }
-            }
-            $db->setDefaultConnection($admin);
-            $this->assertDatabaseHas('financial_operation_permits', [
-                'ticket_hash' => hash('sha256', $sourceTicket), 'operation_type' => 'refund_source_attestation', 'consumed_at' => null,
-            ]);
-            foreach ([array_replace($sourceArgs, [1 => 'bank_statement_import']),
-                array_replace($sourceArgs, [4 => str_repeat('0', 64)])] as $wrong) {
-                try {
-                    DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $wrong));
-                    $this->fail('Source permit accepted a different operation or payload.');
-                } catch (\PDOException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                }
-            }
-            DB::beginTransaction();
-            try {
-                $callPermit('financial_consume_operation_permit', $sourceArgs);
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $sourceTicket))->sole()->consumed_at);
-            } finally {
-                DB::rollBack();
-            }
-            $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $sourceTicket), 'consumed_at' => null]);
-            DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $sourceArgs));
-            try {
-                DB::transaction(fn () => $callPermit('financial_consume_operation_permit', $sourceArgs));
-                $this->fail('Source permit replayed.');
-            } catch (\PDOException $error) {
-                $this->assertSame(1644, (int) $error->errorInfo[1]);
-            }
-        } finally {
-            $db->setDefaultConnection($admin);
-            $db->purge('full_refund_verifier');
-            $db->purge('full_authorizer');
-        }
         // The dedicated source verifier must not share the bank permit authority.
         config(['database.connections.full_refund_verifier' => array_replace(config('database.connections.'.$admin), [
             'url' => null, 'username' => 'water_full_refund_verifier', 'password' => 'disposable_full_refund_verifier', 'timezone' => '+00:00',
@@ -209,7 +145,26 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(1644, (int) $error->errorInfo[1]);
             }
             $db->setDefaultConnection('full_refund_verifier');
-            DB::transaction(fn () => $callPermit('financial_issue_refund_source_permit', $sourceArgs));
+            $verifierSettings = [
+                'database.financial_refund_verifier_worker' => true,
+                'database.financial_refund_verifier_identity' => 'water_full_refund_verifier@%',
+                'database.financial_runtime_identity' => 'water_full_runtime@%',
+                'database.financial_review_worker_identity' => 'water_full_review@%',
+                'database.financial_close_worker_identity' => 'water_full_close@%',
+                'database.financial_bank_authorizer_identity' => 'water_full_authorizer@%',
+                'database.financial_bank_executor_identity' => 'water_full_bank_executor@%',
+            ];
+            $priorVerifierSettings = [];
+            foreach ($verifierSettings as $key => $value) $priorVerifierSettings[$key] = config($key);
+            config($verifierSettings);
+            try {
+                $issuer = app(\App\Services\RefundSourcePermitIssuer::class);
+                $connection = $issuer->enter();
+                $sourceTicket = DB::transaction(fn () => $issuer->issueLocked($connection, (int) $actor->id, $permitPeriod, $permitPayload));
+                $sourceArgs[0] = $sourceTicket;
+            } finally {
+                config($priorVerifierSettings);
+            }
             foreach (['financial_issue_operation_permit', 'financial_consume_operation_permit'] as $routine) {
                 try {
                     DB::transaction(fn () => $callPermit($routine, $sourceArgs));
