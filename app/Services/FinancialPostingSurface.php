@@ -25,7 +25,6 @@ final class FinancialPostingSurface
         'bank_reconciliation' => [
         ],
         'registry_audit' => [
-            'audit_events',
         ],
     ];
 
