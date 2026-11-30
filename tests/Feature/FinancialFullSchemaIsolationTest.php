@@ -935,6 +935,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             // Test the actual correction procedure, not merely the permit
             // primitive. A valid ticket cannot be applied to altered bytes,
             // and a subsequent source failure must roll back consumption.
+            $sourceAuditBefore = DB::table('audit_events')->where('event', 'financial.completed_cash_refund_source_attested')->orderBy('id')->get()->all();
             $sourcePeriod = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
             $sourceUuid = '19999999-1111-4111-8111-111111111111';
             $sourceEvidence = 'Synthetic signed source permit rollback fixture';
@@ -976,8 +977,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits', [
                     'ticket_hash' => hash('sha256', $rollbackTicket), 'consumed_at' => null,
                 ]);
-                $this->assertDatabaseMissing('audit_events', ['event' => 'financial.completed_cash_refund_source_attested',
-                    'entity_id' => $sourceUuid]);
+                $this->assertEquals($sourceAuditBefore, DB::table('audit_events')->where('event',
+                    'financial.completed_cash_refund_source_attested')->orderBy('id')->get()->all());
             }
             $signedAuditBefore = DB::table('audit_events')->whereIn('event', [
                 'financial.completed_cash_refund_source_attested', 'financial.completed_cash_refund_batch_approved',
