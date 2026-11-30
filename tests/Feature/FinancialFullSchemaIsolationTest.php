@@ -851,12 +851,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     [[$numberColumn => $next, $dateColumn => '2026-10-25'],
                         ['Document requires an open accounting period', 'Financial source period is fenced']],
                 ] as [$invalid, $messages]) {
+                    if ($table === 'payments') {
+                        // The runtime has no INSERT grant; independently prove
+                        // the underlying sequence/period triggers as schema owner.
+                        $db->setDefaultConnection($admin);
+                    }
                     try {
                         DB::table($table)->insert(array_replace($copy, $extra, $invalid));
                         $this->fail('Invalid source document accepted by database: '.$table);
                     } catch (QueryException $error) {
                         $this->assertSame(1644, (int) $error->errorInfo[1]);
                         $this->assertContains($error->errorInfo[2] ?? null, $messages);
+                    } finally {
+                        if ($table === 'payments') $use('runtime');
                     }
                     $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                     $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
@@ -877,8 +884,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $copy = array_replace($copy, $change);
                 try {
                     app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                        function () use ($table, $copy, $change): void {
-                            DB::table($table)->insert($copy);
+                        function (array $context) use ($table, $copy, $change, $postingNow): void {
+                            if ($table === 'payments') {
+                                // A valid source-only CALL must still be rejected
+                                // by the outer gate if its accounting effects are absent.
+                                $statement = DB::connection()->getPdo()->prepare(
+                                    'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 17, '?')).')');
+                                try {
+                                    $statement->execute([$context['period_id'], 'cash', null,
+                                        $copy['subscriber_id'], $copy['meter_id'], $copy['invoice_id'], $copy['user_id'],
+                                        $copy['cash_session_id'], $copy['receipt_number'],
+                                        \App\Support\FinancialAmount::parse($copy['amount'])->minor,
+                                        substr($copy['payment_date'], 0, 10), $copy['payment_method'],
+                                        $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
+                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                                    $this->assertGreaterThan(0, (int) $statement->fetchColumn());
+                                } finally {
+                                    $statement->closeCursor();
+                                }
+                            } else {
+                                DB::table($table)->insert($copy);
+                            }
                             $this->assertDatabaseHas($table, $change);
                         });
                     $this->fail('Unregistered document survived gate commit: '.$table);
