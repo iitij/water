@@ -2027,6 +2027,53 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('transactions', 3);
             $this->assertDatabaseCount('financial_posting_operations', 18);
             $this->assertDatabaseCount('financial_posting_events', 21);
+            // Non-operative proposal and withdrawal must work through the
+            // restricted runtime without moving cash or creating ledger legs.
+            $releaseService = app(\App\Services\HeldCashReleaseProposalService::class);
+            $releaseCreditId = (int) DB::table('treasury_held_cash_credits')->where('operation_uuid',$creditUuid)->sole()->id;
+            $releaseUuid = '10000063-1111-4111-8111-111111111111';
+            $releaseRef = 'QA-HELD-RELEASE-PROPOSAL';
+            $releaseEvidence = 'Synthetic independent release proposal evidence';
+            $releasePeriod = (int) DB::table('financial_periods')->where('month','2026-11')->sole()->id;
+            $this->actingAs(\App\Models\User::query()->findOrFail($actor->id),'sanctum');
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$postingNow,
+                    function () use ($releasePeriod,$actor,$releaseCreditId,$releaseUuid,$toId,$releaseRef,$releaseEvidence,$date): void {
+                        $stmt = DB::connection()->getPdo()->prepare('CALL financial_record_held_cash(?,?,?,?,?,?,?,?,?,?,?,?,?)');
+                        try {
+                            $stmt->execute([$releasePeriod,'release_propose',$actor->id,$releaseCreditId,null,$releaseUuid,
+                                $toId,1,$releaseRef,$releaseEvidence,$date,'2026-11-25 08:30:00',null]);
+                        } finally { $stmt->closeCursor(); }
+                        $this->assertDatabaseHas('held_cash_release_proposals',['operation_uuid'=>$releaseUuid]);
+                    });
+                $this->fail('Untracked held release proposal committed.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_held_release_mismatch',$error->getMessage());
+            }
+            $this->assertDatabaseMissing('held_cash_release_proposals',['operation_uuid'=>$releaseUuid]);
+            $this->assertDatabaseMissing('audit_events',['event'=>'treasury.held_release_proposed','entity_id'=>$releaseUuid]);
+            $releaseProposal = fn () => $releaseService->propose($actor,$toId,$releaseCreditId,1,$releaseUuid,
+                $releaseRef,$releaseEvidence,$postingNow);
+            $this->assertTrue($releaseProposal()['created']);
+            $this->assertFalse($releaseProposal()['created']);
+            $withdrawEvidence = 'Synthetic independent withdrawal of non-operative release';
+            try {
+                $releaseService->withdraw($actor,$toId,$releaseUuid,$withdrawEvidence,$postingNow);
+                $this->fail('Proposer withdrew own release.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_release_withdrawal_identity',$error->getMessage());
+            }
+            $this->actingAs(\App\Models\User::query()->findOrFail($receiver->id),'sanctum');
+            $withdraw = fn () => $releaseService->withdraw($receiver,$toId,$releaseUuid,$withdrawEvidence,$postingNow);
+            $this->assertTrue($withdraw()['created']);
+            $this->assertFalse($withdraw()['created']);
+            $this->assertDatabaseHas('held_cash_release_withdrawals',['proposal_uuid'=>$releaseUuid,'withdrawn_by'=>$receiver->id]);
+            $this->assertDatabaseCount('held_cash_release_journal',0);
+            $this->assertDatabaseCount('held_cash_active_releases',0);
+            $this->assertDatabaseCount('financial_posting_operations',18);
+            $this->assertDatabaseCount('financial_posting_events',21);
+            $this->assertSame(12325,$register->inspect($actor,$toId)['provisional_recorded_balance_minor']);
+            app('auth')->forgetGuards();
             // Exercise restoration using the real credit and allocation rows.
             // A temporary synthetic release anchor is installed by the fixture
             // administrator, then every change is rolled back. This does not
