@@ -69,16 +69,25 @@ final class RefundSourcePermitIssuer
         return spl_object_id($pdo);
     }
 
-    public function issueLocked(int $connection, int $actor, int $period, string $payload): string
+    public function assertLocked(int $connection): void
     {
-        if (DB::transactionLevel() !== 1 || $this->identity() !== $connection || $payload === '') {
+        if (DB::transactionLevel() !== 1 || $this->identity() !== $connection || ! DB::connection()->getPdo()->inTransaction()) {
+            throw new DomainException('refund_source_verifier_context');
+        }
+    }
+
+    public function issueLocked(int $connection, int $actor, int $period, string $payload,
+        string $operation = 'refund_source_attestation'): string
+    {
+        $this->assertLocked($connection);
+        if ($payload === '' || ! in_array($operation, ['refund_source_attestation', 'refund_batch_approval'], true)) {
             throw new DomainException('refund_source_verifier_context');
         }
         $ticket = bin2hex(random_bytes(32));
         try {
             $statement = DB::connection()->getPdo()->prepare('CALL '.FinancialOperationPermit::ISSUE_REFUND_SOURCE.'(?,?,?,?,?)');
             try {
-                $statement->execute([$ticket, 'refund_source_attestation', $actor, $period, hash('sha256', $payload)]);
+                $statement->execute([$ticket, $operation, $actor, $period, hash('sha256', $payload)]);
             } finally {
                 $statement->closeCursor();
             }
