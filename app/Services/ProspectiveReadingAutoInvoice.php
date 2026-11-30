@@ -58,12 +58,23 @@ final class ProspectiveReadingAutoInvoice
         $configured = $this->configured();
         $eligible = $configured && $this->allowed($actor);
         $uuid = Uuid::uuid5(Uuid::NAMESPACE_URL, 'water:reading:auto:'.$reading->id.':'.$reading->sync_uuid)->toString();
-        app(AuditLogger::class)->recordRequired(self::EVENT, [
-            'entity_type' => Reading::class, 'entity_id' => $reading->id, 'actor_user_id' => $actor->id,
-            'after' => ['meter_id' => (int) $reading->meter_id, 'operation_uuid' => $uuid, 'notes' => $notes,
-                'configured' => $configured, 'eligible' => $eligible,
-                'pending' => $eligible ? $this->pending((int) $reading->meter_id) : []],
-        ]);
+        $intent = ['meter_id' => (int) $reading->meter_id, 'operation_uuid' => $uuid, 'notes' => $notes,
+            'configured' => $configured, 'eligible' => $eligible,
+            'pending' => $eligible ? $this->pending((int) $reading->meter_id) : []];
+        if (FinancialCashControlRoutine::enabled()) {
+            $audit = app(FinancialReadingRoutine::class)->captureIntent($reading, $actor, $notes);
+            $actual = $audit->after;
+            ksort($actual);
+            ksort($intent);
+            if ($actual !== $intent || (int) $audit->actor_user_id !== (int) $actor->id) {
+                throw new DomainException('gated_auto_invoice_intent_conflict');
+            }
+        } else {
+            app(AuditLogger::class)->recordRequired(self::EVENT, [
+                'entity_type' => Reading::class, 'entity_id' => $reading->id, 'actor_user_id' => $actor->id,
+                'after' => $intent,
+            ]);
+        }
     }
 
     public function hasIntent(Reading $reading): bool
