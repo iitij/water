@@ -55,7 +55,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -68,6 +68,47 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF BINARY p_kind=BINARY 'close_request' THEN
+                        IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
+                            OR p_destination IS NOT NULL OR p_minor IS NOT NULL
+                            OR NOT COALESCE(BINARY p_method IN (BINARY 'rejected',BINARY 'withdrawn')
+                                AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 2000
+                                AND BINARY p_reason=BINARY 'Completed refund decision'
+                                AND p_day=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR))
+                                AND REGEXP_LIKE(p_reference,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web' FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations o WHERE BINARY o.operation_uuid=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.completed_cash_refund_closed'
+                                AND BINARY a.entity_id=BINARY p_reference FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund decision authority invalid';
+                        END IF;
+                        SELECT JSON_OBJECT('request_id',q.id,'operation_uuid',q.entity_id,'decision',p_method,
+                            'reason',p_evidence,'decided_on',CAST(p_day AS CHAR),'incident_unresolved',JSON_EXTRACT('true','$'))
+                            INTO intent_value FROM audit_events q
+                            JOIN payments p ON p.id=JSON_EXTRACT(q.`after`,'$.payment_id') AND p.deleted_at IS NULL
+                            WHERE q.id=p_payment AND q.event='financial.completed_cash_refund_requested'
+                                AND q.entity_type='completed_cash_refund_request' AND q.source='internal'
+                                AND BINARY q.entity_id=BINARY p_reference
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.operation_uuid'))=BINARY p_reference
+                                AND JSON_EXTRACT(q.`after`,'$.requested_by')=q.actor_user_id
+                                AND ((BINARY p_method=BINARY 'withdrawn' AND q.actor_user_id=p_actor)
+                                    OR (BINARY p_method=BINARY 'rejected' AND q.actor_user_id<>p_actor AND p.user_id<>p_actor
+                                        AND NOT EXISTS (SELECT 1 FROM cash_sessions c WHERE c.id=p.cash_session_id AND c.user_id=p_actor)))
+                                FOR UPDATE;
+                        IF intent_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund decision source invalid';
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.completed_cash_refund_closed','completed_cash_refund_request',p_reference,
+                            intent_value,'internal',p_recorded,p_recorded,p_recorded);
+                        SET doc_value=LAST_INSERT_ID();
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS id;
+                        LEAVE main;
+                    END IF;
                     IF BINARY p_kind=BINARY 'prove_refund' THEN
                         IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
                             OR p_minor IS NOT NULL OR p_method IS NOT NULL OR p_destination IS NULL
@@ -243,6 +284,16 @@ final class FinancialReceiptCorrectionRoutine
         $context = FinancialWriteGate::currentContext();
         $this->call([$context['period_id'], 'prove_refund', $refund->id, $reviewer, $account, null,
             $uuid, null, $context['effective_on'], 'Completed refund proof', $confirmation, now()->utc()->format('Y-m-d H:i:s')]);
+    }
+
+    public function closeCompletedRefund(int $requestId, string $uuid, int $actor, string $decision, string $reason): \App\Models\AuditEvent
+    {
+        $context = FinancialWriteGate::currentContext();
+        return \App\Models\AuditEvent::query()->findOrFail($this->call([
+            $context['period_id'], 'close_request', $requestId, $actor, null, null,
+            $uuid, $decision, $context['effective_on'], 'Completed refund decision', $reason,
+            now()->utc()->format('Y-m-d H:i:s'),
+        ]));
     }
 
     public function requestCompletedRefund(array $intent): \App\Models\AuditEvent
