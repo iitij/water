@@ -118,7 +118,7 @@ final class FinancialWriteGate
     public static function recordHeldReleaseDocument(string $kind, string $uuid, int $accountId): void
     {
         self::currentContext();
-        if (! in_array($kind, ['proposal', 'withdrawal'], true) || $accountId<=0) {
+        if (! in_array($kind, ['proposal', 'withdrawal', 'journal'], true) || $accountId<=0) {
             throw new DomainException('financial_gate_held_release_mismatch');
         }
         if (self::$current['role'] !== 'runtime') return;
@@ -133,7 +133,10 @@ final class FinancialWriteGate
         return [
             'proposal' => DB::table('held_cash_release_proposals')->count(),
             'withdrawal' => DB::table('held_cash_release_withdrawals')->count(),
-            'audit' => DB::table('audit_events')->whereIn('event', ['treasury.held_release_proposed','treasury.held_release_withdrawn'])->count(),
+            'journal' => DB::table('held_cash_release_journal')->count(),
+            'active' => DB::table('held_cash_active_releases')->count(),
+            'audit' => DB::table('audit_events')->whereIn('event', ['treasury.held_release_proposed','treasury.held_release_withdrawn',
+                'treasury.held_release_journal_recorded','treasury.held_release_activated'])->count(),
         ];
     }
 
@@ -141,7 +144,8 @@ final class FinancialWriteGate
     {
         $after = $this->heldReleaseCounts();
         $total = 0;
-        foreach (['proposal','withdrawal'] as $kind) {
+        if ($after['active'] !== $before['active']) throw new DomainException('financial_gate_held_release_mismatch');
+        foreach (['proposal','withdrawal','journal'] as $kind) {
             $writes = self::$current['held_release_documents'][$kind] ?? [];
             if ($after[$kind] !== $before[$kind]+count($writes)) {
                 throw new DomainException('financial_gate_held_release_mismatch');
