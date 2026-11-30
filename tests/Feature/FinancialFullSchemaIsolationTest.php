@@ -384,6 +384,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     foreach (['custody_shortage_recoveries','treasury_cash_counts','treasury_cash_count_reviews','treasury_cash_adjustments'] as $table) {
                         $deny("INSERT INTO {$table} (id) SELECT id FROM {$table} WHERE 1 = 0");
                     }
+                    foreach (['treasury_held_cash_liabilities' => 'id', 'treasury_held_cash_assignments' => 'operation_uuid',
+                        'treasury_held_cash_payout_authorizations' => 'operation_uuid', 'treasury_held_cash_payout_cancellations' => 'operation_uuid',
+                        'treasury_held_cash_payouts' => 'operation_uuid', 'treasury_held_cash_credits' => 'id'] as $table => $column) {
+                        $deny("INSERT INTO {$table} ({$column}) SELECT {$column} FROM {$table} WHERE 1 = 0");
+                    }
                     $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
                     $deny('INSERT INTO payment_refunds (id) SELECT id FROM payment_refunds WHERE 1 = 0');
                     $deny('INSERT INTO payment_account_transfers (id) SELECT id FROM payment_account_transfers WHERE 1 = 0');
@@ -1608,7 +1613,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $base + ['leg' => 'unidentified_liability', 'amount_minor' => -100]];
                         $this->assertTrue(app(\App\Services\FinancialPostingRegistry::class)
                             ->record($context, $forgedAssignmentUuid, $legs, $postingNow));
-                        DB::table('treasury_held_cash_assignments')->insert([
+                        app(\App\Services\FinancialHeldCashRoutine::class)->assign([
                             'operation_uuid' => $forgedAssignmentUuid, 'liability_id' => $lotId,
                             'subscriber_id' => $subscriber->id, 'approved_by' => $collector->id,
                             'amount_minor' => 100, 'effective_on' => $context['effective_on'],
@@ -1690,8 +1695,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $rawAuth['operation_uuid'] = '10000039-1111-4111-8111-111111111111';
             $rawAuth['reference'] = 'QA-UNTRACKED-HELD-AUTH';
             foreach ([
-                fn () => DB::table('treasury_held_cash_payout_authorizations')->insert($rawAuth),
-                fn () => DB::table('treasury_held_cash_payout_cancellations')->insert([
+                fn () => app(\App\Services\FinancialHeldCashRoutine::class)->authorize($rawAuth, $postingNow),
+                fn () => app(\App\Services\FinancialHeldCashRoutine::class)->cancel([
                     'operation_uuid' => $cancelUuid, 'cancelled_by' => $shortCollector->id,
                     'effective_on' => $date, 'evidence' => $cancelEvidence]),
             ] as $rawAuthorityWrite) {

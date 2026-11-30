@@ -80,7 +80,7 @@ jobs:
           test -n "$QA_CONTAINER"
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
           php artisan migrate:fresh --force
-          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install(); app(App\Services\FinancialReceiptLifecycleRoutine::class)->install(); app(App\Services\FinancialInvoiceDocumentRoutine::class)->install(); app(App\Services\FinancialInvoiceProjectionRoutine::class)->install(); app(App\Services\FinancialReadingRoutine::class)->install(); app(App\Services\FinancialReceiptCorrectionRoutine::class)->install(); app(App\Services\FinancialCashSessionRoutine::class)->install(); app(App\Services\FinancialTreasuryCustodyRoutine::class)->install(); app(App\Services\FinancialCashControlRoutine::class)->install();'
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install(); app(App\Services\FinancialReceiptLifecycleRoutine::class)->install(); app(App\Services\FinancialInvoiceDocumentRoutine::class)->install(); app(App\Services\FinancialInvoiceProjectionRoutine::class)->install(); app(App\Services\FinancialReadingRoutine::class)->install(); app(App\Services\FinancialReceiptCorrectionRoutine::class)->install(); app(App\Services\FinancialCashSessionRoutine::class)->install(); app(App\Services\FinancialTreasuryCustodyRoutine::class)->install(); app(App\Services\FinancialCashControlRoutine::class)->install(); app(App\Services\FinancialHeldCashRoutine::class)->install();'
       - name: Provision restricted identities and negative grant fixture
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
@@ -122,12 +122,6 @@ jobs:
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_allocation_snapshot TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.audit_events TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_operation TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.treasury_held_cash_liabilities TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.treasury_held_cash_assignments TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.treasury_held_cash_payout_authorizations TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.treasury_held_cash_payout_cancellations TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.treasury_held_cash_payouts TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.treasury_held_cash_credits TO 'water_full_runtime'@'%';
           GRANT INSERT, UPDATE (status, payment_id, decided_by, decided_at, settlement_method, evidence_reference, bank_clearance_reference, evidence, updated_at) ON water_test.late_receipt_reviews TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.treasury_postings TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_collection_treasury TO 'water_full_runtime'@'%';
@@ -142,6 +136,7 @@ jobs:
           GRANT EXECUTE ON PROCEDURE water_test.financial_transition_cash_session TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_treasury_custody TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_cash_control TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_held_cash TO 'water_full_runtime'@'%';
           GRANT INSERT, UPDATE (status, payment_id, decided_by, decision_evidence, decided_at, updated_at) ON water_test.noncash_collection_claims TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.financial_carry_terms TO 'water_full_review'@'%';
           GRANT INSERT ON water_test.financial_carry_reviews TO 'water_full_review'@'%';

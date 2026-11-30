@@ -1,0 +1,345 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\User;
+use Illuminate\Support\Facades\DB;
+
+/** Candidate MySQL source writer. The outer gate still reconstructs registry,
+ * audit, liquidity and subscriber effects; EXECUTE is not business authority. */
+final class FinancialHeldCashRoutine
+{
+    public const NAME = 'financial_record_held_cash';
+
+    public static function enabled(): bool
+    {
+        return FinancialCashControlRoutine::enabled();
+    }
+
+    public function install(): void
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql') {
+            throw new \LogicException('Held cash routine requires candidate MySQL.');
+        }
+        $sql = <<<'SQL'
+            (IN p_period BIGINT UNSIGNED, IN p_kind VARCHAR(16), IN p_actor BIGINT UNSIGNED,
+             IN p_target BIGINT UNSIGNED, IN p_assignment VARCHAR(36), IN p_uuid VARCHAR(36),
+             IN p_other BIGINT UNSIGNED, IN p_minor BIGINT, IN p_reference VARCHAR(150),
+             IN p_evidence TEXT, IN p_day DATE, IN p_recorded DATETIME, IN p_stamp VARCHAR(27))
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE v_scope VARCHAR(64) DEFAULT NULL;
+                DECLARE v_period BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_lock BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_lot BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_adjustment BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_posting BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_account BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_counter BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_adjuster BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_assigner BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_subscriber BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_total BIGINT DEFAULT NULL;
+                DECLARE v_assigned BIGINT DEFAULT NULL;
+                DECLARE v_source_day DATE DEFAULT NULL;
+                DECLARE v_assignment_day DATE DEFAULT NULL;
+                DECLARE v_hash VARCHAR(64) DEFAULT NULL;
+                DECLARE v_assignment VARCHAR(36) DEFAULT NULL;
+                DECLARE v_executor BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_authorizer BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_auth_amount BIGINT DEFAULT NULL;
+                DECLARE v_auth_day DATE DEFAULT NULL;
+                DECLARE v_auth_stamp VARCHAR(27) DEFAULT NULL;
+                DECLARE v_auth_ref VARCHAR(150) DEFAULT NULL;
+                DECLARE v_paid DECIMAL(65,0) DEFAULT 0;
+                DECLARE v_credit DECIMAL(65,0) DEFAULT 0;
+                DECLARE v_pending DECIMAL(65,0) DEFAULT 0;
+                DECLARE v_used DECIMAL(65,0) DEFAULT 0;
+                DECLARE v_cash DECIMAL(65,0) DEFAULT NULL;
+                DECLARE v_result BIGINT UNSIGNED DEFAULT NULL;
+                SAVEPOINT water_held_cash;
+                ROLLBACK TO SAVEPOINT water_held_cash;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_held_cash;
+                        RELEASE SAVEPOINT water_held_cash;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
+                        AND REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                        AND BINARY p_kind IN (BINARY 'recognize', BINARY 'assign', BINARY 'authorize',
+                            BINARY 'cancel', BINARY 'payout', BINARY 'credit'),0)
+                        OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash request invalid';
+                    END IF;
+                    SELECT scope_key INTO v_scope FROM financial_scopes WHERE scope_key = 'water'
+                        AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
+                        AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
+                    SELECT id INTO v_period FROM financial_periods WHERE id = p_period AND scope_key = 'water'
+                        AND state = 'OPEN' AND start_on = CONCAT(month,'-01')
+                        AND next_on = DATE_ADD(start_on,INTERVAL 1 MONTH)
+                        AND p_day >= start_on AND p_day < next_on
+                        AND NOT EXISTS (SELECT 1 FROM financial_period_closures WHERE period_id = p_period FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM financial_close_commands WHERE period_id = p_period AND action = 'approve' FOR UPDATE)
+                        FOR UPDATE;
+                    SELECT id INTO v_lock FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF v_scope IS NULL OR v_period IS NULL OR v_lock IS NULL THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash period invalid';
+                    END IF;
+                    IF BINARY p_kind = BINARY 'recognize' THEN
+                        IF NOT COALESCE(p_target > 0,0) OR p_actor IS NOT NULL OR p_assignment IS NOT NULL
+                            OR p_other IS NOT NULL OR p_minor IS NOT NULL OR p_reference IS NOT NULL
+                            OR p_evidence IS NOT NULL OR p_stamp IS NOT NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash recognition request invalid';
+                        END IF;
+                        SELECT a.id,t.id,t.amount_minor,e.source_hash INTO v_adjustment,v_posting,v_total,v_hash
+                            FROM treasury_cash_adjustments a JOIN treasury_postings t ON t.treasury_cash_adjustment_id = a.id
+                            JOIN financial_posting_operations o ON BINARY o.operation_uuid = BINARY p_uuid
+                            JOIN financial_posting_events e ON e.operation_uuid = o.operation_uuid
+                            WHERE a.id = p_target AND a.classification = 'unattributed_cash_held'
+                            AND a.amount_minor > 0 AND t.amount_minor = a.amount_minor AND t.kind = 'cash_count_adjustment'
+                            AND t.treasury_account_id = a.treasury_account_id AND t.effective_on = p_day
+                            AND a.adjusted_on = p_day AND o.scope_key = 'water' AND o.period_id = p_period AND o.effective_on = p_day
+                            AND e.scope_key = 'water' AND e.source_type = 'treasury_posting' AND e.leg = 'treasury'
+                            AND BINARY e.source_id = BINARY CAST(t.id AS CHAR) AND e.currency = 'YER'
+                            AND e.amount_minor = t.amount_minor AND REGEXP_LIKE(e.source_hash,'^[0-9a-f]{64}$','c')
+                            AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE x.operation_uuid = o.operation_uuid AND x.id <> e.id)
+                            FOR UPDATE;
+                        IF v_adjustment IS NULL OR EXISTS (SELECT 1 FROM treasury_held_cash_liabilities
+                            WHERE treasury_cash_adjustment_id = p_target OR treasury_posting_id = v_posting
+                            OR BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash recognition source invalid';
+                        END IF;
+                        INSERT INTO treasury_held_cash_liabilities (treasury_cash_adjustment_id,treasury_posting_id,
+                            operation_uuid,amount_minor,source_hash) VALUES (v_adjustment,v_posting,p_uuid,v_total,v_hash);
+                        SET v_result = LAST_INSERT_ID();
+                    ELSE
+                        IF NOT COALESCE(p_actor > 0 AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 4000,0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                                WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                                AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web') THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash actor invalid';
+                        END IF;
+                        IF BINARY p_kind = BINARY 'assign' THEN
+                            SET v_lot = p_target;
+                            IF p_assignment IS NOT NULL OR p_stamp IS NOT NULL OR NOT COALESCE(p_other > 0,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash assignment request invalid';
+                            END IF;
+                        ELSE
+                            IF p_target IS NOT NULL THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash target invalid';
+                            END IF;
+                            IF BINARY p_kind = BINARY 'cancel' OR BINARY p_kind = BINARY 'payout' THEN
+                                SELECT assignment_uuid,executor_id,authorized_by,amount_minor,effective_on,authorized_at_utc,reference
+                                    INTO v_assignment,v_executor,v_authorizer,v_auth_amount,v_auth_day,v_auth_stamp,v_auth_ref
+                                    FROM treasury_held_cash_payout_authorizations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE;
+                                IF v_assignment IS NULL OR EXISTS (SELECT 1 FROM treasury_held_cash_payout_cancellations
+                                    WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM treasury_held_cash_payouts WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE)
+                                    OR NOT EXISTS (SELECT 1 FROM audit_events WHERE event = 'treasury.held_cash_payout_authorized'
+                                        AND entity_type = 'held_cash_payout_authorization' AND BINARY entity_id = BINARY p_uuid
+                                        AND actor_user_id = v_authorizer FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash authorization invalid';
+                                END IF;
+                            ELSE
+                                SET v_assignment = p_assignment;
+                            END IF;
+                            SELECT liability_id,subscriber_id,approved_by,amount_minor,effective_on
+                                INTO v_lot,v_subscriber,v_assigner,v_assigned,v_assignment_day
+                                FROM treasury_held_cash_assignments WHERE BINARY operation_uuid = BINARY v_assignment FOR UPDATE;
+                            IF v_lot IS NULL OR p_day < v_assignment_day THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash assignment missing';
+                            END IF;
+                        END IF;
+                        SELECT l.amount_minor,t.treasury_account_id,t.effective_on,a.approved_by,c.counted_by
+                            INTO v_total,v_account,v_source_day,v_adjuster,v_counter
+                            FROM treasury_held_cash_liabilities l JOIN treasury_cash_adjustments a ON a.id = l.treasury_cash_adjustment_id
+                            JOIN treasury_cash_counts c ON c.id = a.treasury_cash_count_id
+                            JOIN treasury_postings t ON t.id = l.treasury_posting_id AND t.treasury_cash_adjustment_id = a.id
+                            WHERE l.id = v_lot AND a.classification = 'unattributed_cash_held'
+                            AND l.amount_minor = a.amount_minor AND l.amount_minor = t.amount_minor
+                            AND t.kind = 'cash_count_adjustment' AND t.treasury_account_id = a.treasury_account_id FOR UPDATE;
+                        IF NOT COALESCE(v_total > 0 AND p_day >= v_source_day,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash lot invalid';
+                        END IF;
+                        IF BINARY p_kind = BINARY 'cancel' THEN
+                            IF p_assignment IS NOT NULL OR p_other IS NOT NULL OR p_minor IS NOT NULL OR p_reference IS NOT NULL
+                                OR p_stamp IS NOT NULL OR p_actor = v_executor OR p_day < v_auth_day
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash cancellation invalid';
+                            END IF;
+                            INSERT INTO treasury_held_cash_payout_cancellations (operation_uuid,cancelled_by,effective_on,evidence)
+                                VALUES (p_uuid,p_actor,p_day,p_evidence);
+                        ELSE
+                            IF NOT COALESCE(p_minor BETWEEN 1 AND 99999999999999
+                                AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
+                                AND p_actor <> v_counter AND p_actor <> v_adjuster,0)
+                                OR EXISTS (SELECT 1 FROM treasury_held_cash_assignments WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_held_cash_payout_authorizations WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_held_cash_payouts WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_held_cash_credits WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM cash_handovers WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY evidence_reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM cash_session_fundings WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_cash_counts WHERE BINARY reference = BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM payments WHERE BINARY sync_uuid = BINARY p_uuid FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY sync_uuid = BINARY p_uuid FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM noncash_collection_claims WHERE BINARY sync_uuid = BINARY p_uuid FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash document identity invalid';
+                            END IF;
+                            IF BINARY p_kind = BINARY 'assign' THEN
+                                SELECT COALESCE(SUM(amount_minor),0) INTO v_used FROM treasury_held_cash_assignments WHERE liability_id = v_lot FOR UPDATE;
+                                IF p_minor > v_total - v_used
+                                    OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = p_other FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM treasury_held_cash_payout_authorizations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash assignment capacity invalid';
+                                END IF;
+                                INSERT INTO treasury_held_cash_assignments (operation_uuid,liability_id,subscriber_id,approved_by,
+                                    amount_minor,effective_on,reference,evidence) VALUES (p_uuid,v_lot,p_other,p_actor,p_minor,p_day,p_reference,p_evidence);
+                            ELSE
+                                SELECT COALESCE(SUM(amount_minor),0) INTO v_paid FROM treasury_held_cash_payouts
+                                    WHERE BINARY assignment_uuid = BINARY v_assignment FOR UPDATE;
+                                SELECT COALESCE(SUM(amount * 100),0) INTO v_credit FROM treasury_held_cash_credits
+                                    WHERE BINARY assignment_uuid = BINARY v_assignment FOR UPDATE;
+                                SELECT COALESCE(SUM(a.amount_minor),0) INTO v_pending FROM treasury_held_cash_payout_authorizations a
+                                    WHERE BINARY a.assignment_uuid = BINARY v_assignment
+                                    AND NOT EXISTS (SELECT 1 FROM treasury_held_cash_payouts p WHERE p.operation_uuid = a.operation_uuid)
+                                    AND NOT EXISTS (SELECT 1 FROM treasury_held_cash_payout_cancellations c WHERE c.operation_uuid = a.operation_uuid)
+                                    FOR UPDATE;
+                                IF p_actor = v_assigner OR p_minor > v_assigned - v_paid - v_credit
+                                    OR (BINARY p_kind <> BINARY 'payout' AND p_minor > v_assigned - v_paid - v_credit - v_pending) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash discharge capacity invalid';
+                                END IF;
+                                IF BINARY p_kind = BINARY 'authorize' THEN
+                                    IF NOT COALESCE(p_other > 0 AND p_other NOT IN (p_actor,v_assigner,v_counter,v_adjuster)
+                                        AND REGEXP_LIKE(p_stamp,'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{6}Z$','c')
+                                        AND REPLACE(SUBSTRING(p_stamp,1,19),'T',' ') = DATE_FORMAT(p_recorded,'%Y-%m-%d %H:%i:%s'),0)
+                                        OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_other AND disabled_at IS NULL FOR UPDATE)
+                                        OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                                            WHERE m.model_id = p_other AND HEX(m.model_type) = '__USER_TYPE__'
+                                            AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web')
+                                        OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash authorization authority invalid';
+                                    END IF;
+                                    INSERT INTO treasury_held_cash_payout_authorizations (operation_uuid,assignment_uuid,treasury_account_id,
+                                        authorized_by,executor_id,amount_minor,effective_on,reference,evidence,authorized_at_utc)
+                                        VALUES (p_uuid,v_assignment,v_account,p_actor,p_other,p_minor,p_day,p_reference,p_evidence,p_stamp);
+                                ELSEIF BINARY p_kind = BINARY 'payout' THEN
+                                    IF NOT COALESCE(BINARY p_assignment = BINARY v_assignment AND p_actor = v_executor
+                                        AND p_minor = v_auth_amount AND p_day = v_auth_day AND BINARY p_reference <> BINARY v_auth_ref
+                                        AND BINARY p_stamp >= BINARY v_auth_stamp,0) OR p_other IS NOT NULL THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash payout authority invalid';
+                                    END IF;
+                                    SELECT a.opening_minor + COALESCE((SELECT SUM(t.amount_minor) FROM treasury_postings t
+                                        WHERE t.treasury_account_id = a.id),0) INTO v_cash FROM treasury_accounts a
+                                        WHERE a.id = v_account AND a.channel = 'cash' AND a.opening_on <= p_day FOR UPDATE;
+                                    IF NOT COALESCE(v_cash >= p_minor,0) THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash payout liquidity invalid';
+                                    END IF;
+                                    INSERT INTO treasury_held_cash_payouts (operation_uuid,assignment_uuid,approved_by,amount_minor,effective_on,reference,evidence)
+                                        VALUES (p_uuid,v_assignment,p_actor,p_minor,p_day,p_reference,p_evidence);
+                                    INSERT INTO treasury_postings (treasury_account_id,held_cash_payout_uuid,kind,amount_minor,effective_on,
+                                        evidence_reference,posted_by,created_at,updated_at)
+                                        VALUES (v_account,p_uuid,'held_cash_payout',-p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
+                                ELSE
+                                    IF NOT COALESCE(p_other = v_subscriber,0) OR p_stamp IS NOT NULL
+                                        OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE)
+                                        OR EXISTS (SELECT 1 FROM treasury_held_cash_payout_authorizations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash credit identity invalid';
+                                    END IF;
+                                    INSERT INTO treasury_held_cash_credits (operation_uuid,assignment_uuid,subscriber_id,approved_by,amount,
+                                        effective_on,reference,evidence) VALUES (p_uuid,v_assignment,v_subscriber,p_actor,p_minor / 100,p_day,p_reference,p_evidence);
+                                    SET v_result = LAST_INSERT_ID();
+                                END IF;
+                            END IF;
+                        END IF;
+                    END IF;
+                    RELEASE SAVEPOINT water_held_cash;
+                    SELECT v_result AS id;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)), $sql));
+    }
+
+    public function recognize(array $record): int
+    {
+        $id = $this->call('recognize', $record['operation_uuid'], target: $record['treasury_cash_adjustment_id']);
+        return (int) $this->verify('treasury_held_cash_liabilities', $record, $id)->id;
+    }
+
+    public function assign(array $row): void
+    {
+        $this->call('assign', $row['operation_uuid'], $row['approved_by'], $row['liability_id'],
+            other: $row['subscriber_id'], minor: $row['amount_minor'], reference: $row['reference'], evidence: $row['evidence'], date: $row['effective_on']);
+        $this->verify('treasury_held_cash_assignments', $row);
+    }
+
+    public function authorize(array $row, \DateTimeImmutable $now): void
+    {
+        $this->call('authorize', $row['operation_uuid'], $row['authorized_by'], assignment: $row['assignment_uuid'],
+            other: $row['executor_id'], minor: $row['amount_minor'], reference: $row['reference'], evidence: $row['evidence'],
+            date: $row['effective_on'], now: $now, stamp: $row['authorized_at_utc']);
+        $this->verify('treasury_held_cash_payout_authorizations', $row);
+    }
+
+    public function cancel(array $row): void
+    {
+        $this->call('cancel', $row['operation_uuid'], $row['cancelled_by'], evidence: $row['evidence'], date: $row['effective_on']);
+        $this->verify('treasury_held_cash_payout_cancellations', $row);
+    }
+
+    public function payout(array $row, int $account, \DateTimeImmutable $now): void
+    {
+        $this->call('payout', $row['operation_uuid'], $row['approved_by'], assignment: $row['assignment_uuid'],
+            minor: $row['amount_minor'], reference: $row['reference'], evidence: $row['evidence'],
+            date: $row['effective_on'], now: $now, stamp: $now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
+        $this->verify('treasury_held_cash_payouts', $row);
+        $posting = DB::table('treasury_postings')->where('held_cash_payout_uuid', $row['operation_uuid'])->sole();
+        if ((int) $posting->treasury_account_id !== $account || (int) $posting->amount_minor !== -$row['amount_minor']) {
+            throw new \DomainException('held_cash_routine_result_mismatch');
+        }
+    }
+
+    public function credit(array $row, int $minor): object
+    {
+        $id = $this->call('credit', $row['operation_uuid'], $row['approved_by'], assignment: $row['assignment_uuid'],
+            other: $row['subscriber_id'], minor: $minor, reference: $row['reference'], evidence: $row['evidence'], date: $row['effective_on']);
+        return $this->verify('treasury_held_cash_credits', $row, $id);
+    }
+
+    private function call(string $kind, string $uuid, ?int $actor = null, ?int $target = null, ?string $assignment = null,
+        ?int $other = null, ?int $minor = null, ?string $reference = null, ?string $evidence = null,
+        ?string $date = null, ?\DateTimeImmutable $now = null, ?string $stamp = null): ?int
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        if ($date !== null && $date !== $context['effective_on']) throw new \DomainException('held_cash_routine_date_mismatch');
+        $recorded = $now === null ? now()->utc()->format('Y-m-d H:i:s') : $now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,13,'?')).')');
+        try {
+            $statement->execute([$context['period_id'],$kind,$actor,$target,$assignment,$uuid,$other,$minor,
+                $reference,$evidence,$context['effective_on'],$recorded,$stamp]);
+            $row = $statement->fetch(\PDO::FETCH_ASSOC);
+            if (! $row) throw new \DomainException('held_cash_routine_result_missing');
+            return $row['id'] === null ? null : (int) $row['id'];
+        } finally {
+            $statement->closeCursor();
+        }
+    }
+
+    private function verify(string $table, array $record, ?int $id = null): object
+    {
+        $row = DB::table($table)->where('operation_uuid',$record['operation_uuid'])->lockForUpdate()->sole();
+        if ($id !== null && (int) $row->id !== $id) throw new \DomainException('held_cash_routine_result_mismatch');
+        foreach ($record as $key => $value) {
+            if ((string) $row->$key !== (string) $value) throw new \DomainException('held_cash_routine_result_mismatch');
+        }
+        return $row;
+    }
+}

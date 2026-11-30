@@ -66,7 +66,9 @@ final class TreasuryHeldCashLiabilityService
             ->lockForUpdate()->first();
         if ($created) {
             $this->need($row === null, 'held_cash_recognition_conflict');
-            return (int) DB::table('treasury_held_cash_liabilities')->insertGetId($record);
+            return FinancialHeldCashRoutine::enabled()
+                ? app(FinancialHeldCashRoutine::class)->recognize($record)
+                : (int) DB::table('treasury_held_cash_liabilities')->insertGetId($record);
         }
         $this->need($row !== null, 'held_cash_legacy_recognition_required');
         foreach ($record as $key => $value) {
@@ -121,7 +123,8 @@ final class TreasuryHeldCashLiabilityService
                     && ! DB::table('treasury_held_cash_payout_authorizations')->where('operation_uuid', $uuid)->exists(),
                     'held_cash_assignment_conflict');
                 $this->need($this->registry->record($context, $uuid, $legs, $now), 'held_cash_assignment_conflict');
-                DB::table('treasury_held_cash_assignments')->insert($row);
+                if (FinancialHeldCashRoutine::enabled()) app(FinancialHeldCashRoutine::class)->assign($row);
+                else DB::table('treasury_held_cash_assignments')->insert($row);
                 return $this->inspectLocked($lot) + ['created' => true];
             });
     }
@@ -185,7 +188,8 @@ final class TreasuryHeldCashLiabilityService
                 $this->assertUnusedReference($reference, 'held_cash_authorization_conflict');
                 $this->assertPayoutCash((int) $original->treasury_account_id, $minor, $date);
                 $row['authorized_at_utc'] = $now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-                DB::table('treasury_held_cash_payout_authorizations')->insert($row);
+                if (FinancialHeldCashRoutine::enabled()) app(FinancialHeldCashRoutine::class)->authorize($row, $now);
+                else DB::table('treasury_held_cash_payout_authorizations')->insert($row);
                 $this->treasury->requiredAudit('treasury.held_cash_payout_authorized', ['entity_type' => 'held_cash_payout_authorization',
                     'entity_id' => $uuid, 'actor_user_id' => $authorizer->id, 'after' => $row]);
                 FinancialWriteGate::recordHeldAuthorityWrite($context, 'authorization', $uuid);
@@ -223,7 +227,8 @@ final class TreasuryHeldCashLiabilityService
                 }
                 $this->need(! DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->exists(),
                     'held_cash_authorization_conflict');
-                DB::table('treasury_held_cash_payout_cancellations')->insert($row);
+                if (FinancialHeldCashRoutine::enabled()) app(FinancialHeldCashRoutine::class)->cancel($row);
+                else DB::table('treasury_held_cash_payout_cancellations')->insert($row);
                 $this->treasury->requiredAudit('treasury.held_cash_payout_cancelled', ['entity_type' => 'held_cash_payout_authorization',
                     'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
                 FinancialWriteGate::recordHeldAuthorityWrite($context, 'cancellation', $uuid);
@@ -372,12 +377,16 @@ final class TreasuryHeldCashLiabilityService
                 $accountId = (int) $original->treasury_account_id;
                 $this->assertPayoutCash($accountId, $minor, $date);
                 $this->need($this->registry->record($context, $uuid, $legs, $now), 'held_cash_payout_conflict');
-                DB::table('treasury_held_cash_payouts')->insert($row);
-                DB::table('treasury_postings')->insert([
-                    'treasury_account_id' => $accountId, 'held_cash_payout_uuid' => $uuid, 'kind' => 'held_cash_payout',
-                    'amount_minor' => SignedMinor::negate($minor), 'effective_on' => $date, 'evidence_reference' => $reference,
-                    'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-                ]);
+                if (FinancialHeldCashRoutine::enabled()) {
+                    app(FinancialHeldCashRoutine::class)->payout($row, $accountId, $now);
+                } else {
+                    DB::table('treasury_held_cash_payouts')->insert($row);
+                    DB::table('treasury_postings')->insert([
+                        'treasury_account_id' => $accountId, 'held_cash_payout_uuid' => $uuid, 'kind' => 'held_cash_payout',
+                        'amount_minor' => SignedMinor::negate($minor), 'effective_on' => $date, 'evidence_reference' => $reference,
+                        'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                    ]);
+                }
                 $this->treasury->requiredAudit('treasury.held_cash_paid', ['entity_type' => 'held_cash_payout',
                     'entity_id' => $uuid, 'actor_user_id' => $actor->id, 'after' => $row]);
                 return array_replace($this->inspectLocked($lot), ['created' => true,
@@ -446,7 +455,15 @@ final class TreasuryHeldCashLiabilityService
                 $this->need($this->issuingCredit === null, 'held_cash_credit_mutation_scope');
                 $this->issuingCredit = $doc;
                 try {
-                    $this->need($doc->save(['financial_held_credit_writer' => $this]), 'held_cash_credit_document_not_persisted');
+                    if (FinancialHeldCashRoutine::enabled()) {
+                        $this->need($this->allowsCreditCreation($doc), 'held_cash_credit_document_writer_required');
+                        $persisted = app(FinancialHeldCashRoutine::class)->credit($record, $minor);
+                        $doc->setRawAttributes((array) $persisted, true);
+                        $doc->exists = true;
+                        $doc->wasRecentlyCreated = true;
+                    } else {
+                        $this->need($doc->save(['financial_held_credit_writer' => $this]), 'held_cash_credit_document_not_persisted');
+                    }
                     $ledger->recordTransaction($subscriber, 'held_cash_credit', $record['amount'],
                         'تسوية فائض نقدي محتجز لصالح المشترك', $doc, heldCreditWriter: $this);
                 } finally {

@@ -21,12 +21,6 @@ final class FinancialPostingSurface
         'cash_count_adjustments' => [
         ],
         'held_cash' => [
-            'treasury_held_cash_liabilities',
-            'treasury_held_cash_assignments',
-            'treasury_held_cash_payout_authorizations',
-            'treasury_held_cash_payout_cancellations',
-            'treasury_held_cash_payouts',
-            'treasury_held_cash_credits',
         ],
         'collection_settlements' => [
             'late_receipt_reviews',
