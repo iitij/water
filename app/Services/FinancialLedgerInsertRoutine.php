@@ -57,6 +57,17 @@ final class FinancialLedgerInsertRoutine
                 DECLARE source_amount DECIMAL(65,2) DEFAULT NULL;
                 DECLARE source_class VARCHAR(255) DEFAULT NULL;
                 DECLARE existing_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE ledger_id_value BIGINT UNSIGNED;
+                DECLARE refund_actor BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE refund_balance DECIMAL(65,0);
+                DECLARE refund_payload JSON DEFAULT NULL;
+                SAVEPOINT water_ledger_append;
+                BEGIN
+                DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                    ROLLBACK TO SAVEPOINT water_ledger_append;
+                    RELEASE SAVEPOINT water_ledger_append;
+                    RESIGNAL;
+                END;
                 SELECT scope_key INTO active_scope FROM financial_scopes WHERE scope_key = 'water'
                     AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
                     AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
@@ -83,6 +94,18 @@ final class FinancialLedgerInsertRoutine
                 IF existing_id IS NOT NULL THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append source missing or already posted';
                 END IF;
+                IF BINARY p_type=BINARY 'payment_refund' THEN
+                    SELECT recorded_by,JSON_OBJECT('payment_id',payment_id,'amount',CAST(amount AS CHAR),
+                        'reference',disbursement_reference,'method',method,'disbursed_on',CAST(disbursed_on AS CHAR),
+                        'reason',reason,'evidence',evidence)
+                        INTO refund_actor,refund_payload FROM payment_refunds WHERE id=p_source FOR UPDATE;
+                    SELECT COALESCE(SUM(amount*100),0) INTO refund_balance FROM transactions
+                        WHERE subscriber_id=source_owner AND deleted_at IS NULL FOR UPDATE;
+                    IF refund_actor IS NULL OR refund_payload IS NULL OR source_amount>=0
+                        OR refund_balance+source_amount*100<0 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Refund ledger audit source invalid';
+                    END IF;
+                END IF;
                 INSERT INTO transactions (subscriber_id, meter_id, retired_meter_id, retired_meter_code,
                     type, amount, description, reference_id, reference_type, created_at, updated_at)
                     VALUES (source_owner, source_meter, source_retired_meter, source_retired_code,
@@ -90,7 +113,18 @@ final class FinancialLedgerInsertRoutine
                 IF ROW_COUNT() <> 1 THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Ledger append did not insert exactly one row';
                 END IF;
-                SELECT LAST_INSERT_ID() AS ledger_id;
+                SET ledger_id_value=LAST_INSERT_ID();
+                IF BINARY p_type=BINARY 'payment_refund' THEN
+                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                    VALUES (refund_actor,'payment.refunded',source_class,CAST(p_source AS CHAR),
+                        JSON_OBJECT('balance_minor',CAST(refund_balance AS SIGNED)),
+                        JSON_SET(refund_payload,'$.balance_minor',CAST(refund_balance+source_amount*100 AS SIGNED),
+                            '$.transaction_id',ledger_id_value,'$.cash_movement',JSON_EXTRACT('true','$')),
+                        'internal',p_recorded_at,p_recorded_at,p_recorded_at);
+                END IF;
+                RELEASE SAVEPOINT water_ledger_append;
+                SELECT ledger_id_value AS ledger_id;
+                END;
             END");
     }
 

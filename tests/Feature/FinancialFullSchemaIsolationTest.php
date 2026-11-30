@@ -3408,7 +3408,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         array_column($collectionBankProofs, 'audit_event'));
                     $cashEvidence = $januaryReport['cash_period_evidence'];
                     $this->assertTrue($cashEvidence['all_accounts_matched'], json_encode($cashEvidence));
-                    foreach (['treasury.opened','treasury.transfer_dispatched','treasury.transfer_received','treasury.posted'] as $atomicEvent) {
+                    foreach (['treasury.opened','treasury.transfer_dispatched','treasury.transfer_received','treasury.posted','payment.refunded'] as $atomicEvent) {
                         $atomicAudits = \App\Models\AuditEvent::query()->where('event', $atomicEvent)->get();
                         $this->assertNotEmpty($atomicAudits);
                         $this->assertTrue($atomicAudits->every(fn ($audit) => $audit->source === 'internal'));

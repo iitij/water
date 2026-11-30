@@ -149,15 +149,17 @@ final class PaymentRefundService
             if ($after !== FinancialAmount::add($before, -$requested) || $after < 0 || $openInvoices()) {
                 throw ValidationException::withMessages(['amount' => 'الاسترداد سيؤثر على تسوية الفواتير؛ العملية مرفوضة.']);
             }
-            app(AuditLogger::class)->recordRequired('payment.refunded', [
-                'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
-                'before' => ['balance_minor' => $before],
-                'after' => ['balance_minor' => $after, 'payment_id' => $payment->id,
-                    'transaction_id' => $movement->id, 'amount' => $refund->amount,
-                    'reference' => $reference, 'method' => $method, 'disbursed_on' => $date,
-                    'reason' => $reason, 'evidence' => $evidence, 'cash_movement' => true],
-                'actor_user_id' => $actor->id,
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('payment.refunded', [
+                    'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
+                    'before' => ['balance_minor' => $before],
+                    'after' => ['balance_minor' => $after, 'payment_id' => $payment->id,
+                        'transaction_id' => $movement->id, 'amount' => $refund->amount,
+                        'reference' => $reference, 'method' => $method, 'disbursed_on' => $date,
+                        'reason' => $reason, 'evidence' => $evidence, 'cash_movement' => true],
+                    'actor_user_id' => $actor->id,
+                ]);
+            }
             return $refund;
         }, 3);
     }
