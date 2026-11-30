@@ -850,6 +850,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $deny('INSERT INTO audit_events (event,occurred_at) VALUES (\'qa.general_activity\',CURRENT_TIMESTAMP)');
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
+            $signedAuditBefore = DB::table('audit_events')->whereIn('event', [
+                'financial.completed_cash_refund_source_attested', 'financial.completed_cash_refund_batch_approved',
+            ])->orderBy('id')->get()->all();
+            foreach (['attest_source', 'approve_batch'] as $signedAction) {
+                $periodId = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+                try {
+                    DB::transaction(fn () => DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',
+                        [$periodId, $signedAction, $receiptId, $actor->id, null, null, 'signed settlement', null,
+                            '2026-11-25', '{}', 'Synthetic untrusted signature evidence', '2026-11-25 08:30:00']));
+                    $this->fail('Unverified signed refund routine was accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame('Independent signed refund verification required', $error->errorInfo[2]);
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertEquals($signedAuditBefore, DB::table('audit_events')->whereIn('event', [
+                    'financial.completed_cash_refund_source_attested', 'financial.completed_cash_refund_batch_approved',
+                ])->orderBy('id')->get()->all());
+            }
             $ledgerBefore = DB::table('transactions')->orderBy('id')->get()->all();
             $periodForAppend = DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
             $this->assertSame(0, DB::transactionLevel());
