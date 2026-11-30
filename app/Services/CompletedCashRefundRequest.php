@@ -1445,9 +1445,18 @@ final class CompletedCashRefundRequest
                     }
                     return $this->documentResult($row, false, false);
                 }
-                $row = $this->recordDocument(self::DOCUMENT_RECORDED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $row = app(FinancialReceiptCorrectionRoutine::class)->refundDocument(
+                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes);
+                    if ($this->proposalHash($row->after) !== $this->proposalHash($proof)) {
+                        throw new DomainException('completed_refund_document_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($row);
+                } else {
+                    $row = $this->recordDocument(self::DOCUMENT_RECORDED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 return $this->documentResult($row, true, false);
             });
     }
@@ -1497,9 +1506,18 @@ final class CompletedCashRefundRequest
                     }
                     return $this->documentResult($document, false, true);
                 }
-                $this->recordDocument(self::DOCUMENT_REVIEWED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $review = app(FinancialReceiptCorrectionRoutine::class)->refundDocument(
+                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes, $document, $confirmation);
+                    if ($this->proposalHash($review->after) !== $this->proposalHash($proof)) {
+                        throw new DomainException('completed_refund_document_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($review);
+                } else {
+                    $this->recordDocument(self::DOCUMENT_REVIEWED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 return $this->documentResult($document, true, true);
             });
     }
