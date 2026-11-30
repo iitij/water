@@ -932,6 +932,53 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $deny('INSERT INTO audit_events (event,occurred_at) VALUES (\'qa.general_activity\',CURRENT_TIMESTAMP)');
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
+            // Test the actual correction procedure, not merely the permit
+            // primitive. A valid ticket cannot be applied to altered bytes,
+            // and a subsequent source failure must roll back consumption.
+            $sourcePeriod = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+            $sourceUuid = '19999999-1111-4111-8111-111111111111';
+            $sourceEvidence = 'Synthetic signed source permit rollback fixture';
+            $sourcePayload = json_encode([900000001, 900000002, 20, $sourceUuid, 'QA-PERMIT-DOC',
+                '2026-11-25', '{}', $sourceEvidence], JSON_THROW_ON_ERROR);
+            $rollbackTicket = bin2hex(random_bytes(32));
+            try {
+                $db->setDefaultConnection('full_refund_verifier');
+                DB::transaction(fn () => $callPermit('financial_issue_refund_source_permit',
+                    [$rollbackTicket, 'refund_source_attestation', (int) $actor->id, $sourcePeriod, hash('sha256', $sourcePayload)]));
+            } finally {
+                $db->setDefaultConnection('full_runtime');
+                $db->purge('full_refund_verifier');
+            }
+            $attemptSource = function (string $ticket, string $payload, string $evidence) use ($sourcePeriod, $actor, $sourceUuid): void {
+                DB::transaction(fn () => DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)', [
+                    $sourcePeriod, 'attest_source', 900000001, $actor->id, 900000002, 20, $sourceUuid, 'QA-PERMIT-DOC',
+                    '2026-11-25', json_encode(['permit' => $ticket, 'payload' => $payload], JSON_THROW_ON_ERROR),
+                    $evidence, '2026-11-25 08:30:00',
+                ]));
+            };
+            $modifiedPayload = json_encode([900000001, 900000002, 20, $sourceUuid, 'QA-PERMIT-DOC',
+                '2026-11-25', '{}', $sourceEvidence.' changed'], JSON_THROW_ON_ERROR);
+            foreach ([
+                [str_repeat('f', 64), $sourcePayload, $sourceEvidence, 'Financial permit missing, expired, used or mismatched'],
+                [$rollbackTicket, $sourcePayload, $sourceEvidence.' changed', 'Signed refund permit payload mismatch'],
+                [$rollbackTicket, $modifiedPayload, $sourceEvidence.' changed', 'Financial permit missing, expired, used or mismatched'],
+                [$rollbackTicket, $sourcePayload, $sourceEvidence, 'Refund document authority invalid'],
+                [$rollbackTicket, $sourcePayload, $sourceEvidence, 'Refund document authority invalid'],
+            ] as [$ticketAttempt, $payloadAttempt, $evidenceAttempt, $expectedError]) {
+                try {
+                    $attemptSource($ticketAttempt, $payloadAttempt, $evidenceAttempt);
+                    $this->fail('Invalid source attestation committed.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame($expectedError, $error->errorInfo[2]);
+                }
+                $this->assertSame(0, DB::transactionLevel());
+                $this->assertDatabaseHas('financial_operation_permits', [
+                    'ticket_hash' => hash('sha256', $rollbackTicket), 'consumed_at' => null,
+                ]);
+                $this->assertDatabaseMissing('audit_events', ['event' => 'financial.completed_cash_refund_source_attested',
+                    'entity_id' => $sourceUuid]);
+            }
             $signedAuditBefore = DB::table('audit_events')->whereIn('event', [
                 'financial.completed_cash_refund_source_attested', 'financial.completed_cash_refund_batch_approved',
             ])->orderBy('id')->get()->all();
