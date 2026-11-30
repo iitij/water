@@ -120,7 +120,6 @@ jobs:
           GRANT EXECUTE ON PROCEDURE water_test.financial_refresh_meter_balance TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_source_ledger TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_allocation_snapshot TO 'water_full_runtime'@'%';
-          GRANT INSERT ON water_test.audit_events TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_operation TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_collection_treasury TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_issue_receipt_document TO 'water_full_runtime'@'%';
