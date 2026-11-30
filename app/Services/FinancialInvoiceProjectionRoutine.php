@@ -115,18 +115,18 @@ final class FinancialInvoiceProjectionRoutine
                                 AND HEX(t.reference_type)='__INVOICE_TYPE__' AND t.type='invoice'
                                 AND t.subscriber_id=i.subscriber_id AND t.meter_id=i.meter_id
                                 AND t.amount=-i.total_amount AND t.deleted_at IS NULL
-                            JOIN financial_posting_operations o ON o.operation_uuid=uuid_value AND o.scope_key='water'
+                            JOIN financial_posting_operations o ON BINARY o.operation_uuid=BINARY uuid_value AND o.scope_key='water'
                                 AND o.period_id=p_period AND o.effective_on=i.bill_date
-                            JOIN financial_posting_events e ON e.operation_uuid=o.operation_uuid
+                            JOIN financial_posting_events e ON BINARY e.operation_uuid=BINARY o.operation_uuid
                                 AND e.scope_key='water' AND e.source_type='ledger_transaction' AND e.leg='subscriber'
-                                AND e.source_id=CAST(t.id AS CHAR) AND e.amount_minor=-i.total_amount*100
+                                AND BINARY e.source_id=BINARY CAST(t.id AS CHAR) AND e.amount_minor=-i.total_amount*100
                             WHERE i.id=p_id AND i.bill_date=p_day AND i.invoice_type='meter'
                                 AND EXISTS (SELECT 1 FROM readings r WHERE r.invoice_id=i.id AND r.meter_id=i.meter_id
                                     AND r.is_invoiced=1 AND r.deleted_at IS NULL FOR UPDATE)
                                 AND NOT EXISTS (SELECT 1 FROM financial_posting_events x
-                                    WHERE x.operation_uuid=o.operation_uuid AND x.id<>e.id)
+                                    WHERE BINARY x.operation_uuid=BINARY o.operation_uuid AND x.id<>e.id)
                                 AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.invoice_issued'
-                                    AND a.entity_id=CAST(i.id AS CHAR) AND HEX(a.entity_type)='__INVOICE_TYPE__') FOR UPDATE;
+                                    AND BINARY a.entity_id=BINARY CAST(i.id AS CHAR) AND HEX(a.entity_type)='__INVOICE_TYPE__') FOR UPDATE;
                         IF proof_value IS NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issue proof source invalid';
                         END IF;
