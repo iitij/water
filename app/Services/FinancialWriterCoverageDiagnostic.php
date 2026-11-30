@@ -102,9 +102,21 @@ final class FinancialWriterCoverageDiagnostic
             'runtime_posting_manifest_accepted' => ($grantReport['posting_manifest_accepted'] ?? false) === true,
             'runtime_posting_manifest_issues' => $grantReport['posting_manifest_issues'] ?? ['runtime_manifest_unobserved'],
             'runtime_direct_dml_surface' => $surface,
-            // Table-level INSERT/UPDATE rights are still needed by the current
-            // PHP posting worker. A valid grant manifest and a verified gate
-            // do not prove provenance of SQL executed outside that worker.
+            // Absence of direct financial DML is not proof of exclusive
+            // routine execution or that every supported workflow can complete.
+            'known_operational_gaps' => [
+                'held_cash_release' => [
+                    'status' => 'restricted_writer_not_implemented',
+                    'services' => ['HeldCashReleaseProposalService', 'HeldCashShadowReinstatement'],
+                    'direct_write_tables' => ['held_cash_release_proposals', 'held_cash_release_withdrawals',
+                        'held_cash_release_journal', 'held_cash_active_releases', 'held_cash_shadow_reinstatements', 'audit_events'],
+                    'blocks' => ['active_held_release', 'completed_cash_refund'],
+                ],
+                'signed_cash_refund' => [
+                    'status' => 'successful_restricted_end_to_end_execution_unverified',
+                    'requires' => ['active_held_release', 'independent_verifier_transport', 'signed_source_and_batch_success'],
+                ],
+            ],
             'raw_sql_exclusivity_verified' => false,
             'raw_sql_exclusivity_blocker' => $exclusivityBlocker,
             'exclusive_entrypoints_verified' => false, 'runtime_privileges_verified' => false,
