@@ -48,6 +48,7 @@ final class FinancialCollectionTreasuryRoutine
                 DECLARE match_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE opening_value DATE;
                 DECLARE ledger_count BIGINT;
+                DECLARE decision_payload JSON;
                 SAVEPOINT water_collection_treasury;
                 ROLLBACK TO SAVEPOINT water_collection_treasury;
                 BEGIN
@@ -169,13 +170,13 @@ final class FinancialCollectionTreasuryRoutine
                                 'posting_id',posting_value,'match_id',match_value,'subscriber_posting_created',JSON_EXTRACT('false','$')),
                             'internal',p_recorded,p_recorded,p_recorded);
                         IF claim_value IS NOT NULL THEN
-                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
-                            SELECT p_actor,'noncash_claim.cleared','noncash_collection_claim',CAST(c.id AS CHAR),
-                                JSON_OBJECT('status',c.status,'payment_id',c.payment_id,'decided_by',c.decided_by,
+                            SELECT JSON_OBJECT('status',c.status,'payment_id',c.payment_id,'decided_by',c.decided_by,
                                     'decision_evidence',c.decision_evidence,'decided_at',CAST(c.decided_at AS CHAR),
-                                    'updated_at',CAST(c.updated_at AS CHAR),'bank_collection_id',document_value),
-                                'internal',p_recorded,p_recorded,p_recorded
-                            FROM noncash_collection_claims c WHERE c.id = claim_value;
+                                    'updated_at',CAST(c.updated_at AS CHAR),'bank_collection_id',document_value)
+                                INTO decision_payload FROM noncash_collection_claims c WHERE c.id = claim_value FOR UPDATE;
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'noncash_claim.cleared','noncash_collection_claim',CAST(claim_value AS CHAR),
+                                decision_payload,'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
                     ELSE
                         SELECT id, opening_on INTO account_value, opening_value FROM treasury_accounts
