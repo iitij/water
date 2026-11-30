@@ -118,7 +118,7 @@ final class FinancialWriteGate
     public static function recordHeldReleaseDocument(string $kind, string $uuid, int $accountId): void
     {
         self::currentContext();
-        if (! in_array($kind, ['proposal', 'withdrawal', 'journal'], true) || $accountId<=0) {
+        if (! in_array($kind, ['proposal', 'withdrawal', 'journal', 'active'], true) || $accountId<=0) {
             throw new DomainException('financial_gate_held_release_mismatch');
         }
         if (self::$current['role'] !== 'runtime') return;
@@ -144,10 +144,11 @@ final class FinancialWriteGate
     {
         $after = $this->heldReleaseCounts();
         $total = 0;
-        if ($after['active'] !== $before['active']) throw new DomainException('financial_gate_held_release_mismatch');
+        $active = self::$current['held_release_documents']['active'] ?? [];
+        if ($after['active'] !== $before['active']+count($active)) throw new DomainException('financial_gate_held_release_mismatch');
         foreach (['proposal','withdrawal','journal'] as $kind) {
             $writes = self::$current['held_release_documents'][$kind] ?? [];
-            if ($after[$kind] !== $before[$kind]+count($writes)) {
+            if ($after[$kind] !== $before[$kind]+count($writes)+($kind === 'journal' ? count($active) : 0)) {
                 throw new DomainException('financial_gate_held_release_mismatch');
             }
             $total += count($writes);
@@ -155,7 +156,10 @@ final class FinancialWriteGate
                 app(HeldCashReleaseProposalService::class)->verifyNewReleaseDocumentLocked($kind, $uuid, $accountId);
             }
         }
-        if ($after['audit'] !== $before['audit']+$total) throw new DomainException('financial_gate_held_release_mismatch');
+        foreach ($active as $uuid => $accountId) {
+            app(HeldCashReleaseProposalService::class)->verifyNewReleaseDocumentLocked('active', $uuid, $accountId);
+        }
+        if ($after['audit'] !== $before['audit']+$total+2*count($active)) throw new DomainException('financial_gate_held_release_mismatch');
     }
 
     /** Cash observations and their decisions are evidence, not postings. */
@@ -1389,6 +1393,12 @@ final class FinancialWriteGate
      * This check does not certify entry-point exclusivity or raw SQL provenance. */
     private function requireWriterIdentity(): string
     {
+        if (config('database.financial_refund_verifier_worker') === true) {
+            $issuer = app(RefundSourcePermitIssuer::class);
+            if (DB::transactionLevel() === 0) $issuer->enter();
+            else $issuer->assertLocked(spl_object_id(DB::connection()->getPdo()));
+            return 'verifier';
+        }
         $review = config('database.financial_review_worker') === true;
         if (config('database.financial_front_read_worker') === true
             || ($review && config('database.financial_http_write_worker') === true)) {
