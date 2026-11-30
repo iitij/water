@@ -34,8 +34,8 @@ final class FinancialTreasuryCustodyRoutine
                 DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE issuance_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE doc_id BIGINT UNSIGNED;
-                DECLARE first_value BIGINT UNSIGNED DEFAULT NULL;
-                DECLARE second_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE custody_first_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE custody_second_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE from_value BIGINT UNSIGNED;
                 DECLARE to_value BIGINT UNSIGNED;
                 DECLARE actor_value BIGINT UNSIGNED;
@@ -106,11 +106,11 @@ final class FinancialTreasuryCustodyRoutine
                             IF NOT COALESCE(p_first > 0 AND p_second > 0 AND p_first <> p_second,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury transfer accounts invalid';
                             END IF;
-                            SELECT id INTO first_value FROM treasury_accounts WHERE id = LEAST(p_first,p_second)
+                            SELECT id INTO custody_first_id FROM treasury_accounts WHERE id = LEAST(p_first,p_second)
                                 AND opening_on <= p_day FOR UPDATE;
-                            SELECT id INTO second_value FROM treasury_accounts WHERE id = GREATEST(p_first,p_second)
+                            SELECT id INTO custody_second_id FROM treasury_accounts WHERE id = GREATEST(p_first,p_second)
                                 AND opening_on <= p_day FOR UPDATE;
-                            IF first_value IS NULL OR second_value IS NULL THEN
+                            IF custody_first_id IS NULL OR custody_second_id IS NULL THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury transfer accounts invalid';
                             END IF;
                             INSERT INTO treasury_transfers (from_account_id,to_account_id,amount_minor,reference,
@@ -122,9 +122,9 @@ final class FinancialTreasuryCustodyRoutine
                             VALUES (p_first,doc_id,'internal_transfer_out',-p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
                         ELSEIF BINARY p_kind = BINARY 'receive' THEN
                             SELECT id,from_account_id,to_account_id,dispatched_by,dispatched_on,amount_minor,reference
-                                INTO first_value,from_value,to_value,actor_value,date_value,amount_value,reference_value
+                                INTO custody_first_id,from_value,to_value,actor_value,date_value,amount_value,reference_value
                                 FROM treasury_transfers WHERE id = p_first FOR UPDATE;
-                            IF first_value IS NULL OR p_second IS NOT NULL OR actor_value = p_actor OR p_day < date_value
+                            IF custody_first_id IS NULL OR p_second IS NOT NULL OR actor_value = p_actor OR p_day < date_value
                                 OR p_minor <> amount_value OR EXISTS (SELECT 1 FROM treasury_transfer_receipts
                                     WHERE treasury_transfer_id = p_first FOR UPDATE)
                                 OR NOT EXISTS (SELECT 1 FROM treasury_accounts WHERE id = to_value AND opening_on <= p_day FOR UPDATE)
@@ -146,11 +146,11 @@ final class FinancialTreasuryCustodyRoutine
                             VALUES (to_value,doc_id,'internal_transfer_in',p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
                         ELSE
                             SELECT id,user_id,DATE(closed_at),counted_amount,expected_amount,variance_amount
-                                INTO first_value,actor_value,date_value,counted_value,expected_value,variance_value
+                                INTO custody_first_id,actor_value,date_value,counted_value,expected_value,variance_value
                                 FROM cash_sessions WHERE id = p_first AND state = 'approved' AND settlement_basis = 'physical_cash'
                                 AND closed_at IS NOT NULL AND approved_at IS NOT NULL AND approved_by <> user_id FOR UPDATE;
                             SELECT COALESCE(SUM(amount * 100),0) INTO prior_value FROM cash_handovers WHERE cash_session_id = p_first FOR UPDATE;
-                            IF first_value IS NULL OR p_second IS NOT NULL OR actor_value = p_actor OR p_day < date_value
+                            IF custody_first_id IS NULL OR p_second IS NOT NULL OR actor_value = p_actor OR p_day < date_value
                                 OR NOT COALESCE(counted_value >= 0 AND expected_value >= 0
                                     AND variance_value = counted_value - expected_value AND prior_value >= 0
                                     AND p_minor <= counted_value * 100 - prior_value,0)
