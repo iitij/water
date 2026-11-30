@@ -170,7 +170,7 @@ final class FinancialCollectionTreasuryRoutine
                                 AND DATE(DATE_ADD(c.closed_at, INTERVAL 3 HOUR)) <= p_date
                                 AND v.subscriber_id = subscriber_value AND v.invoice_id <=> invoice_value
                                 AND BINARY v.sync_uuid = BINARY sync_value AND v.amount * 100 = minor_value
-                                AND v.payment_date = p_date AND v.reference_number <=> instrument_value FOR UPDATE)
+                                AND v.payment_date = p_date AND (BINARY v.reference_number <=> BINARY instrument_value) FOR UPDATE)
                             OR EXISTS (SELECT 1 FROM treasury_late_cash_receipts WHERE late_receipt_review_id = review_value FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection treasury cash decision invalid';
                         END IF;
