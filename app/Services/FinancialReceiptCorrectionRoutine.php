@@ -50,6 +50,14 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE document_bytes TEXT;
                 DECLARE digest_value VARCHAR(64);
                 DECLARE document_actor BIGINT UNSIGNED;
+                DECLARE review_value JSON DEFAULT NULL;
+                DECLARE review_id BIGINT UNSIGNED;
+                DECLARE review_bytes TEXT;
+                DECLARE statement_bytes TEXT;
+                DECLARE source_issuer VARCHAR(64);
+                DECLARE source_reference VARCHAR(150);
+                DECLARE source_signature VARCHAR(88);
+                DECLARE source_key VARCHAR(64);
                 SAVEPOINT water_receipt_correction;
                 ROLLBACK TO SAVEPOINT water_receipt_correction;
                 BEGIN
@@ -60,9 +68,9 @@ final class FinancialReceiptCorrectionRoutine
                     END;
                     IF NOT COALESCE(p_payment > 0 AND p_actor > 0 AND p_recorded IS NOT NULL
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
-                        AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
+                        AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'record_doc', BINARY 'review_doc'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -75,19 +83,19 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
-                    IF BINARY p_kind IN (BINARY 'record_doc',BINARY 'review_doc') THEN
+                    IF BINARY p_kind IN (BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') THEN
                         SET predecessor_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.proposal'));
                         SET document_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.document'));
                         SET digest_value=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.digest'));
                         IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
-                            OR NOT COALESCE(JSON_LENGTH(p_reason)=3 AND JSON_VALID(predecessor_bytes)
+                            OR NOT COALESCE(JSON_LENGTH(p_reason)=IF(BINARY p_kind=BINARY 'attest_source',9,3) AND JSON_VALID(predecessor_bytes)
                                 AND REGEXP_LIKE(digest_value,'^[0-9a-f]{64}$','c')
                                 AND REGEXP_LIKE(p_method,'^[A-Z0-9][A-Z0-9._/-]{2,149}$','c')
                                 AND p_minor BETWEEN 20 AND 5242880
                                 AND p_day=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR))
                                 AND ((BINARY p_kind=BINARY 'record_doc' AND p_destination IS NULL
                                     AND BINARY p_evidence=BINARY 'Record refund document')
-                                    OR (BINARY p_kind=BINARY 'review_doc' AND p_destination>0
+                                    OR (BINARY p_kind IN (BINARY 'review_doc',BINARY 'attest_source') AND p_destination>0
                                         AND JSON_VALID(document_bytes) AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 2000)),0)
                             OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
                             OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
@@ -144,19 +152,75 @@ final class FinancialReceiptCorrectionRoutine
                                 AND a.actor_user_id<>p_actor FOR UPDATE;
                             IF document_value IS NULL OR NOT COALESCE(document_value=CAST(document_bytes AS JSON)
                                 AND JSON_REMOVE(document_value,'$.recorded_on')=JSON_REMOVE(intent_value,'$.recorded_on')
-                                AND JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on'))<=CAST(p_day AS CHAR),0)
-                                OR EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.completed_cash_refund_document_reviewed'
-                                    AND BINARY a.entity_id=BINARY digest_value FOR UPDATE) THEN
-                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document review invalid';
+                                AND JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on'))<=CAST(p_day AS CHAR),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document source invalid';
                             END IF;
-                            SET intent_value=JSON_OBJECT('document_id',p_destination,'document_hash',SHA2(document_bytes,256),
-                                'sha256',digest_value,'operation_uuid',p_reference,'proposal_id',p_payment,
-                                'reviewed_on',CAST(p_day AS CHAR),'confirmation',p_evidence,
-                                'bytes_matched',JSON_EXTRACT('true','$'),'external_authenticity_verified',JSON_EXTRACT('false','$'),
-                                'closure_authorized',JSON_EXTRACT('false','$'));
+                            IF BINARY p_kind=BINARY 'review_doc' THEN
+                                IF EXISTS (SELECT 1 FROM audit_events a WHERE a.event='financial.completed_cash_refund_document_reviewed'
+                                    AND BINARY a.entity_id=BINARY digest_value FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document review invalid';
+                                END IF;
+                                SET intent_value=JSON_OBJECT('document_id',p_destination,'document_hash',SHA2(document_bytes,256),
+                                    'sha256',digest_value,'operation_uuid',p_reference,'proposal_id',p_payment,
+                                    'reviewed_on',CAST(p_day AS CHAR),'confirmation',p_evidence,
+                                    'bytes_matched',JSON_EXTRACT('true','$'),'external_authenticity_verified',JSON_EXTRACT('false','$'),
+                                    'closure_authorized',JSON_EXTRACT('false','$'));
+                            ELSE
+                                SET review_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.review'));
+                                SET statement_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.statement'));
+                                SET source_issuer=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.issuer'));
+                                SET source_reference=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.source_reference'));
+                                SET source_signature=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.signature'));
+                                SET source_key=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.key_fingerprint'));
+                                IF NOT COALESCE(JSON_VALID(review_bytes) AND JSON_VALID(statement_bytes)
+                                    AND REGEXP_LIKE(source_issuer,'^[a-z0-9][a-z0-9_-]{2,63}$','c')
+                                    AND REGEXP_LIKE(source_reference,'^[A-Z0-9][A-Z0-9._/-]{2,149}$','c')
+                                    AND REGEXP_LIKE(source_key,'^[0-9a-f]{64}$','c')
+                                    AND OCTET_LENGTH(FROM_BASE64(source_signature))=64
+                                    AND BINARY REPLACE(TO_BASE64(FROM_BASE64(source_signature)),CHAR(10),'')=BINARY source_signature
+                                    AND CAST(statement_bytes AS JSON)=JSON_OBJECT(
+                                        'purpose','water.completed-cash-refund.source-attestation.v1',
+                                        'issuer',source_issuer,'source_reference',source_reference,'document',document_value),0) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund source statement invalid';
+                                END IF;
+                                SELECT a.id,a.`after` INTO review_id,review_value FROM audit_events a
+                                    WHERE a.event='financial.completed_cash_refund_document_reviewed'
+                                    AND a.entity_type='completed_cash_refund_request' AND a.source='internal'
+                                    AND BINARY a.entity_id=BINARY digest_value AND a.id>p_destination
+                                    AND a.actor_user_id NOT IN(p_actor,document_actor)
+                                    AND a.`after`=CAST(review_bytes AS JSON)
+                                    AND JSON_EXTRACT(a.`after`,'$.document_id')=p_destination
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.document_hash'))=BINARY SHA2(document_bytes,256)
+                                    AND JSON_EXTRACT(a.`after`,'$.proposal_id')=p_payment
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.operation_uuid'))=BINARY p_reference
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.sha256'))=BINARY digest_value
+                                    AND JSON_EXTRACT(a.`after`,'$.bytes_matched')=JSON_EXTRACT('true','$')
+                                    AND JSON_EXTRACT(a.`after`,'$.closure_authorized')=JSON_EXTRACT('false','$')
+                                    AND JSON_EXTRACT(a.`after`,'$.external_authenticity_verified')=JSON_EXTRACT('false','$')
+                                    AND JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reviewed_on'))>=JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on'))
+                                    AND JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reviewed_on'))<=CAST(p_day AS CHAR) FOR UPDATE;
+                                IF review_value IS NULL OR EXISTS (SELECT 1 FROM audit_events a
+                                    WHERE a.event='financial.completed_cash_refund_source_attested' AND (
+                                        JSON_EXTRACT(a.`after`,'$.document_id')=p_destination
+                                        OR (BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.issuer'))=BINARY source_issuer
+                                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.source_reference'))=BINARY source_reference)) FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund source review invalid or duplicate';
+                                END IF;
+                                -- Signature trust is verified against deployment keys in PHP, and
+                                -- revalidated at use. This procedure binds its evidence, not trust.
+                                SET intent_value=JSON_OBJECT('document_id',p_destination,'document_hash',SHA2(document_bytes,256),
+                                    'byte_review_id',review_id,'byte_review_hash',SHA2(review_bytes,256),
+                                    'operation_uuid',p_reference,'proposal_id',p_payment,'issuer',source_issuer,
+                                    'source_reference',source_reference,'public_key_sha256',source_key,
+                                    'statement_sha256',SHA2(statement_bytes,256),'signature',source_signature,
+                                    'substantive_review',p_evidence,'attested_on',CAST(p_day AS CHAR),
+                                    'trusted_signature_verified',JSON_EXTRACT('true','$'),
+                                    'physical_fact_automatically_verified',JSON_EXTRACT('false','$'),
+                                    'closure_authorized',JSON_EXTRACT('false','$'));
+                            END IF;
                         END IF;
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
-                        VALUES (p_actor,IF(BINARY p_kind=BINARY 'record_doc','financial.completed_cash_refund_document_recorded','financial.completed_cash_refund_document_reviewed'),
+                        VALUES (p_actor,CASE BINARY p_kind WHEN BINARY 'record_doc' THEN 'financial.completed_cash_refund_document_recorded' WHEN BINARY 'review_doc' THEN 'financial.completed_cash_refund_document_reviewed' ELSE 'financial.completed_cash_refund_source_attested' END,
                             'completed_cash_refund_request',digest_value,intent_value,'internal',p_recorded,p_recorded,p_recorded);
                         SET doc_value=LAST_INSERT_ID();
                         RELEASE SAVEPOINT water_receipt_correction;
@@ -487,6 +551,32 @@ final class FinancialReceiptCorrectionRoutine
         $context = FinancialWriteGate::currentContext();
         $this->call([$context['period_id'], 'prove_refund', $refund->id, $reviewer, $account, null,
             $uuid, null, $context['effective_on'], 'Completed refund proof', $confirmation, now()->utc()->format('Y-m-d H:i:s')]);
+    }
+
+    public function attestRefundSource(\App\Models\AuditEvent $proposal, \App\Models\AuditEvent $document,
+        \App\Models\AuditEvent $review, int $actor, string $uuid, array $proof): \App\Models\AuditEvent
+    {
+        $context = FinancialWriteGate::currentContext();
+        $proposalProof = $proposal->after;
+        $documentProof = $document->after;
+        $reviewProof = $review->after;
+        ksort($proposalProof);
+        ksort($documentProof);
+        ksort($reviewProof);
+        $binding = json_encode([
+            'proposal' => json_encode($proposalProof, JSON_THROW_ON_ERROR),
+            'document' => json_encode($documentProof, JSON_THROW_ON_ERROR),
+            'digest' => $documentProof['sha256'],
+            'review' => json_encode($reviewProof, JSON_THROW_ON_ERROR),
+            'statement' => CompletedCashRefundRequest::sourceStatement($documentProof, $proof['issuer'], $proof['source_reference']),
+            'issuer' => $proof['issuer'], 'source_reference' => $proof['source_reference'],
+            'signature' => $proof['signature'], 'key_fingerprint' => $proof['public_key_sha256'],
+        ], JSON_THROW_ON_ERROR);
+        return \App\Models\AuditEvent::query()->findOrFail($this->call([
+            $context['period_id'], 'attest_source', $proposal->id, $actor,
+            $document->id, $documentProof['byte_count'], $uuid, $documentProof['document_reference'],
+            $context['effective_on'], $binding, $proof['substantive_review'], now()->utc()->format('Y-m-d H:i:s'),
+        ]));
     }
 
     public function refundDocument(\App\Models\AuditEvent $proposal, int $actor, string $uuid,
