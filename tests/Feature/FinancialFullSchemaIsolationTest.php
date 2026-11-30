@@ -2575,22 +2575,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->where('bank_reference', 'QA-JAN-REFUND-LINE')->sole()->id;
                 $refundMatch = ['line_id' => $refundLineId, 'posting_id' => $refundResult['posting']['id'],
                     'evidence' => 'Synthetic independent bank refund statement match'];
-                try {
-                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
-                        now()->toDateTimeImmutable(), fn () => DB::table('bank_statement_matches')->insert([
-                            'bank_statement_line_id' => $refundLineId, 'treasury_posting_id' => $refundResult['posting']['id'],
-                            'matched_by' => $receiver->id, 'evidence' => $refundMatch['evidence'],
-                            'created_at' => now(), 'updated_at' => now(),
-                        ]));
-                    $this->fail('Untracked bank match committed.');
-                } catch (DomainException $error) {
-                    $this->assertSame('financial_gate_bank_evidence_mismatch', $error->getMessage());
-                }
-                $this->assertSame(0, DB::transactionLevel());
+                $deny('INSERT INTO bank_statement_matches (id) SELECT id FROM bank_statement_matches WHERE 1 = 0');
                 $this->assertDatabaseCount('bank_statement_matches', 1);
-                $this->postJson('/api/treasury/bank-statements/'.$statementId.'/matches',
-                    $refundMatch, $reviewHeaders)->assertOk()->assertJsonPath('fully_matched', true)
-                    ->assertJsonPath('closing_difference_minor', 0);
+                $matchPath = '/api/treasury/bank-statements/'.$statementId.'/matches';
+                $this->postJson($matchPath, $refundMatch, $reviewHeaders)->assertStatus(409);
+                config(['database.financial_http_write_worker' => false,
+                    'database.financial_bank_import_worker' => true,
+                    'database.financial_bank_authorizer_identity' => 'water_full_authorizer@%',
+                    'database.financial_bank_executor_identity' => 'water_full_bank_executor@%',
+                    'database.financial_bank_executor_connection' => 'full_bank_executor']);
+                try {
+                    $db->setDefaultConnection('full_authorizer');
+                    app('auth')->forgetGuards();
+                    $this->postJson($matchPath, $refundMatch, $requestHeaders)->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $this->postJson($matchPath, $refundMatch, $reviewHeaders)->assertOk()
+                        ->assertJsonPath('fully_matched', true)->assertJsonPath('closing_difference_minor', 0);
+                    $this->postJson($matchPath, $refundMatch, $reviewHeaders)->assertOk()->assertJsonPath('fully_matched', true);
+                    $this->assertDatabaseCount('bank_statement_matches', 2);
+                } finally {
+                    config(['database.financial_bank_import_worker' => false,
+                        'database.financial_bank_authorizer_identity' => null,
+                        'database.financial_bank_executor_identity' => null,
+                        'database.financial_bank_executor_connection' => 'financial_bank_executor',
+                        'database.financial_http_write_worker' => true]);
+                    $db->purge('full_authorizer');
+                    $db->purge('full_bank_executor');
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                }
                 $this->assertSame(4940, $register->inspect($actor, (int) $bankId)['provisional_recorded_balance_minor']);
 
                 app('auth')->forgetGuards();

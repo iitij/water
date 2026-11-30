@@ -318,6 +318,34 @@ final class BankReconciliationService
         if (mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000) $this->reject('evidence', 'يلزم إثبات المطابقة.');
         $range = DB::table('bank_statements')->where('id', $id)->first(['from_date', 'to_date']);
         abort_unless($range, 404);
+        if (config('database.financial_bank_import_worker') === true) {
+            $boundary = app(FinancialBankImportBoundary::class);
+            $boundary->connections();
+            $authenticated = request()->user();
+            abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+                && ! $authenticated->isCurrentlyDisabled(), 403);
+            $statement = DB::table('bank_statements')->where('id', $id)->sole();
+            $account = DB::table('treasury_accounts')->where('id', $statement->treasury_account_id)->sole();
+            abort_if((int) $statement->imported_by === (int) $actor->id, 403);
+            abort_unless($this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $id)->get()), 409);
+            $line = DB::table('bank_statement_lines')->where('bank_statement_id', $id)->find($lineId);
+            $posting = DB::table('treasury_postings')->find($postingId);
+            abort_unless($line && $posting, 404);
+            $record = ['bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                'matched_by' => $actor->id, 'evidence' => $evidence];
+            if (! $this->valid($statement, $line, $posting, (object) $record)) {
+                $this->reject('posting_id', 'الحركة لا تطابق الحساب والفترة والمبلغ والاتجاه.');
+            }
+            $existing = DB::table('bank_statement_matches')->where('bank_statement_line_id', $lineId)->first();
+            if ($existing) {
+                foreach ($record as $field => $value) abort_unless((string) $existing->$field === (string) $value, 409);
+            } else {
+                $boundary->match($actor, $id, $lineId, $postingId, $evidence, $range->to_date);
+            }
+            return DB::transaction(fn () => $this->report(
+                DB::table('bank_statements')->where('id', $id)->sole(),
+                DB::table('treasury_accounts')->where('id', $account->id)->sole()));
+        }
         return $this->evidenceTransaction($actor, $range->from_date, $range->to_date,
             function (User $actor, bool $gated) use ($id, $lineId, $postingId, $evidence, $range): array {
             $this->lock();
@@ -347,6 +375,9 @@ final class BankReconciliationService
             }
             abort_if(DB::table('bank_statement_matches')->where('treasury_posting_id', $postingId)->exists(),
                 409, 'قيد الخزينة مطابق مسبقاً.');
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('bank_match_independent_process_required');
+            }
             $matchId = DB::table('bank_statement_matches')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             app(TreasuryRegisterService::class)->requiredAudit('bank_statement.matched', [
                 'entity_type' => 'bank_statement_match', 'entity_id' => $matchId,
@@ -482,10 +513,12 @@ final class BankReconciliationService
                 'kind' => 'bank_fee', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
                 'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
             ]);
-            $matchId = DB::table('bank_statement_matches')->insertGetId([
-                'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
-                'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            $matchId = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialBankMatchRoutine::class)->automatic($lineId, $postingId, (int) $actor->id, $evidence)
+                : DB::table('bank_statement_matches')->insertGetId([
+                    'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                    'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
+                ]);
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkFeePosting($posting)) throw new \LogicException('Bank fee posting is inconsistent.');
             app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_fee_recorded', [
@@ -718,10 +751,12 @@ final class BankReconciliationService
                 'kind' => 'bank_collection', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
                 'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
             ]);
-            $matchId = DB::table('bank_statement_matches')->insertGetId([
-                'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
-                'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            $matchId = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialBankMatchRoutine::class)->automatic($lineId, $postingId, (int) $actor->id, $evidence)
+                : DB::table('bank_statement_matches')->insertGetId([
+                    'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                    'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
+                ]);
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkCollectionPosting($posting)) throw new \LogicException('Bank collection proof inconsistent.');
             app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_collection_confirmed', [

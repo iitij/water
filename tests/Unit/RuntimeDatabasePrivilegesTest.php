@@ -158,7 +158,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             'held_cash_release_proposals', 'held_cash_release_withdrawals',
             'held_cash_release_journal', 'held_cash_shadow_reinstatements',
             'payment_refunds', 'payment_account_transfers',
-            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'bank_statement_matches', 'treasury_bank_fees',
+            'invoice_items', 'invoice_tariff_lines', 'audit_events', 'treasury_transfers', 'treasury_cash_counts', 'treasury_cash_count_reviews', 'treasury_cash_adjustments', 'treasury_bank_fees',
             'treasury_bank_collections', 'treasury_late_cash_receipts', 'treasury_accounts'] as $table) {
             foreach (['UPDATE', 'DELETE'] as $privilege) {
                 $grant = "GRANT {$privilege} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
@@ -195,6 +195,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_operation\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_allocation_snapshot\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_match_bank_source\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_subscriber_balance\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60settlement_basis\x60, \x60expected_amount\x60, \x60counted_amount\x60, \x60variance_amount\x60, \x60state\x60, \x60closed_at\x60, \x60closing_notes\x60, \x60approved_at\x60, \x60approved_by\x60, \x60approval_notes\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60cash_sessions\x60 TO 'runtime'@'localhost'",

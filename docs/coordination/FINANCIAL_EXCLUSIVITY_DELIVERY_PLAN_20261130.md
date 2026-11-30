@@ -51,3 +51,7 @@ At a0a08a4 all three workflows passed. This package implements a restricted bank
 ## Bank statement route integration
 
 At d41f894 all three workflows succeeded (46334061157, 46334061184, 46334061247). This package makes the separate bank-import HTTP process the only candidate path for new bank statements, reuses the existing canonical validation and report, verifies live issuer/executor grants and server identity, removes the two raw INSERT grants from the runtime manifest, and checks the same authenticated API in the integrated January collection scenario. Existing runtime replay remains read-only. The independent process still requires separate deployment configuration and credentials; no production activation or full exclusivity claim. 32 direct INSERT tables remain in the candidate manifest.
+
+## Bank matching checkpoint
+
+At 4d6c50b all three workflows passed. New manual matches use the same independently authenticated bank evidence process and one-use permit. Automatic fee/collection matches derive actor/evidence from their existing posting source within the parent transaction; the runtime loses direct INSERT on bank_statement_matches. The parent fee/collection operations still retain source/posting DML, so the automatic match capability is not independent business authorization. 31 direct INSERT tables remain. No production activation.

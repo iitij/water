@@ -19,7 +19,7 @@ final class FinancialBankImportBoundary
     {
         abort_unless(app()->environment(['testing', 'staging']), 503);
         abort_unless($request->getRealMethod() === 'POST' && $request->method() === 'POST'
-            && preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/bank-statements\z/', $request->path()) === 1, 403);
+            && preg_match('/\Aapi\/treasury\/(?:accounts\/[1-9][0-9]*\/bank-statements|bank-statements\/[1-9][0-9]*\/matches)\z/', $request->path()) === 1, 403);
         $this->connections();
     }
 
@@ -91,7 +91,7 @@ final class FinancialBankImportBoundary
             if (! app(FinancialNonWriterPrivileges::class)->evaluate($db, $readGrants, true)['accepted']) {
                 throw new \DomainException('bank_import_issuer_grants_invalid');
             }
-            foreach ($split($executorGrants, FinancialAuthorizedBankImport::NAME) as $grant) {
+            foreach ($split($split($executorGrants, FinancialAuthorizedBankImport::NAME), FinancialBankMatchRoutine::MANUAL) as $grant) {
                 if (! is_string($grant) || ! preg_match('/\AGRANT USAGE ON \*\.\* TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                     throw new \DomainException('bank_import_executor_grants_invalid');
                 }
@@ -100,6 +100,27 @@ final class FinancialBankImportBoundary
         } catch (\Throwable) {
             // Never expose credentials, permit bytes, or PDO connection details.
             abort(503, 'Financial bank import process not verified.');
+        }
+    }
+
+    public function match(User $actor, int $statement, int $line, int $posting, string $evidence, string $to): int
+    {
+        [, $executor] = $this->connections();
+        $authenticated = request()->user();
+        abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+            && ! $authenticated->isCurrentlyDisabled(), 403);
+        $fresh = User::query()->findOrFail($actor->id);
+        abort_if($fresh->isDisabled(), 403);
+        app(TreasuryRegisterService::class)->authorize($fresh);
+        $period = DB::table('financial_periods')->where('scope_key', 'water')
+            ->where('start_on', '<=', $to)->where('next_on', '>', $to)->where('state', 'OPEN')->first();
+        if (! $period) throw new \DomainException('bank_match_period_not_open');
+        $bytes = json_encode([$statement, $line, $posting, $evidence], JSON_THROW_ON_ERROR);
+        try {
+            $ticket = app(FinancialOperationPermit::class)->issue((int) $actor->id, (int) $period->id, 'bank_statement_match', $bytes);
+            return app(FinancialBankMatchRoutine::class)->manual($executor, $ticket, (int) $actor->id, (int) $period->id, $bytes);
+        } catch (\Throwable) {
+            throw new \DomainException('bank_match_operation_rejected');
         }
     }
 
