@@ -16,17 +16,21 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         $service = new RuntimeDatabasePrivileges();
         $read = "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'";
         $insert = "GRANT INSERT ON \x60water_test\x60.\x60transactions\x60 TO 'runtime'@'localhost'";
-        $narrow = "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60) ON \x60water_test\x60.\x60noncash_collection_claims\x60 TO 'runtime'@'localhost'";
+        $narrow = "GRANT UPDATE (\x60updated_at\x60, \x60last_seen_at\x60) ON \x60water_test\x60.\x60devices\x60 TO 'runtime'@'localhost'";
         $surface = $service->directDmlSurface('water_test', [self::USAGE, $read, $insert, $narrow]);
         self::assertSame(['observed' => true, 'writes' => [
-            ['table' => 'noncash_collection_claims', 'right' => 'INSERT', 'columns' => ['*']],
-            ['table' => 'noncash_collection_claims', 'right' => 'UPDATE', 'columns' => ['payment_id', 'status']],
+            ['table' => 'devices', 'right' => 'UPDATE', 'columns' => ['last_seen_at', 'updated_at']],
             ['table' => 'transactions', 'right' => 'INSERT', 'columns' => ['*']],
         ], 'issues' => []], $surface);
         self::assertSame(['observed' => true, 'writes' => [], 'issues' => []],
             $service->directDmlSurface('water_test', [self::USAGE, $read]));
         $removed = "GRANT UPDATE (\x60invoice_id\x60, \x60is_invoiced\x60) ON \x60water_test\x60.\x60readings\x60 TO 'runtime'@'localhost'";
         self::assertFalse($service->evaluatePostingWriteManifest('water_test', [self::USAGE, $read, $removed])['accepted']);
+        foreach (['noncash_collection_claims', 'late_receipt_reviews'] as $table) {
+            $removedDecision = "GRANT INSERT, UPDATE (\x60status\x60, \x60payment_id\x60) ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
+            self::assertFalse($service->directDmlSurface('water_test', [self::USAGE, $read, $removedDecision])['observed']);
+            self::assertFalse($service->evaluatePostingWriteManifest('water_test', [self::USAGE, $read, $removedDecision])['accepted']);
+        }
         $bad = $service->directDmlSurface('water_test', [self::USAGE, $read, $narrow.' WITH GRANT OPTION']);
         self::assertFalse($bad['observed']);
         self::assertSame([], $bad['writes']);
