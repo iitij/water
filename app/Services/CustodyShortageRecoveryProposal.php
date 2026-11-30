@@ -103,9 +103,19 @@ final class CustodyShortageRecoveryProposal
                     || DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->exists()) {
                     throw new DomainException('shortage_recovery_proposal_conflict');
                 }
-                $row = app(AuditLogger::class)->recordRequired(self::EVENT, [
-                    'entity_type' => 'custody_shortage_recovery', 'entity_id' => self::forSession($sessionId)->exists() ? $sessionId.':'.$uuid : $sessionId,
-                    'actor_user_id' => (int) $actor->id, 'after' => $intent, 'source' => 'internal']);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $row = app(FinancialCashControlRoutine::class)->proposeRecovery($intent);
+                    $actual = $row->after;
+                    ksort($actual);
+                    ksort($intent);
+                    if ($actual !== $intent || ! self::matchesIdentity($row, $sessionId, $uuid)) {
+                        throw new DomainException('shortage_recovery_proposal_conflict');
+                    }
+                } else {
+                    $row = app(AuditLogger::class)->recordRequired(self::EVENT, [
+                        'entity_type' => 'custody_shortage_recovery', 'entity_id' => self::forSession($sessionId)->exists() ? $sessionId.':'.$uuid : $sessionId,
+                        'actor_user_id' => (int) $actor->id, 'after' => $intent, 'source' => 'internal']);
+                }
                 FinancialWriteGate::recordShortageDocument($row);
                 return ['created' => true, 'proposal_id' => (int) $row->id, 'cash_posted' => false];
             });
