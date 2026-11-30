@@ -60,6 +60,24 @@ final class SignedCashRefundController extends ApiController
         }
     }
 
+    /** Replays are verified by the service without granting fresh authority.
+     * Only its explicit missing-permit result may trigger independent review.
+     * The first attempt rolls back before contacting the verifier. */
+    private function withIndependentPermit(Request $request, string $action, array $payload, callable $operation): array
+    {
+        try {
+            return $operation(null);
+        } catch (DomainException $error) {
+            if (! \App\Services\FinancialCashControlRoutine::enabled()
+                || $error->getMessage() !== 'completed_refund_independent_verification_required') {
+                throw $error;
+            }
+        }
+
+        $permit = app(\App\Services\RefundPermitTransport::class)->obtain($request, $action, $payload);
+        return $operation($permit);
+    }
+
     public function recordDocument(Request $request, string $uuid, CompletedCashRefundRequest $service)
     {
         $d = $this->input($request, [
@@ -101,15 +119,11 @@ final class SignedCashRefundController extends ApiController
     public function attestSource(Request $request, string $uuid, CompletedCashRefundRequest $service)
     {
         $d = $this->sourceInput($request);
-        return $this->respond(function () use ($request, $uuid, $service, $d) {
-            $now = now()->toDateTimeImmutable();
-            $permit = \App\Services\FinancialCashControlRoutine::enabled()
-                ? app(\App\Services\RefundPermitTransport::class)->obtain($request, 'source/'.strtolower($uuid), $d)
-                : null;
-            return $service->attestResolutionSource($request->user(), strtolower($uuid),
+        $now = now()->toDateTimeImmutable();
+        return $this->respond(fn () => $this->withIndependentPermit($request, 'source/'.strtolower($uuid), $d,
+            fn (?string $permit) => $service->attestResolutionSource($request->user(), strtolower($uuid),
                 $this->positive($d['proposal_id']), $this->positive($d['document_id']), $d['issuer'],
-                $d['source_reference'], $d['signature'], $d['substantive_review'], $now, $permit);
-        });
+                $d['source_reference'], $d['signature'], $d['substantive_review'], $now, $permit)));
     }
 
     public function authorizeSource(Request $request, string $uuid, CompletedCashRefundRequest $service)
@@ -176,14 +190,10 @@ final class SignedCashRefundController extends ApiController
     public function settle(Request $request, CompletedCashRefundRequest $service)
     {
         [$d, $account, $proposals, $attestations] = $this->groupInput($request, true, 'post');
-        return $this->respond(function () use ($request, $service, $account, $proposals, $attestations, $d) {
-            $now = now()->toDateTimeImmutable();
-            $permit = \App\Services\FinancialCashControlRoutine::enabled()
-                ? app(\App\Services\RefundPermitTransport::class)->obtain($request, 'batch', $d)
-                : null;
-            return $service->postMixedResolution($request->user(), $account,
-                $proposals, $attestations, $d['confirmation'], $now, $permit);
-        });
+        $now = now()->toDateTimeImmutable();
+        return $this->respond(fn () => $this->withIndependentPermit($request, 'batch', $d,
+            fn (?string $permit) => $service->postMixedResolution($request->user(), $account,
+                $proposals, $attestations, $d['confirmation'], $now, $permit)));
     }
 
     public function authorizeBatch(Request $request, CompletedCashRefundRequest $service)
