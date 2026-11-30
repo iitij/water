@@ -344,6 +344,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             config(['database.financial_runtime_identity' => $invalidIdentity]);
                             $inventory = DB::transaction(fn () => app(FinancialWriterCoverageDiagnostic::class)->inspect());
                             $this->assertFalse($inventory['runtime_grant_allowlist_accepted']);
+                            $this->assertSame('runtime_grants_unverifiable', $inventory['raw_sql_exclusivity_blocker']);
+                            $this->assertFalse($inventory['raw_sql_exclusivity_verified']);
+                            $this->assertFalse($inventory['closure_authorized']);
                             $this->assertFalse($inventory['runtime_close_control_write_isolated']);
                             $this->assertFalse($inventory['runtime_review_document_write_isolated']);
                             $this->assertFalse($inventory['runtime_append_only_write_isolated']);
