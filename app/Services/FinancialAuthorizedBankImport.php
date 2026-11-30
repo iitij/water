@@ -20,6 +20,11 @@ final class FinancialAuthorizedBankImport
         if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql') {
             throw new \LogicException('Authorized bank import requires candidate MySQL environment.');
         }
+        // Routine locals otherwise inherit the database default collation,
+        // which may differ from the actual Laravel-created reference columns.
+        // Preserve the column's duplicate/reference equality semantics.
+        $referenceCollation = $this->referenceCollation('bank_statements', 'reference');
+        $lineCollation = $this->referenceCollation('bank_statement_lines', 'bank_reference');
         DB::unprepared('CREATE PROCEDURE '.self::NAME."(
             IN p_ticket CHAR(64), IN p_actor BIGINT UNSIGNED,
             IN p_period BIGINT UNSIGNED, IN p_payload LONGTEXT)
@@ -32,14 +37,14 @@ final class FinancialAuthorizedBankImport
                 DECLARE account_open DATE DEFAULT NULL;
                 DECLARE from_on DATE;
                 DECLARE to_on DATE;
-                DECLARE ref_value VARCHAR(150);
+                DECLARE ref_value VARCHAR(150) CHARACTER SET utf8mb4 COLLATE {$referenceCollation};
                 DECLARE evidence_value TEXT;
                 DECLARE opening DECIMAL(65,0);
                 DECLARE closing DECIMAL(65,0);
                 DECLARE net DECIMAL(65,0) DEFAULT 0;
                 DECLARE new_id BIGINT UNSIGNED;
                 DECLARE issuance_id BIGINT UNSIGNED DEFAULT NULL;
-                DECLARE line_ref VARCHAR(150);
+                DECLARE line_ref VARCHAR(150) CHARACTER SET utf8mb4 COLLATE {$lineCollation};
                 DECLARE line_on DATE;
                 DECLARE line_amount DECIMAL(65,0);
                 DECLARE line_description TEXT;
@@ -70,7 +75,7 @@ final class FinancialAuthorizedBankImport
                         AND JSON_TYPE(statement_members) = 'ARRAY' AND JSON_LENGTH(statement_members) <= 1000
                         AND JSON_TYPE(JSON_EXTRACT(doc, '$.treasury_account_id')) IN ('INTEGER', 'UNSIGNED INTEGER')
                         AND JSON_TYPE(JSON_EXTRACT(doc, '$.imported_by')) IN ('INTEGER', 'UNSIGNED INTEGER')
-                        AND JSON_UNQUOTE(JSON_EXTRACT(doc, '$.imported_by')) = CAST(p_actor AS CHAR)
+                        AND BINARY JSON_UNQUOTE(JSON_EXTRACT(doc, '$.imported_by')) = BINARY CAST(p_actor AS CHAR)
                         AND JSON_TYPE(JSON_EXTRACT(doc, '$.reference')) = 'STRING'
                         AND CHAR_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(doc, '$.reference'))) BETWEEN 3 AND 150
                         AND JSON_TYPE(JSON_EXTRACT(doc, '$.evidence')) = 'STRING'
@@ -100,7 +105,7 @@ final class FinancialAuthorizedBankImport
                         OR NOT EXISTS (SELECT 1 FROM financial_periods p WHERE p.id = p_period
                             AND to_on >= p.start_on AND to_on < p.next_on FOR UPDATE)
                         OR EXISTS (SELECT 1 FROM bank_statements b WHERE b.treasury_account_id = account_id
-                            AND (b.reference = ref_value OR (b.from_date <= to_on AND b.to_date >= from_on)) FOR UPDATE)
+                            AND (b.reference = ref_value COLLATE {$referenceCollation} OR (b.from_date <= to_on AND b.to_date >= from_on)) FOR UPDATE)
                         OR EXISTS (SELECT 1 FROM bank_statements b WHERE b.treasury_account_id = account_id
                             AND ((b.to_date = DATE_SUB(from_on, INTERVAL 1 DAY) AND b.closing_minor <> opening)
                                 OR (b.from_date = DATE_ADD(to_on, INTERVAL 1 DAY) AND b.opening_minor <> closing)) FOR UPDATE) THEN
@@ -116,7 +121,7 @@ final class FinancialAuthorizedBankImport
                         SET member = JSON_EXTRACT(statement_members, CONCAT('$[', i, ']'));
                         IF NOT COALESCE(JSON_TYPE(member) = 'OBJECT' AND JSON_LENGTH(member) = 5
                             AND JSON_TYPE(JSON_EXTRACT(member, '$.treasury_account_id')) IN ('INTEGER', 'UNSIGNED INTEGER')
-                            AND JSON_UNQUOTE(JSON_EXTRACT(member, '$.treasury_account_id')) = CAST(account_id AS CHAR)
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(member, '$.treasury_account_id')) = BINARY CAST(account_id AS CHAR)
                             AND JSON_TYPE(JSON_EXTRACT(member, '$.bank_reference')) = 'STRING'
                             AND CHAR_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(member, '$.bank_reference'))) BETWEEN 1 AND 150
                             AND JSON_TYPE(JSON_EXTRACT(member, '$.booked_on')) = 'STRING'
@@ -134,7 +139,7 @@ final class FinancialAuthorizedBankImport
                             OR line_amount = 0 OR ABS(line_amount) > 99999999999999
                             OR CHAR_LENGTH(line_description) > 500
                             OR EXISTS (SELECT 1 FROM bank_statement_lines l WHERE l.treasury_account_id = account_id
-                                AND l.bank_reference = line_ref FOR UPDATE) THEN
+                                AND l.bank_reference = line_ref COLLATE {$lineCollation} FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Bank import member invalid';
                         END IF;
                         INSERT INTO bank_statement_lines
@@ -155,6 +160,18 @@ final class FinancialAuthorizedBankImport
                     SELECT new_id AS statement_id;
                 END;
             END");
+    }
+
+    private function referenceCollation(string $table, string $column): string
+    {
+        $row = DB::table('information_schema.COLUMNS')->whereRaw('TABLE_SCHEMA = DATABASE()')
+            ->where('TABLE_NAME', $table)->where('COLUMN_NAME', $column)->sole();
+        $collation = $row->COLLATION_NAME;
+        if ($row->CHARACTER_SET_NAME !== 'utf8mb4' || ! is_string($collation)
+            || ! preg_match('/\Autf8mb4_[a-z0-9_]+\z/', $collation)) {
+            throw new \LogicException('Bank import reference collation unsupported.');
+        }
+        return $collation;
     }
 
     /** Call on the dedicated executor identity, not on a web or migration PDO. */

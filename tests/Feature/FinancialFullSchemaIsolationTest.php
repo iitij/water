@@ -2475,7 +2475,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $executor->execute($attemptTicket, (int) $actor->id, $janPeriod, $attemptPayload);
                             $this->fail('Unauthorized or unbalanced bank statement imported.');
                         } catch (\PDOException $error) {
-                            $this->assertSame(1644, (int) $error->errorInfo[1]);
+                            $this->assertSame(1644, (int) $error->errorInfo[1], $error->getMessage());
                             $this->assertSame($expectedError, $error->errorInfo[2]);
                         }
                         $db->setDefaultConnection($admin);
