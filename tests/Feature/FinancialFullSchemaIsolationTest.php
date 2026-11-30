@@ -844,6 +844,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
             $ledgerBefore = DB::table('transactions')->orderBy('id')->get()->all();
             $periodForAppend = DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
+            $this->assertSame(0, DB::transactionLevel());
+            try {
+                DB::statement('CALL financial_append_source_ledger(?, ?, ?, ?, ?)',
+                    ['invoice', $invoice['invoice']->id, 'QA standalone source', '2026-11-25 08:30:00', $periodForAppend]);
+                $this->fail('Standalone ledger append reached source processing.');
+            } catch (QueryException $error) {
+                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                $this->assertSame('Ledger append requires a caller transaction', $error->errorInfo[2]);
+            }
+            $this->assertEquals($ledgerBefore, DB::table('transactions')->orderBy('id')->get()->all());
             foreach ([['invoice', $invoice['invoice']->id], ['payment', $receiptId], ['invoice', 0]] as [$type, $source]) {
                 try {
                     DB::transaction(fn () => DB::statement('CALL financial_append_source_ledger(?, ?, ?, ?, ?)',
