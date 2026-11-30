@@ -834,7 +834,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $writerInventory = DB::transaction(fn () => app(\App\Services\FinancialWriterCoverageDiagnostic::class)->inspect());
             $this->assertTrue($writerInventory['runtime_posting_manifest_accepted']);
             $this->assertFalse($writerInventory['raw_sql_exclusivity_verified']);
-            $this->assertSame('posting_identity_retains_direct_dml', $writerInventory['raw_sql_exclusivity_blocker']);
+            $this->assertSame('routine_and_entrypoint_exclusivity_unverified', $writerInventory['raw_sql_exclusivity_blocker']);
+            $this->assertTrue($writerInventory['operation_write_surface']['no_direct_financial_dml']);
+            $this->assertSame(0, $writerInventory['operation_write_surface']['financial_direct_rights']);
+            $this->assertSame([], $writerInventory['operation_write_surface']['unclassified']);
             $surface = $writerInventory['runtime_direct_dml_surface'];
             $this->assertTrue($surface['observed']);
             $this->assertSame([], $surface['issues']);
@@ -843,6 +846,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertNotContains('subscribers', array_column($surface['writes'], 'table'));
             $this->assertNotContains(['table' => 'subscribers', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
             $this->assertNotContains('transactions', array_column($surface['writes'], 'table'));
+            $this->assertNotContains('audit_events', array_column($surface['writes'], 'table'));
+            $deny('INSERT INTO audit_events (event,occurred_at) VALUES (\'qa.general_activity\',CURRENT_TIMESTAMP)');
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
             $ledgerBefore = DB::table('transactions')->orderBy('id')->get()->all();
@@ -1447,8 +1452,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     fn () => DB::table('audit_events')->insert($forgedProposal));
                 $this->fail('Untracked shortage proposal committed.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_shortage_document_mismatch', $error->getMessage());
+            } catch (QueryException $error) {
+                $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142, 1143]);
             }
             $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseMissing('audit_events', ['event' => $proposalEvent,
@@ -1471,8 +1476,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'after' => json_encode($untrackedRefund, JSON_THROW_ON_ERROR), 'occurred_at' => now(),
                     ]));
                 $this->fail('Untracked completed refund incident committed.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_refund_document_mismatch', $error->getMessage());
+            } catch (QueryException $error) {
+                $this->assertContains((int) ($error->errorInfo[1] ?? 0), [1142, 1143]);
             }
             $this->assertSame(0, DB::transactionLevel());
             $this->assertDatabaseMissing('audit_events', ['entity_id' => $untrackedRefundUuid]);
@@ -2513,20 +2518,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $voidPath = '/api/payments/'.$reversalPayment->id.'/void';
                 $decisionPath = '/api/payments/'.$reversalPayment->id.'/void-decision';
                 $intent = ['reason' => 'Synthetic erroneous January receipt', 'intent_uuid' => '63333333-3333-4333-8333-333333333333'];
-                // A matching audit and request projection can satisfy the
-                // row-level trigger, but must not survive an untracked gate.
+                // A routine may create its own request evidence and projection,
+                // but an untracked invocation must still roll back at the gate.
                 $voidBefore = DB::table('payments')->where('id', $reversalPayment->id)->sole();
                 try {
                     app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
                         now()->toDateTimeImmutable(), function (array $context) use ($reversalPayment, $actor): void {
                             $stamp = now()->format('Y-m-d H:i:s');
                             $reason = 'Synthetic untracked void request';
-                            DB::table('audit_events')->insert([
-                                'event' => 'payment.void_requested', 'entity_type' => \App\Models\Payment::class,
-                                'entity_id' => (string) $reversalPayment->id, 'actor_user_id' => $actor->id,
-                                'source' => 'gated', 'after' => json_encode(['reason' => $reason, 'requested_at' => $stamp], JSON_THROW_ON_ERROR),
-                                'occurred_at' => now(),
-                            ]);
                             $statement = DB::connection()->getPdo()->prepare('CALL financial_transition_receipt(?, ?, ?, ?, ?, ?, ?, ?, ?)');
                             try {
                                 $statement->execute([$context['period_id'], $reversalPayment->id, 'request',
