@@ -42,6 +42,14 @@ final class FinancialAllocationSnapshotRoutine
                 DECLARE held_id_value BIGINT UNSIGNED;
                 DECLARE invoice_id_value BIGINT UNSIGNED;
                 DECLARE amount_value DECIMAL(65,0);
+                DECLARE anchor_id_value BIGINT UNSIGNED DEFAULT 0;
+                DECLARE next_anchor BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE anchor_credit BIGINT UNSIGNED;
+                DECLARE anchor_revision BIGINT UNSIGNED;
+                DECLARE anchor_after DECIMAL(65,0);
+                DECLARE previous_after DECIMAL(65,0);
+                DECLARE current_applied DECIMAL(65,0);
+                DECLARE historical_min DECIMAL(65,0);
                 SAVEPOINT water_allocation_snapshot;
                 ROLLBACK TO SAVEPOINT water_allocation_snapshot;
                 BEGIN
@@ -146,6 +154,55 @@ final class FinancialAllocationSnapshotRoutine
                                 WHERE a.revision_id = new_revision_id AND a.invoice_id = inv.id), 0)) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation snapshot does not conserve money';
                     END IF;
+                    -- A release is never increased by an allocation change.
+                    -- Append its exact conservative reduction in the SAME
+                    -- transaction as the new immutable allocation revision.
+                    restore_loop: LOOP
+                        SELECT MIN(j.id) INTO next_anchor
+                            FROM held_cash_release_journal j
+                            JOIN treasury_held_cash_credits c ON c.id=j.credit_id
+                            WHERE c.subscriber_id=p_subscriber AND j.id>anchor_id_value
+                                AND NOT EXISTS (SELECT 1 FROM held_cash_release_journal n
+                                    WHERE n.credit_id=j.credit_id AND n.id>j.id);
+                        IF next_anchor IS NULL THEN LEAVE restore_loop; END IF;
+                        SET anchor_id_value=next_anchor;
+                        SELECT credit_id,revision_id,after_minor INTO anchor_credit,anchor_revision,anchor_after
+                            FROM held_cash_release_journal WHERE id=anchor_id_value FOR UPDATE;
+                        IF anchor_revision>=new_revision_id OR anchor_after<0
+                            OR NOT EXISTS (SELECT 1 FROM payment_allocation_revisions r
+                                WHERE r.id=anchor_revision AND r.subscriber_id=p_subscriber FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release restoration anchor invalid';
+                        END IF;
+                        SELECT LEAST(anchor_after,COALESCE(MIN(after_minor),anchor_after)) INTO previous_after
+                            FROM held_cash_shadow_reinstatements WHERE journal_id=anchor_id_value FOR UPDATE;
+                        -- A missing older reduction must not be repaired by
+                        -- appending a new one. The existing PHP verifier also
+                        -- checks each historical event and its exact hash.
+                        SELECT LEAST(anchor_after,COALESCE(MIN(
+                            (SELECT COALESCE(SUM(a.amount_minor),0) FROM payment_allocations a
+                                WHERE a.revision_id=r.id AND a.held_cash_credit_id=anchor_credit AND a.invoice_id IS NOT NULL)
+                            ),anchor_after)) INTO historical_min
+                            FROM payment_allocation_revisions r WHERE r.subscriber_id=p_subscriber
+                                AND r.id>anchor_revision AND r.id<new_revision_id;
+                        IF previous_after<>historical_min
+                            OR EXISTS (SELECT 1 FROM held_cash_shadow_reinstatements e
+                                WHERE e.journal_id=anchor_id_value AND
+                                    (e.revision_id<=anchor_revision OR e.revision_id>=new_revision_id
+                                        OR e.after_minor<0 OR e.after_minor>=e.before_minor
+                                        OR e.after_minor<>LEAST(e.before_minor,e.applied_minor))
+                                FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release restoration history invalid';
+                        END IF;
+                        SELECT COALESCE(SUM(amount_minor),0) INTO current_applied
+                            FROM payment_allocations WHERE revision_id=new_revision_id
+                                AND held_cash_credit_id=anchor_credit AND invoice_id IS NOT NULL;
+                        IF current_applied<previous_after THEN
+                            INSERT INTO held_cash_shadow_reinstatements
+                                (journal_id,revision_id,allocation_hash,before_minor,applied_minor,after_minor)
+                            VALUES (anchor_id_value,new_revision_id,SHA2(p_payload,256),
+                                previous_after,current_applied,current_applied);
+                        END IF;
+                    END LOOP;
                     RELEASE SAVEPOINT water_allocation_snapshot;
                     SELECT new_revision_id AS id;
                 END;
