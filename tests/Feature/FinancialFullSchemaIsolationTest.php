@@ -333,6 +333,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
                     $deny('INSERT INTO payments (id) SELECT id FROM payments WHERE 1 = 0');
                     $deny('INSERT INTO invoices (id) SELECT id FROM invoices WHERE 1 = 0');
+                    $deny('INSERT INTO readings (id) SELECT id FROM readings WHERE 1 = 0');
+                    $deny('UPDATE readings SET invoice_id = invoice_id WHERE 1 = 0');
+                    $deny('UPDATE readings SET image_path = image_path WHERE 1 = 0');
                     $deny('UPDATE invoices SET amount_paid = amount_paid WHERE 1 = 0');
                     $deny('UPDATE invoices SET status = status WHERE 1 = 0');
                     $deny('INSERT INTO invoice_items (id) SELECT id FROM invoice_items WHERE 1 = 0');
@@ -726,13 +729,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $detailBefore = DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all();
             $readingLinksBefore = DB::table('readings')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all();
             foreach ([
-                fn () => DB::table('readings')->where('invoice_id', $invoiceDetailId)->update(['invoice_id' => null, 'is_invoiced' => false]),
+                function (array $context) use ($invoiceDetailId, $postingNow): void {
+                    $statement = DB::connection()->getPdo()->prepare('CALL financial_link_invoice_observations(?, ?, ?, ?)');
+                    try {
+                        $statement->execute([$context['period_id'], $invoiceDetailId, 'cancel',
+                            $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                    } finally {
+                        $statement->closeCursor();
+                    }
+                },
             ] as $rawDetail) {
                 try {
-                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow, fn () => $rawDetail());
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow, fn (array $context) => $rawDetail($context));
                     $this->fail('Untracked invoice detail committed.');
                 } catch (DomainException $error) {
                     $this->assertSame('financial_gate_invoice_detail_mismatch', $error->getMessage());
+                } catch (QueryException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertSame('Observation cancellation link invalid', $error->errorInfo[2]);
                 }
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($detailBefore, DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
@@ -2466,7 +2480,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     DB::table('readings')->where('id', $readingId)->update(['current_reading' => '3.00']);
                     $this->fail('Original observation mutated by posting identity.');
                 } catch (QueryException $error) {
-                    $this->assertSame(1143, (int) $error->errorInfo[1]);
+                    $this->assertSame(1142, (int) $error->errorInfo[1]);
                     $this->assertStringContainsString('UPDATE command denied', $error->getMessage());
                 }
                 $this->assertEquals($observationBefore, DB::table('readings')->where('id', $readingId)->sole());

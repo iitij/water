@@ -74,7 +74,11 @@ final class InvoiceCancellationService
 
             // Original payment references remain intact. Allocation ignores
             // cancelled invoices, freeing credit for other invoices or future use.
-            $invoice->readings()->update(['invoice_id' => null, 'is_invoiced' => false]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                app(FinancialReadingRoutine::class)->link($invoice, $gatedWriter, 'cancel', $readings->modelKeys());
+            } else {
+                $invoice->readings()->update(['invoice_id' => null, 'is_invoiced' => false]);
+            }
             app(PaymentService::class)->recalculateInvoices($subscriber);
             app(AuditLogger::class)->recordRequired('invoice.cancelled', [
                 'entity_type' => Invoice::class,

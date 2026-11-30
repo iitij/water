@@ -79,3 +79,7 @@ All three workflows passed at 6168de5. The next candidate derives invoice header
 ## Invoice projection checkpoint
 
 All three workflows passed at 0cf0f93. The next candidate removes runtime direct invoice UPDATE and derives amount_paid from the latest allocation revision and status from the current allocation, existing grace policy and latest invoice. Cancellation checks actor permission, original registered debit and reversal. Existing audit, reading-link changes and registry remain in the parent transaction. The runtime direct grant denial and owner-side evidence trigger checks are retained. 24 direct INSERT tables and four financial UPDATE tables remain, subject to testing. Independent operation authorization and production activation remain open.
+
+## Observation and invoice link checkpoint
+
+All three workflows passed at a35c647. Candidate removes direct runtime reading INSERT/UPDATE, adds a source-derived physical observation procedure, original-actor image attachment and a period-locked link/cancel routine requiring exact tariff details and reversal on unlink. Physical observation remains committed separately from invoice issuance; existing HTTP permission, chain validation, auto-invoice intent and replay are retained. Raw procedure actor identity is not independently authenticated, and production/web admin provisioning is still open. 23 INSERT tables and three financial UPDATE tables remain pending CI.

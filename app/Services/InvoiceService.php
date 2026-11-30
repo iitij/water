@@ -191,7 +191,11 @@ class InvoiceService
             }
 
             // 9. تحديث حالة القراءات إلى مفوترة
-            $uninvoicedReadings->each(fn ($r) => $r->update(['is_invoiced' => true, 'invoice_id' => $invoice->id]));
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                app(FinancialReadingRoutine::class)->link($invoice, $gatedWriter, 'issue', $uninvoicedReadings->modelKeys());
+            } else {
+                $uninvoicedReadings->each(fn ($r) => $r->update(['is_invoiced' => true, 'invoice_id' => $invoice->id]));
+            }
 
 
             // 12. تسجيل العملية في دفتر الأستاذ (الـ Ledger)

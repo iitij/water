@@ -468,7 +468,7 @@ class ReadingController extends ApiController
                     $data['actual_reading_date'] ?? $data['reading_date'],
                 );
 
-                $created = Reading::create([
+                $readingData = [
                     'meter_id' => $locked->id,
                     'created_by' => $request->user()?->id,
                     'reading_date' => $data['reading_date'],
@@ -481,7 +481,10 @@ class ReadingController extends ApiController
                     'submitted_period_start' => $data['period_start'] ?? null,
                     'submitted_period_end' => $data['period_end'] ?? null,
                     'sync_uuid' => $data['sync_uuid'] ?? null,
-                ]);
+                ];
+                $created = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                    ? app(\App\Services\FinancialReadingRoutine::class)->record($readingData, $request->user())
+                    : Reading::create($readingData);
 
                 app(ProspectiveReadingAutoInvoice::class)->capture($created, $request->user(), $data['notes'] ?? null);
 
@@ -504,7 +507,11 @@ class ReadingController extends ApiController
                     }
                 }
                 if ($imagePath !== null) {
-                    $created->update(['image_path' => $imagePath]);
+                    if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                        app(\App\Services\FinancialReadingRoutine::class)->image($created, $request->user(), $imagePath);
+                    } else {
+                        $created->update(['image_path' => $imagePath]);
+                    }
                 }
 
                 return $created;
