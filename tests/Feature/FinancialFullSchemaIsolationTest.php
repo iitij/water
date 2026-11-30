@@ -2431,10 +2431,81 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ]];
                 $this->postJson($statementPath, array_replace($statementPayload, ['closing_amount' => '49.00']), $requestHeaders)
                     ->assertUnprocessable();
+                // Use the actual statement in the January integrated cycle
+                // for the authorized-operation pilot. The normal API below
+                // must recognize and verify exactly the same persisted data.
+                $canonicalRecord = ['treasury_account_id' => (int) $bankId, 'reference' => $statementPayload['reference'],
+                    'from_date' => '2027-01-31', 'to_date' => '2027-01-31',
+                    'opening_minor' => 5000, 'closing_minor' => 4940,
+                    'evidence' => $statementPayload['evidence'], 'imported_by' => (int) $actor->id];
+                $canonicalLines = [
+                    ['treasury_account_id' => (int) $bankId, 'bank_reference' => 'QA-JAN-FEE-LINE',
+                        'booked_on' => '2027-01-31', 'amount_minor' => -50, 'description' => null],
+                    ['treasury_account_id' => (int) $bankId, 'bank_reference' => 'QA-JAN-REFUND-LINE',
+                        'booked_on' => '2027-01-31', 'amount_minor' => -10, 'description' => null],
+                ];
+                $payloadBytes = json_encode([$canonicalRecord, $canonicalLines], JSON_THROW_ON_ERROR);
+                $badBytes = json_encode([array_replace($canonicalRecord, ['closing_minor' => 4900]), $canonicalLines], JSON_THROW_ON_ERROR);
+                $janPeriod = (int) DB::table('financial_periods')->where('month', '2027-01')->sole()->id;
+                $pilotSnapshot = static fn (): array => [
+                    DB::table('bank_statements')->orderBy('id')->get()->all(),
+                    DB::table('bank_statement_lines')->orderBy('id')->get()->all(),
+                    DB::table('audit_events')->where('event', 'bank_statement.imported')->orderBy('id')->get()->all(),
+                ];
+                $beforePilot = $pilotSnapshot();
+                config(['database.connections.full_bank_executor' => array_replace(config('database.connections.'.$admin), [
+                    'url' => null, 'username' => 'water_full_bank_executor', 'password' => 'disposable_full_bank_executor', 'timezone' => '+00:00',
+                ])]);
+                try {
+                    $db->setDefaultConnection('full_authorizer');
+                    $issuer = app(\App\Services\FinancialOperationPermit::class);
+                    $ticket = $issuer->issue((int) $actor->id, $janPeriod, 'bank_statement_import', $payloadBytes);
+                    $badTicket = $issuer->issue((int) $actor->id, $janPeriod, 'bank_statement_import', $badBytes);
+                    $db->setDefaultConnection('full_bank_executor');
+                    $deny('INSERT INTO bank_statements (id) VALUES (999999999)');
+                    $deny('INSERT INTO bank_statement_lines (id) VALUES (999999999)');
+                    $deny('INSERT INTO audit_events (id) VALUES (999999999)');
+                    $executor = app(\App\Services\FinancialAuthorizedBankImport::class);
+                    foreach ([
+                        [str_repeat('f', 64), $payloadBytes, 'Financial permit missing, expired, used or mismatched'],
+                        [$ticket, $badBytes, 'Financial permit missing, expired, used or mismatched'],
+                        [$badTicket, $badBytes, 'Bank import totals do not reconcile'],
+                    ] as [$attemptTicket, $attemptPayload, $expectedError]) {
+                        try {
+                            $executor->execute($attemptTicket, (int) $actor->id, $janPeriod, $attemptPayload);
+                            $this->fail('Unauthorized or unbalanced bank statement imported.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644, (int) $error->errorInfo[1]);
+                            $this->assertSame($expectedError, $error->errorInfo[2]);
+                        }
+                        $db->setDefaultConnection($admin);
+                        $this->assertEquals($beforePilot, $pilotSnapshot());
+                        $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $badTicket), 'consumed_at' => null]);
+                        $db->setDefaultConnection('full_bank_executor');
+                    }
+                    $pilotStatementId = $executor->execute($ticket, (int) $actor->id, $janPeriod, $payloadBytes);
+                    try {
+                        $executor->execute($ticket, (int) $actor->id, $janPeriod, $payloadBytes);
+                        $this->fail('Successful import permit replayed.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644, (int) $error->errorInfo[1]);
+                        $this->assertSame('Financial permit missing, expired, used or mismatched', $error->errorInfo[2]);
+                    }
+                    $db->setDefaultConnection($admin);
+                    $this->assertDatabaseHas('bank_statements', ['id' => $pilotStatementId, 'content_hash' => hash('sha256', $payloadBytes)]);
+                    $this->assertDatabaseHas('audit_events', ['event' => 'bank_statement.imported', 'entity_id' => (string) $pilotStatementId, 'actor_user_id' => $actor->id]);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $ticket))->sole()->consumed_at);
+                } finally {
+                    $db->purge('full_bank_executor');
+                    $db->purge('full_authorizer');
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                }
                 $statement = $this->postJson($statementPath, $statementPayload, $requestHeaders)
                     ->assertOk()->assertJsonPath('statement_integrity_matches', true)
                     ->assertJsonPath('fully_matched', false)->json();
                 $statementId = $statement['statement']['id'];
+                $this->assertSame($pilotStatementId, (int) $statementId);
                 $lineId = DB::table('bank_statement_lines')->where('bank_statement_id', $statementId)
                     ->where('bank_reference', 'QA-JAN-FEE-LINE')->sole()->id;
                 $this->postJson($statementPath, $statementPayload, $requestHeaders)->assertOk()

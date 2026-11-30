@@ -80,7 +80,7 @@ jobs:
           test -n "$QA_CONTAINER"
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
           php artisan migrate:fresh --force
-          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install();'
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install();'
       - name: Provision restricted identities and negative grant fixture
         env:
           QA_CONTAINER: ${{ job.services.mysql.id }}
@@ -96,6 +96,8 @@ jobs:
           CREATE USER 'water_full_runtime'@'%' IDENTIFIED BY 'disposable_full_runtime';
           CREATE USER 'water_full_authorizer'@'%' IDENTIFIED BY 'disposable_full_authorizer';
           GRANT EXECUTE ON PROCEDURE water_test.financial_issue_operation_permit TO 'water_full_authorizer'@'%';
+          CREATE USER 'water_full_bank_executor'@'%' IDENTIFIED BY 'disposable_full_bank_executor';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_import_authorized_bank_statement TO 'water_full_bank_executor'@'%';
           CREATE USER 'water_full_excess'@'%' IDENTIFIED BY 'disposable_full_excess';
           GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_excess'@'%';
           GRANT INSERT ON water_test.subscribers TO 'water_full_excess'@'%';
