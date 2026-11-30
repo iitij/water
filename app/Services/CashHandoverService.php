@@ -134,16 +134,18 @@ final class CashHandoverService
             if (! $handover->exists || $handover->getKey() === null) {
                 throw new \RuntimeException('Cash handover was not persisted.');
             }
-            $audit = app(AuditLogger::class)->recordRequired('cash_handover.received', [
-                'entity_type' => CashHandover::class,
-                'entity_id' => $handover->id,
-                'actor_user_id' => $receiver->id,
-                'before' => ['received_minor' => $before],
-                'after' => $handover->toArray() + ['received_minor' => SignedMinor::add($before, $requested),
-                    'target_minor' => $target, 'subscriber_receipt_created' => false],
-            ]);
-            if (! $audit->exists || $audit->getKey() === null) {
-                throw new \RuntimeException('Cash handover requires a persisted audit event.');
+            if (! (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '')) {
+                $audit = app(AuditLogger::class)->recordRequired('cash_handover.received', [
+                    'entity_type' => CashHandover::class,
+                    'entity_id' => $handover->id,
+                    'actor_user_id' => $receiver->id,
+                    'before' => ['received_minor' => $before],
+                    'after' => $handover->toArray() + ['received_minor' => SignedMinor::add($before, $requested),
+                        'target_minor' => $target, 'subscriber_receipt_created' => false],
+                ]);
+                if (! $audit->exists || $audit->getKey() === null) {
+                    throw new \RuntimeException('Cash handover requires a persisted audit event.');
+                }
             }
             return $handover;
         }, 3);

@@ -126,6 +126,12 @@ final class FinancialCashSessionRoutine
                                 effective_on, evidence_reference, posted_by, created_at, updated_at)
                             VALUES (p_account, funding_value, 'collector_funding', -p_minor, p_day, p_reference,
                                 p_actor, p_recorded, p_recorded);
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'treasury.collector_funded','cash_session_funding',CAST(funding_value AS CHAR),
+                                JSON_OBJECT('cash_session_id',session_value,'treasury_account_id',p_account,'amount_minor',p_minor,
+                                    'reference',p_reference,'evidence',p_evidence,'issued_by',p_actor,'issued_on',CAST(p_day AS CHAR),
+                                    'posting_id',LAST_INSERT_ID(),'subscriber_receipt_created',JSON_EXTRACT('false','$')),
+                                'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
                     ELSE
                         IF p_collector IS NOT NULL OR p_square IS NOT NULL OR p_account IS NOT NULL

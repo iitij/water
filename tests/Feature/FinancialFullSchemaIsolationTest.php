@@ -1381,6 +1381,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $handoverId = $treasuryHttp($sessionPath.'/handovers', $handoverPayload,
                 $issued->plainTextToken)->assertOk()->json('handover.id');
             $this->assertNotNull($handoverId);
+            $atomicHandover = \App\Models\AuditEvent::query()->where('event','cash_handover.received')
+                ->where('entity_id',(string) $handoverId)->sole();
+            $this->assertSame('internal', $atomicHandover->source);
+            $this->assertFalse($atomicHandover->after['subscriber_receipt_created']);
+            $this->assertSame((int) $handoverId, (int) $atomicHandover->after['id']);
             $treasuryHttp($sessionPath.'/handovers', $handoverPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('handover.id', $handoverId);
             $this->assertFalse($deliver()['registry_created']);

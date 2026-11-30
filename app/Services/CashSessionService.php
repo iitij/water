@@ -257,11 +257,13 @@ class CashSessionService
                 'created_at' => now(), 'updated_at' => now(),
                 ]);
             }
-            $this->requiredAudit('treasury.collector_funded', [
-                'entity_type' => 'cash_session_funding', 'entity_id' => $fundingId,
-                'actor_user_id' => $issuer->id,
-                'after' => $funding + ['posting_id' => $postingId, 'subscriber_receipt_created' => false],
-            ]);
+            if (! $bound) {
+                $this->requiredAudit('treasury.collector_funded', [
+                    'entity_type' => 'cash_session_funding', 'entity_id' => $fundingId,
+                    'actor_user_id' => $issuer->id,
+                    'after' => $funding + ['posting_id' => $postingId, 'subscriber_receipt_created' => false],
+                ]);
+            }
             $this->auditOpening($session, $issuer);
             return $session->fresh();
         }, 3);

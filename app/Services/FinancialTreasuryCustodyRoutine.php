@@ -180,6 +180,17 @@ final class FinancialTreasuryCustodyRoutine
                             INSERT INTO cash_handovers (cash_session_id,received_by,amount,reference,received_on,evidence,created_at,updated_at)
                             VALUES (p_first,p_actor,p_minor / 100.00,p_reference,p_day,p_evidence,p_recorded,p_recorded);
                             SET doc_id = LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'cash_handover.received',CONVERT(UNHEX('__HANDOVER_TYPE__') USING utf8mb4),CAST(doc_id AS CHAR),
+                                JSON_OBJECT('received_minor',CAST(prior_value AS SIGNED)),
+                                JSON_OBJECT('id',doc_id,'cash_session_id',p_first,'received_by',p_actor,
+                                    'amount',CAST(CAST(p_minor / 100 AS DECIMAL(14,2)) AS CHAR),'reference',p_reference,
+                                    'received_on',CONCAT(CAST(p_day AS CHAR),'T00:00:00.000000Z'),'evidence',p_evidence,
+                                    'created_at',DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),
+                                    'updated_at',DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),
+                                    'received_minor',CAST(prior_value+p_minor AS SIGNED),'target_minor',CAST(counted_value*100 AS SIGNED),
+                                    'subscriber_receipt_created',JSON_EXTRACT('false','$')),
+                                'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
                     END IF;
                     RELEASE SAVEPOINT water_treasury_custody;
@@ -187,7 +198,10 @@ final class FinancialTreasuryCustodyRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__', strtoupper(bin2hex(User::class)), $sql));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__USER_TYPE__' => strtoupper(bin2hex(User::class)),
+            '__HANDOVER_TYPE__' => strtoupper(bin2hex(CashHandover::class)),
+        ]));
     }
 
     public function opening(array $record, User $actor, GatedTreasuryOpeningFundingWriter $writer): int
