@@ -25,9 +25,9 @@ final class FinancialReceiptCorrectionRoutine
         $sql = <<<'SQL'
             (IN p_period BIGINT UNSIGNED, IN p_kind VARCHAR(16), IN p_payment BIGINT UNSIGNED,
              IN p_actor BIGINT UNSIGNED, IN p_destination BIGINT UNSIGNED, IN p_minor BIGINT,
-             IN p_reference VARCHAR(150), IN p_method VARCHAR(24), IN p_day DATE,
+             IN p_reference VARCHAR(150), IN p_method VARCHAR(150), IN p_day DATE,
              IN p_reason TEXT, IN p_evidence TEXT, IN p_recorded DATETIME)
-            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+            MODIFIES SQL DATA SQL SECURITY DEFINER main: BEGIN
                 DECLARE scope_value VARCHAR(64) DEFAULT NULL;
                 DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE issuer_value BIGINT UNSIGNED DEFAULT NULL;
@@ -42,6 +42,7 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE prior_value DECIMAL(65,0);
                 DECLARE balance_value DECIMAL(65,0);
                 DECLARE doc_value BIGINT UNSIGNED;
+                DECLARE intent_value JSON DEFAULT NULL;
                 SAVEPOINT water_receipt_correction;
                 ROLLBACK TO SAVEPOINT water_receipt_correction;
                 BEGIN
@@ -54,7 +55,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -67,6 +68,38 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF BINARY p_kind=BINARY 'request' THEN
+                        IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
+                            OR NOT COALESCE(p_destination>0 AND p_minor BETWEEN 1 AND 999999999999
+                                AND REGEXP_LIKE(p_reference,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                                AND CHAR_LENGTH(TRIM(p_method)) BETWEEN 3 AND 150,0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web')
+                            OR NOT EXISTS (SELECT 1 FROM payments WHERE id=p_payment AND deleted_at IS NULL AND user_id<>p_actor FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM treasury_accounts WHERE id=p_destination AND channel='cash' AND opening_on<=p_day FOR UPDATE)
+                            OR NOT (EXISTS (SELECT 1 FROM held_cash_active_releases WHERE treasury_account_id=p_destination FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM audit_events WHERE event='treasury.held_release_activated'
+                                    AND entity_type='held_cash_active_release' AND JSON_EXTRACT(`after`,'$.treasury_account_id')=p_destination FOR UPDATE))
+                            OR EXISTS (SELECT 1 FROM audit_events WHERE event='financial.completed_cash_refund_requested'
+                                AND (entity_id=p_reference OR BINARY JSON_UNQUOTE(JSON_EXTRACT(`after`,'$.reference'))=BINARY p_method) FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference=BINARY p_method FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE operation_uuid=p_reference FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund request invalid';
+                        END IF;
+                        SET intent_value=JSON_OBJECT('payment_id',p_payment,'account_id',p_destination,
+                            'amount',CAST(CAST(p_minor/100 AS DECIMAL(12,2)) AS CHAR),
+                            'reference',p_method,'date',CAST(p_day AS CHAR),'reason',p_reason,'evidence',p_evidence,
+                            'operation_uuid',p_reference,'requested_by',p_actor);
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.completed_cash_refund_requested','completed_cash_refund_request',p_reference,
+                            intent_value,'internal',p_recorded,p_recorded,p_recorded);
+                        SET doc_value=LAST_INSERT_ID();
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS id;
+                        LEAVE main;
+                    END IF;
                     SELECT subscriber_id, user_id, cash_session_id, meter_id, retired_meter_id, amount, payment_date, payment_method
                         INTO subscriber_value, collector_value, session_value, meter_value, retired_value, amount_value, date_value, method_value
                         FROM payments WHERE id = p_payment AND deleted_at IS NULL AND voided_at IS NULL AND void_requested_at IS NULL FOR UPDATE;
@@ -144,6 +177,17 @@ final class FinancialReceiptCorrectionRoutine
         DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
             '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)),
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
+        ]));
+    }
+
+    public function requestCompletedRefund(array $intent): \App\Models\AuditEvent
+    {
+        $context = FinancialWriteGate::currentContext();
+        return \App\Models\AuditEvent::query()->findOrFail($this->call([
+            $context['period_id'], 'request', $intent['payment_id'], $intent['requested_by'], $intent['account_id'],
+            \App\Support\FinancialAmount::parse($intent['amount'])->minor,
+            $intent['operation_uuid'], $intent['reference'], $intent['date'], $intent['reason'], $intent['evidence'],
+            now()->utc()->format('Y-m-d H:i:s'),
         ]));
     }
 

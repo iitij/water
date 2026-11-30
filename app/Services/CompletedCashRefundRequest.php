@@ -108,9 +108,15 @@ final class CompletedCashRefundRequest
                 || DB::table('financial_posting_operations')->where('operation_uuid', $intent['operation_uuid'])->exists()) {
                 throw new DomainException('completed_cash_refund_request_conflict');
             }
-            $this->recordDocument(self::EVENT, [
-                'entity_type' => 'completed_cash_refund_request', 'entity_id' => $intent['operation_uuid'],
-                'actor_user_id' => $actor->id, 'after' => $intent, 'source' => 'internal']);
+            if (FinancialCashControlRoutine::enabled()) {
+                $row = app(FinancialReceiptCorrectionRoutine::class)->requestCompletedRefund($intent);
+                $this->assertIntent($row, $intent);
+                FinancialWriteGate::recordRefundDocument($row);
+            } else {
+                $this->recordDocument(self::EVENT, [
+                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $intent['operation_uuid'],
+                    'actor_user_id' => $actor->id, 'after' => $intent, 'source' => 'internal']);
+            }
             return ['operation_uuid' => $intent['operation_uuid'], 'created' => true,
                 'status' => 'pending', 'incident_unresolved' => true];
         });
