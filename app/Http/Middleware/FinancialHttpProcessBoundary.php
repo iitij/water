@@ -20,6 +20,7 @@ final class FinancialHttpProcessBoundary
     public function handle(Request $request, Closure $next): Response
     {
         $roles = [
+            'refund_verifier' => config('database.financial_refund_verifier_worker') === true,
             'bank_import' => config('database.financial_bank_import_worker') === true,
             'reader' => config('database.financial_front_read_worker') === true,
             'runtime' => config('database.financial_http_write_worker') === true,
@@ -30,7 +31,7 @@ final class FinancialHttpProcessBoundary
         $bound = false;
         foreach (['financial_runtime_identity', 'financial_review_worker_identity',
             'financial_close_worker_identity', 'financial_bank_authorizer_identity', 'financial_bank_executor_identity', 'financial_reader_identity',
-            'financial_front_read_identity'] as $key) {
+            'financial_front_read_identity', 'financial_refund_verifier_identity'] as $key) {
             $value = config('database.'.$key);
             if ($value !== null && $value !== '') $bound = true;
         }
@@ -39,7 +40,7 @@ final class FinancialHttpProcessBoundary
         $enforce = ! app()->environment('testing')
             || config('database.financial_test_http_process_boundary') === true;
         if (count($selected) > 1 || in_array('review', $selected, true)
-            || in_array('close', $selected, true)) {
+            || in_array('close', $selected, true) || in_array('refund_verifier', $selected, true)) {
             abort(503);
         }
         if ($bound && $enforce && $selected === []) abort(503);
