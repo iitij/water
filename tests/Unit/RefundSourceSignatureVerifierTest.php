@@ -47,6 +47,30 @@ final class RefundSourceSignatureVerifierTest extends TestCase
         $verifier->verifyCurrentBinding(array_replace($document, ['claimed_amount' => '12.35']), $binding);
     }
 
+    public function test_batch_permit_binds_canonical_members_and_confirmation(): void
+    {
+        $routine = \App\Services\FinancialReceiptCorrectionRoutine::class;
+        $ids = ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' => 20, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' => 10];
+        $binding = ['account_id' => 4, 'count_id' => 5, 'sources' => [
+            ['proposal_id' => 10, 'attestation_id' => 30], ['proposal_id' => 20, 'attestation_id' => 40],
+        ]];
+        $confirmation = 'Synthetic independent group confirmation';
+        $payload = $routine::signedBatchPayload(4, 5, $ids, $binding, $confirmation, '2026-11-25');
+        $this->assertSame($payload, $routine::signedBatchPayload(4, 5, array_reverse($ids, true), $binding, $confirmation, '2026-11-25'));
+        $changed = $binding;
+        $changed['sources'][1]['attestation_id'] = 41;
+        foreach ([
+            $routine::signedBatchPayload(4, 5, $ids, $changed, $confirmation, '2026-11-25'),
+            $routine::signedBatchPayload(4, 5, array_slice($ids, 1, null, true), $binding, $confirmation, '2026-11-25'),
+            $routine::signedBatchPayload(4, 5, $ids, $binding, $confirmation.' changed', '2026-11-25'),
+            $routine::signedBatchPayload(4, 5, $ids, $binding, $confirmation, '2026-11-26'),
+            $routine::signedBatchPayload(6, 5, $ids, $binding, $confirmation, '2026-11-25'),
+            $routine::signedBatchPayload(4, 6, $ids, $binding, $confirmation, '2026-11-25'),
+        ] as $modified) {
+            $this->assertNotSame(hash('sha256', $payload), hash('sha256', $modified));
+        }
+    }
+
     public function test_archive_is_historical_only_and_revocation_blocks_live_verification(): void
     {
         $pair = sodium_crypto_sign_seed_keypair(str_repeat('C', SODIUM_CRYPTO_SIGN_SEEDBYTES));
