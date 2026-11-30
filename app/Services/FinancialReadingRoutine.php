@@ -18,6 +18,7 @@ final class FinancialReadingRoutine
     public const RECORD = 'financial_record_observation';
     public const LINK = 'financial_link_invoice_observations';
     public const IMAGE = 'financial_attach_observation_image';
+    public const INTENT = 'financial_capture_observation_intent';
 
     public function install(): void
     {
@@ -233,10 +234,87 @@ final class FinancialReadingRoutine
                 END;
             END
             SQL;
-        foreach ([self::RECORD => $record, self::IMAGE => $image, self::LINK => $link] as $name => $sql) {
+        $intent = <<<'SQL'
+            (IN p_id BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED, IN p_notes TEXT, IN p_recorded DATETIME)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE scope_value VARCHAR(64);
+                DECLARE meter_value BIGINT UNSIGNED;
+                DECLARE sync_value VARCHAR(36);
+                DECLARE configured_value BOOLEAN DEFAULT FALSE;
+                DECLARE eligible_value BOOLEAN DEFAULT FALSE;
+                DECLARE digest_value CHAR(40);
+                DECLARE uuid_value CHAR(36);
+                DECLARE pending_value JSON;
+                DECLARE next_id BIGINT UNSIGNED;
+                DECLARE previous_id BIGINT UNSIGNED DEFAULT 0;
+                DECLARE row_value JSON;
+                DECLARE result_value BIGINT UNSIGNED;
+                SAVEPOINT water_observation_intent;
+                ROLLBACK TO SAVEPOINT water_observation_intent;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_observation_intent;
+                        RELEASE SAVEPOINT water_observation_intent;
+                        RESIGNAL;
+                    END;
+                    SELECT scope_key INTO scope_value FROM financial_scopes WHERE scope_key='water'
+                        AND mode='ACTIVE' AND active_freeze_uuid IS NULL FOR UPDATE;
+                    SELECT meter_id,sync_uuid INTO meter_value,sync_value FROM readings
+                        WHERE id=p_id AND created_by=p_actor AND deleted_at IS NULL AND is_invoiced=0
+                        AND invoice_id IS NULL FOR UPDATE;
+                    IF scope_value IS NULL OR meter_value IS NULL OR sync_value IS NULL OR p_recorded IS NULL
+                        OR @@SESSION.foreign_key_checks<>1 OR @@SESSION.unique_checks<>1
+                        OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                        OR NOT __AUTHORITY__
+                        OR EXISTS (SELECT 1 FROM audit_events WHERE BINARY event=BINARY 'financial.reading_auto_invoice_intent'
+                            AND HEX(entity_type)='__READING_TYPE__' AND BINARY entity_id=BINARY CAST(p_id AS CHAR) FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Observation intent invalid';
+                    END IF;
+                    SET configured_value=EXISTS(SELECT 1 FROM settings WHERE BINARY `key`=BINARY 'auto_issue_invoice_on_reading'
+                        AND LOWER(TRIM(`value`)) IN ('1','true','on','yes') FOR UPDATE);
+                    SET eligible_value=configured_value AND (EXISTS(SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                        WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__' AND BINARY r.name=BINARY 'super_admin'
+                        AND BINARY r.guard_name=BINARY 'web')
+                        OR EXISTS(SELECT 1 FROM permissions q WHERE BINARY q.name=BINARY 'Create:Invoice' AND BINARY q.guard_name=BINARY 'web'
+                            AND (EXISTS(SELECT 1 FROM model_has_permissions m WHERE m.permission_id=q.id
+                                AND m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__')
+                                OR EXISTS(SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id=m.role_id
+                                    WHERE rp.permission_id=q.id AND m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'))));
+                    SET digest_value=SHA1(CONCAT(UNHEX('6ba7b8119dad11d180b400c04fd430c8'),'water:reading:auto:',p_id,':',sync_value));
+                    SET uuid_value=CONCAT(SUBSTRING(digest_value,1,8),'-',SUBSTRING(digest_value,9,4),'-5',
+                        SUBSTRING(digest_value,14,3),'-',LOWER(CONV((CONV(SUBSTRING(digest_value,17,1),16,10) & 3) | 8,10,16)),
+                        SUBSTRING(digest_value,18,3),'-',SUBSTRING(digest_value,21,12));
+                    SET pending_value=JSON_ARRAY();
+                    IF eligible_value THEN
+                        pending_loop: LOOP
+                            SET next_id=NULL;
+                            SELECT id,JSON_ARRAY(CAST(id AS SIGNED),CAST(current_reading AS CHAR),CAST(previous_reading AS CHAR),
+                                COALESCE(CAST(reading_date AS CHAR),''),COALESCE(CAST(actual_reading_date AS CHAR),''),
+                                COALESCE(CAST(period_start AS CHAR),''),COALESCE(CAST(period_end AS CHAR),''),period_basis)
+                                INTO next_id,row_value FROM readings WHERE meter_id=meter_value AND deleted_at IS NULL
+                                AND is_invoiced=0 AND id>previous_id ORDER BY id LIMIT 1 FOR UPDATE;
+                            IF next_id IS NULL THEN LEAVE pending_loop; END IF;
+                            SET pending_value=JSON_ARRAY_APPEND(pending_value,'$',row_value);
+                            SET previous_id=next_id;
+                        END LOOP;
+                    END IF;
+                    INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'financial.reading_auto_invoice_intent',CONVERT(UNHEX('__READING_TYPE__') USING utf8mb4),
+                            CAST(p_id AS CHAR),JSON_OBJECT('meter_id',CAST(meter_value AS SIGNED),'operation_uuid',uuid_value,'notes',p_notes,
+                                'configured',IF(configured_value,JSON_EXTRACT('true','$'),JSON_EXTRACT('false','$')),
+                                'eligible',IF(eligible_value,JSON_EXTRACT('true','$'),JSON_EXTRACT('false','$')),'pending',pending_value),
+                            'internal',p_recorded,p_recorded,p_recorded);
+                    SET result_value=LAST_INSERT_ID();
+                    RELEASE SAVEPOINT water_observation_intent;
+                    SELECT result_value AS id;
+                END;
+            END
+            SQL;
+        foreach ([self::RECORD => $record, self::IMAGE => $image, self::LINK => $link, self::INTENT => $intent] as $name => $sql) {
             $sql = str_replace('__AUTHORITY__', $authority, $sql);
             DB::unprepared('CREATE PROCEDURE '.$name.strtr($sql, [
                 '__USER_TYPE__' => strtoupper(bin2hex(User::class)), '__INVOICE_TYPE__' => strtoupper(bin2hex(Invoice::class)),
+                '__READING_TYPE__' => strtoupper(bin2hex(Reading::class)),
             ]));
         }
     }
@@ -270,6 +348,22 @@ final class FinancialReadingRoutine
             throw new \DomainException('observation_result_mismatch');
         }
         return $actual;
+    }
+
+    public function captureIntent(Reading $reading, User $actor, ?string $notes): \App\Models\AuditEvent
+    {
+        if (DB::transactionLevel() < 1 || config('database.financial_http_write_worker') !== true
+            || (int) request()->user()?->id !== (int) $actor->id) {
+            throw new \DomainException('observation_actor_invalid');
+        }
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::INTENT.'(?,?,?,?)');
+        try {
+            $statement->execute([$reading->id, $actor->id, $notes, now()->utc()->format('Y-m-d H:i:s')]);
+            $id = (int) $statement->fetchColumn();
+        } finally {
+            $statement->closeCursor();
+        }
+        return \App\Models\AuditEvent::query()->findOrFail($id);
     }
 
     public function image(Reading $reading, User $actor, string $path): void
