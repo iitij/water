@@ -227,8 +227,28 @@ final class CustodyShortageLossDecision
 
     private function record(string $event, int $id, User $actor, array $payload): AuditEvent
     {
-        $row = app(AuditLogger::class)->recordRequired($event, ['entity_type' => 'custody_shortage_loss',
-            'entity_id' => $id, 'actor_user_id' => (int) $actor->id, 'after' => $payload, 'source' => 'internal']);
+        if (FinancialCashControlRoutine::enabled()) {
+            if ($event === self::PROPOSED) {
+                $binding = ['prior_recovery' => $payload['prior_recovery'],
+                    'reason' => $payload['reason'], 'evidence' => $payload['evidence']];
+                $kind = 'propose_loss';
+            } else {
+                $p = $this->find(self::PROPOSED, $id)->after;
+                $source = ['session_id' => $p['session_id'], 'collector_id' => $p['collector_id'],
+                    'count_approval_id' => $p['count_approval_id'], 'shortage_minor' => $p['shortage_minor']];
+                $preimage = [$source, $p['proposed_by'], $p['proposed_on'], $p['reason'], $p['evidence']];
+                if ($p['prior_recovery'] !== null) $preimage[] = $p['prior_recovery'];
+                $binding = ['payload' => json_encode($preimage, JSON_THROW_ON_ERROR)];
+                $kind = 'approve_loss';
+            }
+            $row = app(FinancialCashControlRoutine::class)->shortageLoss($kind, $id, (int) $actor->id, $binding);
+            if (! $this->sameDocument($row->after, $payload)) {
+                throw new DomainException('shortage_loss_document_mismatch');
+            }
+        } else {
+            $row = app(AuditLogger::class)->recordRequired($event, ['entity_type' => 'custody_shortage_loss',
+                'entity_id' => $id, 'actor_user_id' => (int) $actor->id, 'after' => $payload, 'source' => 'internal']);
+        }
         FinancialWriteGate::recordShortageDocument($row);
         return $row;
     }
