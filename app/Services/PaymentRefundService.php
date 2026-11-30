@@ -136,7 +136,10 @@ final class PaymentRefundService
                 'amount' => $amount, 'disbursement_reference' => $reference, 'method' => $method,
                 'disbursed_on' => $date, 'reason' => $reason, 'evidence' => $evidence,
             ]);
-            if (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_refund_writer_required');
+                $refund = app(FinancialReceiptCorrectionRoutine::class)->refund($refund, $gatedWriter);
+            } elseif (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Refund document was not persisted.');
             }
             $movement = $ledger->recordTransaction($subscriber, 'payment_refund',

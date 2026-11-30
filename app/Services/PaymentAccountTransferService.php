@@ -102,7 +102,10 @@ final class PaymentAccountTransferService
                 'reason' => $reason,
                 'evidence' => $evidence,
             ]);
-            if (! $transfer->save(['financial_correction_writer' => $gatedWriter])) {
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_subscriber_transfer_writer_required');
+                $transfer = app(FinancialReceiptCorrectionRoutine::class)->transfer($transfer, $gatedWriter);
+            } elseif (! $transfer->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Transfer document was not persisted.');
             }
             $out = $ledger->reverseDocument($from, $receipt, 'payment', reversalWriter: $gatedWriter);

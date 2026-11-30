@@ -375,6 +375,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                     $deny('UPDATE transactions SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO transactions (id) SELECT id FROM transactions WHERE 1 = 0');
+                    $deny('INSERT INTO payment_refunds (id) SELECT id FROM payment_refunds WHERE 1 = 0');
+                    $deny('INSERT INTO payment_account_transfers (id) SELECT id FROM payment_account_transfers WHERE 1 = 0');
                     $this->assertTrue($report[$role]['append_only_write_isolated'], json_encode($report));
                     foreach (['financial_posting_operations', 'financial_posting_events', 'treasury_postings',
                         'payment_allocation_revisions', 'payment_allocations', 'cash_session_fundings', 'cash_handovers',

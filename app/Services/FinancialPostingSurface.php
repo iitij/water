@@ -14,8 +14,6 @@ final class FinancialPostingSurface
     private const INSERT_FAMILIES = [
         'billing_receipts_allocations' => [
             'subscribers',
-            'payment_refunds',
-            'payment_account_transfers',
         ],
         'treasury_custody_transfers' => [
             'treasury_accounts',

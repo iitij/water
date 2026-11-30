@@ -83,3 +83,7 @@ All three workflows passed at 0cf0f93. The next candidate removes runtime direct
 ## Observation and invoice link checkpoint
 
 All three workflows passed at a35c647. Candidate removes direct runtime reading INSERT/UPDATE, adds a source-derived physical observation procedure, original-actor image attachment and a period-locked link/cancel routine requiring exact tariff details and reversal on unlink. Physical observation remains committed separately from invoice issuance; existing HTTP permission, chain validation, auto-invoice intent and replay are retained. Raw procedure actor identity is not independently authenticated, and production/web admin provisioning is still open. 23 INSERT tables and three financial UPDATE tables remain pending CI.
+
+## Receipt correction checkpoint
+
+All three workflows passed at 4aa68ec. Candidate removes direct INSERT of refund and receipt transfer documents. Fixed source-derived routine verifies registered receipt, approved custody, actor separation, refund capacity and open invoice settlement, or full-value reassignment to a distinct account. Parent gate retains completed-cash signed review, treasury posting, audit, allocation and complete registry effects. Raw procedure is not independent parent operation authorization; no production activation claimed. 21 direct INSERT tables and three financial UPDATE tables remain pending CI.

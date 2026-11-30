@@ -1,0 +1,202 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\Payment;
+use App\Models\PaymentRefund;
+use App\Models\PaymentAccountTransfer;
+use Illuminate\Support\Facades\DB;
+
+/** Source-constrained correction documents. The enclosing authenticated
+ * writer retains independent evidence, treasury liquidity, ledger,
+ * allocation and registry verification. This procedure alone is not
+ * authorization to disburse money or to complete a correction. */
+final class FinancialReceiptCorrectionRoutine
+{
+    public const NAME = 'financial_record_receipt_correction';
+
+    public function install(): void
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql') {
+            throw new \LogicException('Receipt correction requires candidate MySQL.');
+        }
+        $sql = <<<'SQL'
+            (IN p_period BIGINT UNSIGNED, IN p_kind VARCHAR(16), IN p_payment BIGINT UNSIGNED,
+             IN p_actor BIGINT UNSIGNED, IN p_destination BIGINT UNSIGNED, IN p_minor BIGINT,
+             IN p_reference VARCHAR(150), IN p_method VARCHAR(24), IN p_day DATE,
+             IN p_reason TEXT, IN p_evidence TEXT, IN p_recorded DATETIME)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE scope_value VARCHAR(64) DEFAULT NULL;
+                DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE issuer_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE subscriber_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE collector_value BIGINT UNSIGNED;
+                DECLARE session_value BIGINT UNSIGNED;
+                DECLARE meter_value BIGINT UNSIGNED;
+                DECLARE retired_value BIGINT UNSIGNED;
+                DECLARE amount_value DECIMAL(12,2);
+                DECLARE date_value DATE;
+                DECLARE method_value VARCHAR(32);
+                DECLARE prior_value DECIMAL(65,0);
+                DECLARE balance_value DECIMAL(65,0);
+                DECLARE doc_value BIGINT UNSIGNED;
+                SAVEPOINT water_receipt_correction;
+                ROLLBACK TO SAVEPOINT water_receipt_correction;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_receipt_correction;
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(p_payment > 0 AND p_actor > 0 AND p_recorded IS NOT NULL
+                        AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
+                        AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000
+                        AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer'), 0)
+                        OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
+                    END IF;
+                    SELECT scope_key INTO scope_value FROM financial_scopes WHERE scope_key = 'water'
+                        AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
+                        AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
+                    SELECT id INTO period_value FROM financial_periods WHERE id = p_period AND scope_key = 'water'
+                        AND state = 'OPEN' AND start_on = CONCAT(month, '-01') AND next_on = DATE_ADD(start_on, INTERVAL 1 MONTH)
+                        AND p_day >= start_on AND p_day < next_on
+                        AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
+                    SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    SELECT subscriber_id, user_id, cash_session_id, meter_id, retired_meter_id, amount, payment_date, payment_method
+                        INTO subscriber_value, collector_value, session_value, meter_value, retired_value, amount_value, date_value, method_value
+                        FROM payments WHERE id = p_payment AND deleted_at IS NULL AND voided_at IS NULL AND void_requested_at IS NULL FOR UPDATE;
+                    IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL OR subscriber_value IS NULL
+                        OR amount_value <= 0 OR collector_value = p_actor
+                        OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = subscriber_value AND deleted_at IS NULL FOR UPDATE)
+                        OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
+                        OR (session_value IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cash_sessions
+                            WHERE id = session_value AND state = 'approved' AND user_id <> p_actor FOR UPDATE))
+                        OR EXISTS (SELECT 1 FROM closed_cash_corrections WHERE duplicate_of_id = p_payment FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM payment_account_transfers WHERE payment_id = p_payment FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM transactions WHERE HEX(reference_type) = '__PAYMENT_TYPE__'
+                            AND reference_id = p_payment AND type = 'payment_reversal' FOR UPDATE)
+                        OR NOT EXISTS (SELECT 1 FROM transactions t JOIN financial_posting_events e
+                            ON e.source_type = 'ledger_transaction' AND e.leg = 'subscriber' AND e.scope_key = 'water'
+                            AND BINARY e.source_id = BINARY CAST(t.id AS CHAR)
+                            WHERE HEX(t.reference_type) = '__PAYMENT_TYPE__' AND t.reference_id = p_payment
+                            AND t.type = 'payment' AND t.deleted_at IS NULL AND t.subscriber_id = subscriber_value
+                            AND t.meter_id <=> meter_value AND t.retired_meter_id <=> retired_value
+                            AND t.amount = amount_value AND e.amount_minor = amount_value * 100 FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction source invalid';
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                        WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                        AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE)
+                        AND (BINARY p_kind = BINARY 'refund' OR
+                            (SELECT COUNT(DISTINCT q.name) FROM permissions q WHERE BINARY q.guard_name = BINARY 'web'
+                                AND q.name IN ('cash_sessions.approve','payments.void.approve')
+                                AND (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id = q.id
+                                    AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
+                                    OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id = m.role_id
+                                        WHERE rp.permission_id = q.id AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'))) <> 2) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction actor invalid';
+                    END IF;
+                    IF BINARY p_kind = BINARY 'refund' THEN
+                        SELECT COALESCE(SUM(amount * 100),0) INTO prior_value FROM payment_refunds WHERE payment_id = p_payment FOR UPDATE;
+                        SELECT COALESCE(SUM(amount * 100),0) INTO balance_value FROM transactions WHERE subscriber_id = subscriber_value AND deleted_at IS NULL FOR UPDATE;
+                        IF p_destination IS NOT NULL OR NOT COALESCE(p_minor > 0 AND p_minor <= 999999999999
+                            AND p_minor <= amount_value * 100 - prior_value AND p_minor <= balance_value
+                            AND p_day >= date_value AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
+                            AND BINARY p_method IN (BINARY 'treasury_cash', BINARY 'bank_transfer'), 0)
+                            OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference = BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM invoices WHERE subscriber_id = subscriber_value AND deleted_at IS NULL
+                                AND status NOT IN ('draft','cancelled') AND amount_paid < total_amount FOR UPDATE)
+                            OR (method_value IN ('check','bank_transfer') AND NOT EXISTS (
+                                SELECT 1 FROM treasury_bank_collections c JOIN treasury_postings t ON t.treasury_bank_collection_id = c.id
+                                JOIN financial_posting_events e ON e.source_type = 'treasury_posting' AND e.scope_key = 'water'
+                                    AND BINARY e.source_id = BINARY CAST(t.id AS CHAR)
+                                WHERE c.payment_id = p_payment AND t.kind = 'bank_collection' AND t.amount_minor = amount_value * 100 FOR UPDATE)) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt refund capacity or evidence invalid';
+                        END IF;
+                        INSERT INTO payment_refunds (payment_id, subscriber_id, recorded_by, amount, disbursement_reference,
+                            method, disbursed_on, reason, evidence, created_at, updated_at)
+                        VALUES (p_payment, subscriber_value, p_actor, p_minor / 100.00, p_reference, p_method,
+                            p_day, p_reason, p_evidence, p_recorded, p_recorded);
+                    ELSE
+                        IF NOT COALESCE(p_destination > 0 AND p_destination <> subscriber_value
+                            AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)), 0)
+                            OR p_minor IS NOT NULL OR p_reference IS NOT NULL OR p_method IS NOT NULL
+                            OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = p_destination AND deleted_at IS NULL FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM payment_refunds WHERE payment_id = p_payment FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_bank_collections WHERE payment_id = p_payment FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transfer destination invalid';
+                        END IF;
+                        INSERT INTO payment_account_transfers (payment_id, from_subscriber_id, to_subscriber_id, approved_by,
+                            amount, reason, evidence, created_at, updated_at)
+                        VALUES (p_payment, subscriber_value, p_destination, p_actor, amount_value, p_reason, p_evidence, p_recorded, p_recorded);
+                    END IF;
+                    SET doc_value = LAST_INSERT_ID();
+                    RELEASE SAVEPOINT water_receipt_correction;
+                    SELECT doc_value AS id;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)),
+            '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
+        ]));
+    }
+
+    public function refund(PaymentRefund $expected, GatedRefundWriter $writer): PaymentRefund
+    {
+        $expected->assertGatedWriter($writer);
+        $context = FinancialWriteGate::currentContext();
+        $actual = PaymentRefund::query()->findOrFail($this->call([
+            $context['period_id'], 'refund', $expected->payment_id, $expected->recorded_by, null,
+            \App\Support\FinancialAmount::parse($expected->amount)->minor,
+            $expected->disbursement_reference, $expected->method, $expected->disbursed_on->toDateString(),
+            $expected->reason, $expected->evidence, now()->utc()->format('Y-m-d H:i:s'),
+        ]));
+        $this->verify($actual, $expected, ['payment_id', 'subscriber_id', 'recorded_by']);
+        if ($actual->disbursed_on->toDateString() !== $expected->disbursed_on->toDateString()
+            || $actual->disbursement_reference !== $expected->disbursement_reference || $actual->method !== $expected->method) {
+            throw new \DomainException('receipt_correction_result_mismatch');
+        }
+        return $actual;
+    }
+
+    public function transfer(PaymentAccountTransfer $expected, GatedInvoiceTransferWriter $writer): PaymentAccountTransfer
+    {
+        $expected->assertGatedWriter($writer);
+        $context = FinancialWriteGate::currentContext();
+        $actual = PaymentAccountTransfer::query()->findOrFail($this->call([
+            $context['period_id'], 'transfer', $expected->payment_id, $expected->approved_by,
+            $expected->to_subscriber_id, null, null, null, $context['effective_on'],
+            $expected->reason, $expected->evidence, now()->utc()->format('Y-m-d H:i:s'),
+        ]));
+        $this->verify($actual, $expected, ['payment_id', 'from_subscriber_id', 'to_subscriber_id', 'approved_by']);
+        return $actual;
+    }
+
+    private function call(array $parameters): int
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',', array_fill(0, 12, '?')).')');
+        try {
+            $statement->execute($parameters);
+            return (int) $statement->fetchColumn();
+        } finally {
+            $statement->closeCursor();
+        }
+    }
+
+    private function verify(PaymentRefund|PaymentAccountTransfer $actual, PaymentRefund|PaymentAccountTransfer $expected, array $ids): void
+    {
+        foreach ($ids as $field) {
+            if ((int) $actual->$field !== (int) $expected->$field) throw new \DomainException('receipt_correction_result_mismatch');
+        }
+        foreach (['amount', 'reason', 'evidence'] as $field) {
+            if ($actual->$field !== $expected->$field) throw new \DomainException('receipt_correction_result_mismatch');
+        }
+    }
+}
