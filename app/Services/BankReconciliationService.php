@@ -52,7 +52,29 @@ final class BankReconciliationService
     public function assertEvidenceRangeOpen(string $from, string $to): void
     {
         $context = FinancialWriteGate::currentContext();
-        if ($context['scope'] !== 'water' || $from > $to) {
+        if ($context['scope'] !== 'water') {
+            throw new \DomainException('bank_evidence_period_range_invalid');
+        }
+        $this->assertLockedEvidenceRange($from, $to);
+    }
+
+    /** An isolated verifier may read the same locked range without acquiring
+     * the runtime posting role. The issuer boundary must already be active. */
+    public function assertVerifierEvidenceRangeOpen(string $from, string $to, int $connection): void
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
+        if (! $scope || $scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null
+            || $scope->currency !== 'YER' || $scope->timezone !== 'Asia/Aden'
+            || (int) $scope->calendar_version !== 1) {
+            throw new \DomainException('bank_evidence_period_range_invalid');
+        }
+        $this->assertLockedEvidenceRange($from, $to);
+    }
+
+    private function assertLockedEvidenceRange(string $from, string $to): void
+    {
+        if ($from > $to) {
             throw new \DomainException('bank_evidence_period_range_invalid');
         }
         $periods = DB::table('financial_periods')->where('scope_key', 'water')
