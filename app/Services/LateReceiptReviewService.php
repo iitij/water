@@ -302,7 +302,8 @@ final class LateReceiptReviewService
                 'reference' => $reference, 'evidence' => $evidence, 'received_by' => $actor->id];
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
                 [$receiptId, $postingId] = app(FinancialCollectionTreasuryRoutine::class)
-                    ->append('cash', $id, $accountId, (int) $actor->id, $reference, $evidence, $receivedOn);
+                    ->append('cash', $id, $accountId, (int) $actor->id, $reference, $evidence, $receivedOn,
+                        $gatedWriter?->treasuryAuthorization());
             } else {
                 $receiptId = DB::table('treasury_late_cash_receipts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
                 $postingId = DB::table('treasury_postings')->insertGetId([
