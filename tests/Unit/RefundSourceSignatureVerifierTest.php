@@ -71,6 +71,42 @@ final class RefundSourceSignatureVerifierTest extends TestCase
         }
     }
 
+    public function test_private_refund_routes_reject_public_and_mixed_processes_before_dispatch(): void
+    {
+        $middleware = app(\App\Http\Middleware\FinancialHttpProcessBoundary::class);
+        $roles = ['financial_refund_verifier_worker', 'financial_bank_import_worker', 'financial_front_read_worker',
+            'financial_http_write_worker', 'financial_review_worker', 'financial_close_worker'];
+        foreach ([
+            [[], '/api/internal/refund-verification/batch'],
+            [['financial_http_write_worker'], '/api/internal/refund-verification/batch'],
+            [['financial_front_read_worker'], '/api/internal/refund-verification/batch'],
+            [['financial_refund_verifier_worker'], '/api/completed-cash-refund-settlements/settle'],
+            [['financial_refund_verifier_worker', 'financial_http_write_worker'], '/api/internal/refund-verification/batch'],
+            [['financial_refund_verifier_worker'], '/api/internal/refund-verification/batch'],
+        ] as [$enabled, $uri]) {
+            foreach ($roles as $role) config(['database.'.$role => in_array($role, $enabled, true)]);
+            $request = \Illuminate\Http\Request::create($uri, 'POST');
+            try {
+                $middleware->handle($request, fn () => $this->fail('Forbidden request was dispatched.'));
+                $this->fail('Forbidden request was accepted.');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
+                $this->assertSame(403, $error->getStatusCode());
+            }
+        }
+    }
+
+    public function test_private_permit_response_is_not_written_to_api_request_logs(): void
+    {
+        \Illuminate\Support\Facades\File::shouldReceive('append')->never();
+        \Illuminate\Support\Facades\File::shouldReceive('put')->never();
+        $request = \Illuminate\Http\Request::create('/api/internal/refund-verification/batch', 'POST');
+        $response = response()->json(['synthetic' => 'private-response'], 200, ['Cache-Control' => 'no-store']);
+        $actual = app(\App\Http\Middleware\LogApiRequests::class)->handle($request, fn () => $response);
+        $this->assertSame($response, $actual);
+        $this->assertTrue($actual->headers->hasCacheControlDirective('no-store'));
+        $this->assertFalse($actual->headers->has('X-Request-Id'));
+    }
+
     public function test_archive_is_historical_only_and_revocation_blocks_live_verification(): void
     {
         $pair = sodium_crypto_sign_seed_keypair(str_repeat('C', SODIUM_CRYPTO_SIGN_SEEDBYTES));
