@@ -89,7 +89,7 @@ final class TreasuryHeldCashLiabilityService
             function (array $context) use ($actor, $liabilityId, $subscriberId, $minor, $reference, $evidence, $uuid, $date, $now): array {
                 $this->lock();
                 $this->requireWriteProtection();
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 $this->treasury->authorize($actor);
                 $lot = $this->lot($liabilityId);
                 [$adjustment, $posting] = $this->verifyLot($lot);
@@ -148,6 +148,7 @@ final class TreasuryHeldCashLiabilityService
                 $executor = $users->get($executor->id);
                 $this->need($authorizer !== null && $executor !== null && (int) $authorizer->id !== (int) $executor->id,
                     'held_cash_authorization_independence');
+                FinancialActorBoundary::assertHttpActor($authorizer);
                 $this->treasury->authorize($authorizer);
                 $this->treasury->authorize($executor);
                 $assignment = DB::table('treasury_held_cash_assignments')->where('operation_uuid', $assignmentUuid)->lockForUpdate()->first();
@@ -202,7 +203,7 @@ final class TreasuryHeldCashLiabilityService
             function (array $context) use ($actor, $uuid, $evidence, $date): array {
                 $this->lock();
                 $this->requireWriteProtection();
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 $this->treasury->authorize($actor);
                 $auth = DB::table('treasury_held_cash_payout_authorizations')->where('operation_uuid', $uuid)->lockForUpdate()->first();
                 $this->need($auth !== null && (int) $actor->id !== (int) $auth->executor_id
@@ -336,7 +337,7 @@ final class TreasuryHeldCashLiabilityService
             function (array $context) use ($actor, $assignmentUuid, $minor, $reference, $evidence, $uuid, $date, $now): array {
                 $this->lock();
                 $this->requireWriteProtection();
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 $this->treasury->authorize($actor);
                 $assignment = DB::table('treasury_held_cash_assignments')->where('operation_uuid', $assignmentUuid)->lockForUpdate()->first();
                 $this->need($assignment !== null, 'held_cash_assignment_missing');
@@ -402,7 +403,7 @@ final class TreasuryHeldCashLiabilityService
                 $this->lock();
                 $this->requireWriteProtection();
                 app(SubscriberFinancialWriteProtection::class)->requireActive();
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 $this->treasury->authorize($actor);
                 $assignment = DB::table('treasury_held_cash_assignments')->where('operation_uuid', $assignmentUuid)->lockForUpdate()->first();
                 $this->need($assignment !== null, 'held_cash_assignment_missing');

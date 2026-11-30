@@ -44,7 +44,7 @@ final class CollectionEvidenceGate
                     if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                         throw new \LogicException('Payment issuance lock missing.');
                     }
-                    $current = User::query()->lockForUpdate()->findOrFail($actor->id);
+                    $current = FinancialActorBoundary::lock($actor);
                     abort_if($current->isDisabled(), 403);
                     $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
                     $current->setRelation('permissions', $current->permissions()->lockForUpdate()->get());

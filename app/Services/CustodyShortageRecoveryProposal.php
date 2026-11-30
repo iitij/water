@@ -52,7 +52,7 @@ final class CustodyShortageRecoveryProposal
                 || ! app(CustodyShortagePeriodProtection::class)->active()) {
                     throw new DomainException('shortage_recovery_protection_required');
                 }
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 CompletedCashRefundRequest::authenticated($actor);
                 $actor->setRelation('roles', $actor->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($actor);

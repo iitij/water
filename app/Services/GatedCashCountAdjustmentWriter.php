@@ -47,7 +47,7 @@ final class GatedCashCountAdjustmentWriter
                 $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
                     'gated_cash_count_issuance_lock_missing');
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 $this->treasury->authorize($actor);
                 $count = DB::table('treasury_cash_counts')->where('id', $countId)->lockForUpdate()->first();
                 $this->need($count !== null, 'gated_cash_count_missing');

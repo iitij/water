@@ -56,7 +56,7 @@ final class GatedCountedCashWriter
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
                     'gated_counted_issuance_lock_missing');
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 abort_unless($this->reviews->canDecide($actor), 403);
                 $candidate = DB::table('late_receipt_reviews')->find($reviewId);
                 $this->need($candidate !== null, 'gated_counted_review_missing');

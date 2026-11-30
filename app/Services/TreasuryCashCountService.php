@@ -42,7 +42,7 @@ final class TreasuryCashCountService
                 }
                 if (! $active) throw new \DomainException('cash_count_evidence_write_protection_missing');
                 $this->lock();
-                $current = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $current = FinancialActorBoundary::lock($actor);
                 abort_if($current->isDisabled(), 403);
                 $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($current);
