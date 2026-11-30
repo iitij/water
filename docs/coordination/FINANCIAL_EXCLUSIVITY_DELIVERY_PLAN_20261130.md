@@ -71,3 +71,7 @@ MySQL full schema and review isolation passed at 61547dd. Candidate replaces the
 ## Receipt lifecycle checkpoint
 
 MySQL full schema and review isolation passed at e4c66b2. The new candidate removes direct payment UPDATE as well as the previously removed INSERT. Four fixed lifecycle transitions preserve existing audit and reversal triggers, approval threshold, actor permissions, separation of decision actors, and gate rollback checks. Direct table mutation tests now expect database permission denial; the source-only untracked request test exercises the procedure. 27 INSERT tables remain; five financial UPDATE tables remain. Independent authorization of complete parent operations and production provisioning remain open.
+
+## Invoice issuance checkpoint
+
+All three workflows passed at 6168de5. The next candidate derives invoice header, consumption and arrears items and historical tariff detail from the entire locked pending reading set and tariff catalog, in one fixed routine. Removes direct INSERT on invoices, invoice_items and invoice_tariff_lines. Existing PHP allocation, observation links, ledger and independent quote verification remain within the same outer transaction. Adds a source-only rollback probe before first invoice; retains sequence trigger tests through the schema owner and verifies runtime direct INSERT denial. 24 direct INSERT tables and five financial UPDATE tables remain pending testing. No independent parent authorization or production activation claimed.

@@ -147,42 +147,47 @@ class InvoiceService
                 'status' => 'issued',
                 'notes' => $notes,
             ]);
-            if (! $invoice->save(['financial_invoice_writer' => $gatedWriter])) {
-                throw new \RuntimeException('Invoice was not persisted.');
-            }
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_invoice_writer_required');
+                $invoice = app(FinancialInvoiceDocumentRoutine::class)->issue($invoice, $gatedWriter, $uninvoicedReadings->modelKeys());
+            } else {
+                if (! $invoice->save(['financial_invoice_writer' => $gatedWriter])) {
+                    throw new \RuntimeException('Invoice was not persisted.');
+                }
 
-            // 8. إنشاء بنود الفاتورة
-            $items = [];
+                // 8. إنشاء بنود الفاتورة
+                $items = [];
 
-            if ($subtotalMoney->minor > 0) {
-                $items[] = [
-                    'invoice_id' => $invoice->id,
-                    'type' => 'consumption',
-                    'description' => 'استهلاك مياه وفق تفاصيل التعرفة التاريخية',
-                    'amount' => $consumptionFee,
-                ];
-            }
+                if ($subtotalMoney->minor > 0) {
+                    $items[] = [
+                        'invoice_id' => $invoice->id,
+                        'type' => 'consumption',
+                        'description' => 'استهلاك مياه وفق تفاصيل التعرفة التاريخية',
+                        'amount' => $consumptionFee,
+                    ];
+                }
 
-            if ($previousMinor > 0) {
-                $items[] = [
-                    'invoice_id' => $invoice->id,
-                    'type' => 'previous_balance',
-                    'description' => 'متأخرات سابقة',
-                    'amount' => $previousBalance,
-                ];
-            }
+                if ($previousMinor > 0) {
+                    $items[] = [
+                        'invoice_id' => $invoice->id,
+                        'type' => 'previous_balance',
+                        'description' => 'متأخرات سابقة',
+                        'amount' => $previousBalance,
+                    ];
+                }
 
-// removed creditApplied item
+    // removed creditApplied item
 
-            foreach ($items as $item) {
-                InvoiceItem::create(array_merge($item, [
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]));
-            }
+                foreach ($items as $item) {
+                    InvoiceItem::create(array_merge($item, [
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]));
+                }
 
-            foreach ($pricing['lines'] as $line) {
-                DB::table('invoice_tariff_lines')->insert($line + ['invoice_id' => $invoice->id]);
+                foreach ($pricing['lines'] as $line) {
+                    DB::table('invoice_tariff_lines')->insert($line + ['invoice_id' => $invoice->id]);
+                }
             }
 
             // 9. تحديث حالة القراءات إلى مفوترة

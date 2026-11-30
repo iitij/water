@@ -188,7 +188,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
         $safe = [self::USAGE,
             "GRANT SELECT, LOCK TABLES ON \x60water\\_test\x60.* TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60is_invoiced\x60, \x60invoice_id\x60, \x60image_path\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60readings\x60 TO 'runtime'@'localhost'",
-            "GRANT INSERT, UPDATE (\x60amount_paid\x60, \x60status\x60, \x60voided_at\x60, \x60void_reason\x60, \x60voided_by\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60invoices\x60 TO 'runtime'@'localhost'",
+            "GRANT UPDATE (\x60amount_paid\x60, \x60status\x60, \x60voided_at\x60, \x60void_reason\x60, \x60voided_by\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60invoices\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60treasury_held_cash_payout_cancellations\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_meter_balance\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
@@ -197,6 +197,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_collection_treasury\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_issue_receipt_document\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_transition_receipt\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_issue_invoice_document\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT ON \x60water_test\x60.\x60subscribers\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_subscriber_balance\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60settlement_basis\x60, \x60expected_amount\x60, \x60counted_amount\x60, \x60variance_amount\x60, \x60state\x60, \x60closed_at\x60, \x60closing_notes\x60, \x60approved_at\x60, \x60approved_by\x60, \x60approval_notes\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60cash_sessions\x60 TO 'runtime'@'localhost'",
@@ -213,7 +214,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT UPDATE (\x60voided_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'"])['accepted']);
         foreach (['squares' => 'UPDATE', 'historical_invoice_corrections' => 'INSERT',
             'held_cash_release_journal' => 'INSERT', 'settings' => 'UPDATE',
-            'transactions' => 'INSERT', 'treasury_bank_collections' => 'INSERT', 'treasury_late_cash_receipts' => 'INSERT', 'meters' => 'INSERT', 'payments' => 'DELETE', 'document_sequences' => 'INSERT',
+            'transactions' => 'INSERT', 'invoices' => 'INSERT', 'invoice_items' => 'INSERT', 'invoice_tariff_lines' => 'INSERT', 'treasury_bank_collections' => 'INSERT', 'treasury_late_cash_receipts' => 'INSERT', 'meters' => 'INSERT', 'payments' => 'DELETE', 'document_sequences' => 'INSERT',
             'treasury_held_cash_payout_cancellations' => 'UPDATE'] as $table => $right) {
             $grant = "GRANT {$right} ON \x60water_test\x60.\x60{$table}\x60 TO 'runtime'@'localhost'";
             self::assertTrue($service->evaluate('water_test', [...$safe, $grant], true)['accepted']);

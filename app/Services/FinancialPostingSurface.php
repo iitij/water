@@ -16,8 +16,6 @@ final class FinancialPostingSurface
             'subscribers',
             'readings',
             'invoices',
-            'invoice_items',
-            'invoice_tariff_lines',
             'payment_refunds',
             'payment_account_transfers',
         ],
@@ -63,7 +61,7 @@ final class FinancialPostingSurface
 
     public static function insertTables(): array
     {
-        return array_merge(...array_values(self::INSERT_FAMILIES));
+        return array_values(array_diff(array_merge(...array_values(self::INSERT_FAMILIES)), ['invoices']));
     }
 
     /** Classify every observed right, fail closed on unknown/malformed rights.

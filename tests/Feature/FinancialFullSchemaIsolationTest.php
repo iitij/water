@@ -332,6 +332,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $deny('UPDATE squares SET id = id WHERE 1 = 0');
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
                     $deny('INSERT INTO payments (id) SELECT id FROM payments WHERE 1 = 0');
+                    $deny('INSERT INTO invoices (id) SELECT id FROM invoices WHERE 1 = 0');
+                    $deny('INSERT INTO invoice_items (id) SELECT id FROM invoice_items WHERE 1 = 0');
+                    $deny('INSERT INTO invoice_tariff_lines (id) SELECT id FROM invoice_tariff_lines WHERE 1 = 0');
                     $deny('UPDATE payments SET void_requested_at = void_requested_at WHERE 1 = 0');
                     $deny('UPDATE payments SET voided_at = voided_at WHERE 1 = 0');
                     foreach (['id', 'subscriber_id', 'initial_reading', 'unique_code', 'removed_at', 'balance', 'updated_at'] as $column) {
@@ -581,6 +584,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $receiptWriter = app(\App\Services\GatedCashReceiptWriter::class);
             $invoiceUuid = '66666666-6666-4666-8666-666666666666';
             $receiptUuid = '77777777-7777-4777-8777-777777777777';
+            $invoiceBefore = DB::table('invoices')->count();
+            $detailsBefore = DB::table('invoice_tariff_lines')->count();
+            $itemsBefore = DB::table('invoice_items')->count();
+            $numbersBefore = DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all();
+            try {
+                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
+                    function (array $context) use ($subscriber, $meter, $postingNow): void {
+                        $number = app(\App\Services\DocumentSequenceService::class)->reserveForIssue('INV', '202611');
+                        $ids = \App\Models\Reading::query()->where('meter_id', $meter->id)->where('is_invoiced', false)
+                            ->orderBy('period_start')->orderBy('period_end')->orderBy('id')->pluck('id')->map(fn ($id) => (int) $id)->all();
+                        $statement = DB::connection()->getPdo()->prepare('CALL financial_issue_invoice_document(?, ?, ?, ?, ?, ?, ?, ?)');
+                        try {
+                            $statement->execute([$context['period_id'], $subscriber->id, $meter->id, $number,
+                                '2026-11-25', null, json_encode($ids, JSON_THROW_ON_ERROR),
+                                $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                            $this->assertGreaterThan(0, (int) $statement->fetchColumn());
+                        } finally {
+                            $statement->closeCursor();
+                        }
+                    });
+                $this->fail('Unregistered invoice survived gate commit.');
+            } catch (DomainException $error) {
+                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            }
+            $this->assertDatabaseCount('invoices', $invoiceBefore);
+            $this->assertDatabaseCount('invoice_tariff_lines', $detailsBefore);
+            $this->assertDatabaseCount('invoice_items', $itemsBefore);
+            $this->assertEquals($numbersBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+            $this->assertSame(0, DB::transactionLevel());
             $invoice = $invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow);
             $this->assertTrue($invoice['registry_created']);
             $this->assertSame('0.10', $invoice['invoice']->total_amount);
@@ -687,7 +719,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $detailBefore = DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all();
             $readingLinksBefore = DB::table('readings')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all();
             foreach ([
-                fn () => DB::table('invoice_items')->insert($rawItem),
                 fn () => DB::table('readings')->where('invoice_id', $invoiceDetailId)->update(['invoice_id' => null, 'is_invoiced' => false]),
             ] as $rawDetail) {
                 try {
@@ -825,12 +856,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $jump = (array) DB::table('invoices')->where('id', $invoice['invoice']->id)->sole();
             unset($jump['id']);
             $jump['bill_number'] = 'INV-202611-999999';
+            $db->setDefaultConnection($admin);
             try {
                 DB::table('invoices')->insert($jump);
                 $this->fail('Nonsequential document number accepted.');
             } catch (QueryException $error) {
                 $this->assertSame(1644, (int) $error->errorInfo[1]);
                 $this->assertStringContainsString('Document sequence does not match next number', $error->getMessage());
+            } finally {
+                $use('runtime');
             }
             $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
             $this->assertDatabaseMissing('invoices', ['bill_number' => $jump['bill_number']]);
@@ -853,11 +887,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     [[$numberColumn => $next, $dateColumn => '2026-10-25'],
                         ['Document requires an open accounting period', 'Financial source period is fenced']],
                 ] as [$invalid, $messages]) {
-                    if ($table === 'payments') {
-                        // The runtime has no INSERT grant; independently prove
-                        // the underlying sequence/period triggers as schema owner.
-                        $db->setDefaultConnection($admin);
-                    }
+                    // Both source tables now deny runtime INSERT. Retain independent trigger tests.
+                    $db->setDefaultConnection($admin);
                     try {
                         DB::table($table)->insert(array_replace($copy, $extra, $invalid));
                         $this->fail('Invalid source document accepted by database: '.$table);
@@ -865,16 +896,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->assertSame(1644, (int) $error->errorInfo[1]);
                         $this->assertContains($error->errorInfo[2] ?? null, $messages);
                     } finally {
-                        if ($table === 'payments') $use('runtime');
+                        $use('runtime');
                     }
                     $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                     $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
                 }
             }
-            // A correctly numbered document still needs its own new registered
-            // ledger entry. Retain the gate rollback test with a valid number.
+            // A correctly numbered receipt still needs its own new registered
+            // ledger entry. Invoice source-only rollback was proved before issuance.
             foreach ([
-                ['invoices', (int) $invoice['invoice']->id, 'INV', 'bill_number', []],
                 ['payments', (int) $receiptId, 'REC', 'receipt_number',
                     ['sync_uuid' => '9aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa']],
             ] as [$table, $originalId, $kind, $numberColumn, $extra]) {
