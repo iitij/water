@@ -81,10 +81,12 @@ final class LateReceiptReviewService
             $id = FinancialCollectionEvidenceRoutine::enabled()
                 ? app(FinancialCollectionEvidenceRoutine::class)->submit('late', $document)
                 : DB::table('late_receipt_reviews')->insertGetId($document);
-            $this->requiredAudit('late_receipt.submitted', [
-                'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'after' => $claim,
-                'actor_user_id' => $collector->id,
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                $this->requiredAudit('late_receipt.submitted', [
+                    'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'after' => $claim,
+                    'actor_user_id' => $collector->id,
+                ]);
+            }
             FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', (int) $id, 'submitted');
             return (array) DB::table('late_receipt_reviews')->find($id);
         });
@@ -226,11 +228,13 @@ final class LateReceiptReviewService
                 'evidence_reference' => $reference, 'evidence' => $evidence, 'updated_at' => now()];
             if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
             else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
-            $this->requiredAudit('late_receipt.'.$status, [
-                'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'before' => (array) $review,
-                'after' => $decision + ['new_cash_movement' => false,
-                    'counted_cash_allocation' => $approve && $method === 'already_counted'], 'actor_user_id' => $actor->id,
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                $this->requiredAudit('late_receipt.'.$status, [
+                    'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'before' => (array) $review,
+                    'after' => $decision + ['new_cash_movement' => false,
+                        'counted_cash_allocation' => $approve && $method === 'already_counted'], 'actor_user_id' => $actor->id,
+                ]);
+            }
             FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', $id, $status);
             return (array) DB::table('late_receipt_reviews')->find($id);
         };

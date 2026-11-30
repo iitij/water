@@ -3264,6 +3264,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $this->assertSame((int) ($atomicEvent === 'noncash_claim.submitted' ? $saved->submitted_by : $saved->decided_by),
                                 (int) $atomicAudit->actor_user_id);
                         }
+                    } else {
+                        $submission = \App\Models\AuditEvent::query()->where('event', 'late_receipt.submitted')
+                            ->where('entity_id', (string) $id)->sole();
+                        $rejection = \App\Models\AuditEvent::query()->where('event', 'late_receipt.rejected')
+                            ->where('entity_id', (string) $id)->sole();
+                        $this->assertSame('internal', $submission->source);
+                        $this->assertSame('internal', $rejection->source);
+                        $this->assertSame('pending', $rejection->before['status']);
+                        $this->assertSame('rejected', $rejection->after['status']);
+                        $this->assertFalse($rejection->after['counted_cash_allocation']);
+                        $this->assertSame((int) $saved->collector_id, (int) $submission->actor_user_id);
+                        $this->assertSame((int) $saved->decided_by, (int) $rejection->actor_user_id);
                     }
                 }
                 $this->postJson('/api/noncash-claims/'.$rejectedClaimId.'/clear', $clear, $reviewHeaders)->assertStatus(409);

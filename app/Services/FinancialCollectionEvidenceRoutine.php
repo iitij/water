@@ -53,6 +53,7 @@ final class FinancialCollectionEvidenceRoutine
                 DECLARE v_capacity DECIMAL(65,0) DEFAULT NULL;
                 DECLARE v_used DECIMAL(65,0) DEFAULT NULL;
                 DECLARE v_result BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE v_before JSON DEFAULT NULL;
                 SAVEPOINT water_collection_evidence;
                 ROLLBACK TO SAVEPOINT water_collection_evidence;
                 BEGIN
@@ -159,6 +160,15 @@ final class FinancialCollectionEvidenceRoutine
                                     'submitted_by',p_actor,'amount_minor',p_minor,'payment_method',p_method,
                                     'instrument_reference',p_reference,'instrument_on',CAST(p_source_day AS CHAR),'notes',p_notes),
                                 'internal',p_updated,p_recorded,p_updated);
+                        ELSE
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'late_receipt.submitted','late_receipt_review',CAST(v_result AS CHAR),
+                                JSON_OBJECT('sync_uuid',p_uuid,'cash_session_id',p_session,'collector_id',p_actor,
+                                    'subscriber_id',p_subscriber,'invoice_id',p_invoice,'submitted_meter_id',p_meter,
+                                    'amount',CAST(CAST(p_minor / 100 AS DECIMAL(12,2)) AS CHAR),
+                                    'payment_date',CAST(p_source_day AS CHAR),'payment_method',p_method,
+                                    'reference_number',p_reference,'reason',p_reason,'notes',p_notes),
+                                'internal',p_updated,p_recorded,p_updated);
                         END IF;
                     ELSE
                         IF p_uuid IS NOT NULL OR p_subscriber IS NOT NULL OR p_invoice IS NOT NULL OR p_session IS NOT NULL
@@ -180,6 +190,16 @@ final class FinancialCollectionEvidenceRoutine
                                 INTO v_owner,v_subscriber,v_invoice,v_minor,v_method,v_uuid,v_reference,v_source_day,v_created,v_session
                                 FROM late_receipt_reviews WHERE id = p_id AND status = 'pending'
                                 AND payment_id IS NULL AND decided_by IS NULL AND decided_at IS NULL FOR UPDATE;
+                            SELECT JSON_OBJECT('id',id,'sync_uuid',sync_uuid,'cash_session_id',cash_session_id,
+                                'collector_id',collector_id,'subscriber_id',subscriber_id,'invoice_id',invoice_id,
+                                'submitted_meter_id',submitted_meter_id,'amount',CAST(amount AS CHAR),
+                                'payment_date',CAST(payment_date AS CHAR),'payment_method',payment_method,
+                                'reference_number',reference_number,'reason',reason,'notes',notes,'status',status,
+                                'payment_id',payment_id,'decided_by',decided_by,'decided_at',CAST(decided_at AS CHAR),
+                                'settlement_method',settlement_method,'evidence_reference',evidence_reference,
+                                'bank_clearance_reference',bank_clearance_reference,'evidence',evidence,
+                                'created_at',CAST(created_at AS CHAR),'updated_at',CAST(updated_at AS CHAR))
+                                INTO v_before FROM late_receipt_reviews WHERE id=p_id FOR UPDATE;
                         END IF;
                         IF v_owner IS NULL OR v_owner = p_actor OR p_recorded < v_created THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection decision source invalid';
@@ -254,6 +274,144 @@ final class FinancialCollectionEvidenceRoutine
                             VALUES (p_actor,'noncash_claim.rejected','noncash_collection_claim',CAST(v_result AS CHAR),
                                 JSON_OBJECT('status','rejected','decided_by',p_actor,'decision_evidence',p_evidence,
                                     'decided_at',CAST(p_recorded AS CHAR),'updated_at',CAST(p_updated AS CHAR)),
+                                'internal',p_updated,p_recorded,p_updated);
+                        ELSEIF BINARY p_family = BINARY 'late' AND (BINARY p_action = BINARY 'reject'
+                            OR (BINARY p_action = BINARY 'approve' AND BINARY p_settlement IN (BINARY 'already_counted',BINARY 'separate_handover'))) THEN
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,IF(BINARY p_action = BINARY 'reject','late_receipt.rejected','late_receipt.approved'),
+                                'late_receipt_review',CAST(v_result AS CHAR),v_before,
+                                JSON_OBJECT('status',IF(BINARY p_action = BINARY 'reject','rejected','approved'),
+                                    'payment_id',p_payment,'decided_by',p_actor,'decided_at',CAST(p_recorded AS CHAR),
+                                    'settlement_method',p_settlement,'evidence_reference',p_evidence_reference,
+                                    'bank_clearance_reference',p_bank_reference,'evidence',p_evidence,
+                                    'updated_at',CAST(p_updated AS CHAR),'new_cash_movement',JSON_EXTRACT('false','
+                    SELECT v_result AS id;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)),$sql));
+    }
+
+    public function submit(string $family, array $record): int
+    {
+        $late = $family === 'late';
+        $minor = $late ? \App\Support\CashCustodyAmounts::input($record['amount'], 'amount', \App\Support\DecimalDomain::D12, 1) : (int) $record['amount_minor'];
+        $id = $this->call($family,'submit',(int) $record[$late ? 'collector_id' : 'submitted_by'],
+            uuid: $record['sync_uuid'], subscriber: $record['subscriber_id'], invoice: $record['invoice_id'],
+            session: $record['cash_session_id'] ?? null, meter: $record['submitted_meter_id'] ?? null, minor: $minor,
+            method: $record['payment_method'], sourceDay: $record[$late ? 'payment_date' : 'instrument_on'],
+            reference: $record[$late ? 'reference_number' : 'instrument_reference'], reason: $record['reason'] ?? null,
+            notes: $record['notes'], recorded: (string) $record['created_at'], updated: (string) $record['updated_at']);
+        $this->verify($family,$id,$record);
+        return $id;
+    }
+
+    public function decide(string $family, int $id, array $record): void
+    {
+        $this->call($family,$record['status'] === 'rejected' ? 'reject' : 'approve',(int) $record['decided_by'],
+            id: $id, payment: $record['payment_id'] ?? null, settlement: $record['settlement_method'] ?? null,
+            evidenceReference: $record['evidence_reference'] ?? null, bankReference: $record['bank_clearance_reference'] ?? null,
+            evidence: $record[$family === 'late' ? 'evidence' : 'decision_evidence'],
+            recorded: (string) $record['decided_at'], updated: (string) $record['updated_at']);
+        $this->verify($family,$id,$record);
+    }
+
+    private function call(string $family,string $action,int $actor,?int $id=null,?string $uuid=null,?int $subscriber=null,
+        ?int $invoice=null,?int $session=null,?int $meter=null,?int $minor=null,?string $method=null,?string $sourceDay=null,
+        ?string $reference=null,?string $reason=null,?string $notes=null,?int $payment=null,?string $settlement=null,
+        ?string $evidenceReference=null,?string $bankReference=null,?string $evidence=null,?string $recorded=null,?string $updated=null): int
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context=FinancialWriteGate::currentContext();
+        $stmt=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,24,'?')).')');
+        try {
+            $stmt->execute([$context['period_id'],$context['effective_on'],$family,$action,$actor,$id,$uuid,$subscriber,$invoice,
+                $session,$meter,$minor,$method,$sourceDay,$reference,$reason,$notes,$payment,$settlement,$evidenceReference,
+                $bankReference,$evidence,$recorded,$updated]);
+            $row=$stmt->fetch(\PDO::FETCH_ASSOC);
+            if (! $row || (int) $row['id'] <= 0) throw new \DomainException('collection_evidence_result_missing');
+            return (int) $row['id'];
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    private function verify(string $family,int $id,array $record): void
+    {
+        $table=$family === 'late' ? 'late_receipt_reviews' : 'noncash_collection_claims';
+        $row=DB::table($table)->where('id',$id)->lockForUpdate()->sole();
+        foreach ($record as $key=>$value) {
+            if ($value === null ? $row->$key !== null : (string) $row->$key !== (string) $value) {
+                throw new \DomainException('collection_evidence_result_mismatch');
+            }
+        }
+    }
+}
+),
+                                    'counted_cash_allocation',JSON_EXTRACT(IF(BINARY p_settlement = BINARY 'already_counted','true','false'),'
+                    SELECT v_result AS id;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)),$sql));
+    }
+
+    public function submit(string $family, array $record): int
+    {
+        $late = $family === 'late';
+        $minor = $late ? \App\Support\CashCustodyAmounts::input($record['amount'], 'amount', \App\Support\DecimalDomain::D12, 1) : (int) $record['amount_minor'];
+        $id = $this->call($family,'submit',(int) $record[$late ? 'collector_id' : 'submitted_by'],
+            uuid: $record['sync_uuid'], subscriber: $record['subscriber_id'], invoice: $record['invoice_id'],
+            session: $record['cash_session_id'] ?? null, meter: $record['submitted_meter_id'] ?? null, minor: $minor,
+            method: $record['payment_method'], sourceDay: $record[$late ? 'payment_date' : 'instrument_on'],
+            reference: $record[$late ? 'reference_number' : 'instrument_reference'], reason: $record['reason'] ?? null,
+            notes: $record['notes'], recorded: (string) $record['created_at'], updated: (string) $record['updated_at']);
+        $this->verify($family,$id,$record);
+        return $id;
+    }
+
+    public function decide(string $family, int $id, array $record): void
+    {
+        $this->call($family,$record['status'] === 'rejected' ? 'reject' : 'approve',(int) $record['decided_by'],
+            id: $id, payment: $record['payment_id'] ?? null, settlement: $record['settlement_method'] ?? null,
+            evidenceReference: $record['evidence_reference'] ?? null, bankReference: $record['bank_clearance_reference'] ?? null,
+            evidence: $record[$family === 'late' ? 'evidence' : 'decision_evidence'],
+            recorded: (string) $record['decided_at'], updated: (string) $record['updated_at']);
+        $this->verify($family,$id,$record);
+    }
+
+    private function call(string $family,string $action,int $actor,?int $id=null,?string $uuid=null,?int $subscriber=null,
+        ?int $invoice=null,?int $session=null,?int $meter=null,?int $minor=null,?string $method=null,?string $sourceDay=null,
+        ?string $reference=null,?string $reason=null,?string $notes=null,?int $payment=null,?string $settlement=null,
+        ?string $evidenceReference=null,?string $bankReference=null,?string $evidence=null,?string $recorded=null,?string $updated=null): int
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context=FinancialWriteGate::currentContext();
+        $stmt=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,24,'?')).')');
+        try {
+            $stmt->execute([$context['period_id'],$context['effective_on'],$family,$action,$actor,$id,$uuid,$subscriber,$invoice,
+                $session,$meter,$minor,$method,$sourceDay,$reference,$reason,$notes,$payment,$settlement,$evidenceReference,
+                $bankReference,$evidence,$recorded,$updated]);
+            $row=$stmt->fetch(\PDO::FETCH_ASSOC);
+            if (! $row || (int) $row['id'] <= 0) throw new \DomainException('collection_evidence_result_missing');
+            return (int) $row['id'];
+        } finally {
+            $stmt->closeCursor();
+        }
+    }
+
+    private function verify(string $family,int $id,array $record): void
+    {
+        $table=$family === 'late' ? 'late_receipt_reviews' : 'noncash_collection_claims';
+        $row=DB::table($table)->where('id',$id)->lockForUpdate()->sole();
+        foreach ($record as $key=>$value) {
+            if ($value === null ? $row->$key !== null : (string) $row->$key !== (string) $value) {
+                throw new \DomainException('collection_evidence_result_mismatch');
+            }
+        }
+    }
+}
+)),
                                 'internal',p_updated,p_recorded,p_updated);
                         END IF;
                     END IF;
