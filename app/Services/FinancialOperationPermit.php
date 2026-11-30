@@ -82,7 +82,7 @@ final class FinancialOperationPermit
             ROLLBACK TO SAVEPOINT water_operation_permit;
             RELEASE SAVEPOINT water_operation_permit;";
         $bankKinds = "BINARY p_operation IN (BINARY 'bank_statement_import', BINARY 'bank_statement_match', BINARY 'bank_fee_record')";
-        $sourceKind = "BINARY p_operation IN (BINARY 'refund_source_attestation', BINARY 'refund_batch_approval', BINARY 'held_release_activation')";
+        $sourceKind = "BINARY p_operation IN (BINARY 'refund_source_attestation', BINARY 'refund_batch_approval', BINARY 'held_release_activation', BINARY 'collection_settlement')";
         $sourceCommon = str_replace($bankKinds, $sourceKind, $common);
         $consumeCommon = str_replace($bankKinds, "({$bankKinds} OR {$sourceKind})", $common);
         DB::unprepared('CREATE PROCEDURE '.self::ISSUE_REFUND_SOURCE.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
