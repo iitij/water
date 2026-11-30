@@ -1549,7 +1549,7 @@ final class CompletedCashRefundRequest
 
     public function attestResolutionSource(User $actor, string $uuid, int $proposalId, int $documentId,
         string $issuer, string $sourceReference, string $signature, string $substantiveReview,
-        DateTimeImmutable $now): array
+        DateTimeImmutable $now, ?string $permit = null): array
     {
         $substantiveReview = trim($substantiveReview);
         if ($documentId <= 0 || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
@@ -1559,7 +1559,7 @@ final class CompletedCashRefundRequest
         }
         return $this->withDocumentContext($actor, $uuid, $proposalId, $now,
             function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                use ($documentId, $issuer, $sourceReference, $signature, $substantiveReview): array {
+                use ($documentId, $issuer, $sourceReference, $signature, $substantiveReview, $permit): array {
                 [$proof, $document, $review] = $this->sourceProofLocked($request, $closed, $proposal, $excluded,
                     (int) $actor->id, $documentId, $issuer, $sourceReference, $signature, $substantiveReview, $date);
                 $p = $document->after;
@@ -1580,7 +1580,7 @@ final class CompletedCashRefundRequest
                 }
                 if (FinancialCashControlRoutine::enabled()) {
                     $row = app(FinancialReceiptCorrectionRoutine::class)->attestRefundSource(
-                        $proposal, $document, $review, (int) $actor->id, $request->entity_id, $proof);
+                        $proposal, $document, $review, (int) $actor->id, $request->entity_id, $proof, $permit);
                     if ($this->proposalHash($row->after) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_source_conflict');
                     }
@@ -1593,6 +1593,50 @@ final class CompletedCashRefundRequest
                 return ['created' => true, 'attestation_id' => (int) $row->id, 'attestation' => $proof,
                     'incident_unresolved' => true, 'financial_posting_created' => false, 'spending_authorized' => false];
             });
+    }
+
+    /** Internal entry point for an isolated verifier process, not an HTTP route.
+     * It repeats the complete document and signature checks under source locks.
+     * The ordinary posting identity cannot issue this capability. */
+    public function prepareResolutionSourcePermit(User $actor, string $uuid, int $proposalId, int $documentId,
+        string $issuer, string $sourceReference, string $signature, string $substantiveReview,
+        DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $boundary = app(RefundSourcePermitIssuer::class);
+        $connection = $boundary->enter();
+        $substantiveReview = trim($substantiveReview);
+        if ($proposalId <= 0 || $documentId <= 0 || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
+            || ! preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,149}\z/', $sourceReference)
+            || mb_strlen($substantiveReview) < 20 || mb_strlen($substantiveReview) > 2000) {
+            throw new DomainException('completed_refund_source_input');
+        }
+        $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        return DB::transaction(function () use ($boundary, $connection, $actor, $uuid, $proposalId, $documentId,
+            $issuer, $sourceReference, $signature, $substantiveReview, $date): string {
+            $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
+            if ($scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null) {
+                throw new DomainException('completed_refund_source_permit_scope');
+            }
+            $periods = DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
+            $period = $periods->first(fn ($p) => $p->state === 'OPEN' && $p->start_on <= $date && $date < $p->next_on);
+            if (! $period || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+                throw new DomainException('completed_refund_source_permit_period');
+            }
+            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            self::authenticated($actor);
+            app(TreasuryRegisterService::class)->authorize($actor);
+            $this->guard();
+            return $this->documentContext($actor, $uuid, $proposalId, $date,
+                function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
+                    use ($boundary, $connection, $period, $documentId, $issuer, $sourceReference, $signature, $substantiveReview): string {
+                    [$proof, $document, $review] = $this->sourceProofLocked($request, $closed, $proposal, $excluded,
+                        (int) $actor->id, $documentId, $issuer, $sourceReference, $signature, $substantiveReview, $date);
+                    $payload = FinancialReceiptCorrectionRoutine::sourceAttestationPayload($proposal, $document, $review,
+                        $request->entity_id, $proof, $date);
+                    return $boundary->issueLocked($connection, (int) $actor->id, (int) $period->id, $payload);
+                });
+        });
     }
 
     /** Shared exact validation for recording and pending-use revalidation. */
