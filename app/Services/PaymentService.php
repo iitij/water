@@ -443,21 +443,23 @@ class PaymentService
                 'void_decided_at' => null,
             ]);
 
-            $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_requested', [
-                'entity_type' => Payment::class,
-                'entity_id' => $payment->id,
-                'after' => [
-                    'receipt_number' => $payment->receipt_number,
-                    'requested_at' => $payment->getAttributes()['void_requested_at'],
-                    'amount' => (float) $payment->amount,
-                    'reason' => $reason,
-                    'threshold' => (float) ($thresholdMinor / 100),
-                    'threshold_minor' => $thresholdMinor,
-                ],
-                'actor_user_id' => $userId,
-                'source' => $source,
-            ]);
-            if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_requested', [
+                    'entity_type' => Payment::class,
+                    'entity_id' => $payment->id,
+                    'after' => [
+                        'receipt_number' => $payment->receipt_number,
+                        'requested_at' => $payment->getAttributes()['void_requested_at'],
+                        'amount' => (float) $payment->amount,
+                        'reason' => $reason,
+                        'threshold' => (float) ($thresholdMinor / 100),
+                        'threshold_minor' => $thresholdMinor,
+                    ],
+                    'actor_user_id' => $userId,
+                    'source' => $source,
+                ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            }
             $this->persistVoidTransition($payment, $gatedWriter);
 
             return ['payment' => $payment->fresh(), 'pending' => true];
@@ -519,19 +521,21 @@ class PaymentService
                     'void_decided_at' => now(),
                 ]);
 
-                $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_approved', [
-                    'entity_type' => Payment::class,
-                    'entity_id' => $payment->id,
-                    'after' => [
-                        'receipt_number' => $payment->receipt_number,
-                        'decided_at' => $payment->getAttributes()['void_decided_at'],
-                        'reason' => $reason,
-                        'notes' => $notes,
-                    ],
-                    'actor_user_id' => $actor->id,
-                    'source' => $source,
-                ]);
-                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+                if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                    $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_approved', [
+                        'entity_type' => Payment::class,
+                        'entity_id' => $payment->id,
+                        'after' => [
+                            'receipt_number' => $payment->receipt_number,
+                            'decided_at' => $payment->getAttributes()['void_decided_at'],
+                            'reason' => $reason,
+                            'notes' => $notes,
+                        ],
+                        'actor_user_id' => $actor->id,
+                        'source' => $source,
+                    ]);
+                    if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+                }
                 $this->persistVoidTransition($payment, $gatedWriter);
 
                 return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
@@ -546,18 +550,20 @@ class PaymentService
                 'void_decided_at' => now(),
             ]);
 
-            $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_rejected', [
-                'entity_type' => Payment::class,
-                'entity_id' => $payment->id,
-                'after' => [
-                    'receipt_number' => $payment->receipt_number,
-                    'decided_at' => $payment->getAttributes()['void_decided_at'],
-                    'notes' => $notes,
-                ],
-                'actor_user_id' => $actor->id,
-                'source' => $source,
-            ]);
-            if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_rejected', [
+                    'entity_type' => Payment::class,
+                    'entity_id' => $payment->id,
+                    'after' => [
+                        'receipt_number' => $payment->receipt_number,
+                        'decided_at' => $payment->getAttributes()['void_decided_at'],
+                        'notes' => $notes,
+                    ],
+                    'actor_user_id' => $actor->id,
+                    'source' => $source,
+                ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            }
             $this->persistVoidTransition($payment, $gatedWriter);
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
