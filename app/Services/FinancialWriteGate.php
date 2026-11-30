@@ -115,6 +115,45 @@ final class FinancialWriteGate
         }
     }
 
+    public static function recordHeldReleaseDocument(string $kind, string $uuid, int $accountId): void
+    {
+        self::currentContext();
+        if (! in_array($kind, ['proposal', 'withdrawal'], true) || $accountId<=0) {
+            throw new DomainException('financial_gate_held_release_mismatch');
+        }
+        if (self::$current['role'] !== 'runtime') return;
+        if (isset(self::$current['held_release_documents'][$kind][$uuid])) {
+            throw new DomainException('financial_gate_held_release_mismatch');
+        }
+        self::$current['held_release_documents'][$kind][$uuid] = $accountId;
+    }
+
+    private function heldReleaseCounts(): array
+    {
+        return [
+            'proposal' => DB::table('held_cash_release_proposals')->count(),
+            'withdrawal' => DB::table('held_cash_release_withdrawals')->count(),
+            'audit' => DB::table('audit_events')->whereIn('event', ['treasury.held_release_proposed','treasury.held_release_withdrawn'])->count(),
+        ];
+    }
+
+    private function assertHeldReleaseDocuments(array $before): void
+    {
+        $after = $this->heldReleaseCounts();
+        $total = 0;
+        foreach (['proposal','withdrawal'] as $kind) {
+            $writes = self::$current['held_release_documents'][$kind] ?? [];
+            if ($after[$kind] !== $before[$kind]+count($writes)) {
+                throw new DomainException('financial_gate_held_release_mismatch');
+            }
+            $total += count($writes);
+            foreach ($writes as $uuid => $accountId) {
+                app(HeldCashReleaseProposalService::class)->verifyNewReleaseDocumentLocked($kind, $uuid, $accountId);
+            }
+        }
+        if ($after['audit'] !== $before['audit']+$total) throw new DomainException('financial_gate_held_release_mismatch');
+    }
+
     /** Cash observations and their decisions are evidence, not postings. */
     public static function recordCashObservationWrite(string $kind, int $id): void
     {
@@ -1268,6 +1307,7 @@ final class FinancialWriteGate
             $registryBefore = $role === 'runtime' ? $this->registryCounts($scope) : null;
             $sourcesBefore = $role === 'runtime' ? $this->sourceWatermarks() : null;
             $authorityBefore = $role === 'runtime' ? $this->heldAuthorityCounts() : null;
+            $heldReleaseBefore = $role === 'runtime' ? $this->heldReleaseCounts() : null;
             $cashBefore = $role === 'runtime' ? $this->cashObservationWatermarks() : null;
             $bankBefore = $role === 'runtime' ? $this->bankEvidenceWatermarks() : null;
             $collectionBefore = $role === 'runtime' ? $this->collectionEvidenceState() : null;
@@ -1280,7 +1320,7 @@ final class FinancialWriteGate
             $sequenceBefore = $role === 'runtime' ? $this->documentSequenceState() : null;
             $balanceBefore = $role === 'runtime' ? $this->balanceProjectionState() : null;
             self::$current = ['context' => $context, 'connection' => $connection, 'pdo' => $pdo, 'role' => $role,
-                'registry_writes' => [], 'held_authority_writes' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => [], 'invoice_details' => [], 'document_reservations' => []];
+                'registry_writes' => [], 'held_authority_writes' => [], 'held_release_documents' => [], 'cash_observation_writes' => [], 'bank_evidence_writes' => [], 'collection_writes' => [], 'session_writes' => [], 'shortage_documents' => [], 'refund_documents' => [], 'allocation_revisions' => [], 'void_projections' => [], 'void_audits' => [], 'invoice_details' => [], 'document_reservations' => []];
             try {
                 $result = $writer($context);
                 $this->assertUnchanged($context, $expected);
@@ -1290,6 +1330,7 @@ final class FinancialWriteGate
                     $this->assertRegistryWrites($context, $registryBefore);
                     $this->assertSourceWrites($sourcesBefore);
                     $this->assertHeldAuthorityWrites($context, $authorityBefore);
+                    $this->assertHeldReleaseDocuments($heldReleaseBefore);
                     $this->assertCashObservationWrites($context, $cashBefore);
                     $this->assertBankEvidenceWrites($context, $bankBefore);
                     $this->assertCollectionWrites($collectionBefore);
