@@ -175,13 +175,14 @@ final class FinancialAuthorizedBankImport
     }
 
     /** Call on the dedicated executor identity, not on a web or migration PDO. */
-    public function execute(string $ticket, int $actorId, int $periodId, string $canonicalPayload): int
+    public function execute(string $ticket, int $actorId, int $periodId, string $canonicalPayload, ?\Illuminate\Database\Connection $connection = null): int
     {
-        if (! app()->environment(['testing', 'staging']) || DB::transactionLevel() !== 0) {
+        $connection ??= DB::connection();
+        if (! app()->environment(['testing', 'staging']) || $connection->transactionLevel() !== 0) {
             throw new \DomainException('authorized_bank_import_context_invalid');
         }
-        return DB::transaction(function () use ($ticket, $actorId, $periodId, $canonicalPayload): int {
-            $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?)');
+        return $connection->transaction(function () use ($ticket, $actorId, $periodId, $canonicalPayload, $connection): int {
+            $statement = $connection->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?)');
             try {
                 $statement->execute([$ticket, $actorId, $periodId, $canonicalPayload]);
                 $id = (int) $statement->fetchColumn();

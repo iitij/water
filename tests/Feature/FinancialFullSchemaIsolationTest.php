@@ -2510,27 +2510,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->where('bank_reference', 'QA-JAN-FEE-LINE')->sole()->id;
                 $this->postJson($statementPath, $statementPayload, $requestHeaders)->assertOk()
                     ->assertJsonPath('statement.id', $statementId);
-                $rawLine = (array) DB::table('bank_statement_lines')->where('id', $lineId)->sole();
-                unset($rawLine['id']);
-                $rawLine['bank_reference'] = 'QA-UNTRACKED-BANK-LINE';
-                $rawStatement = (array) DB::table('bank_statements')->where('id', $statementId)->sole();
-                unset($rawStatement['id']);
-                $rawStatement['reference'] = 'QA-UNTRACKED-BANK-STMT';
-                foreach ([
-                    fn () => DB::table('bank_statement_lines')->insert($rawLine),
-                    fn () => DB::table('bank_statements')->insert($rawStatement),
-                ] as $rawEvidence) {
-                    try {
-                        app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
-                            now()->toDateTimeImmutable(), fn () => $rawEvidence());
-                        $this->fail('Untracked bank evidence committed.');
-                    } catch (DomainException $error) {
-                        $this->assertSame('financial_gate_bank_evidence_mismatch', $error->getMessage());
-                    }
-                    $this->assertSame(0, DB::transactionLevel());
-                    $this->assertDatabaseCount('bank_statements', 1);
-                    $this->assertDatabaseCount('bank_statement_lines', 2);
-                }
+                $deny('INSERT INTO bank_statements (id) SELECT id FROM bank_statements WHERE 1 = 0');
+                $deny('INSERT INTO bank_statement_lines (id) SELECT id FROM bank_statement_lines WHERE 1 = 0');
+                $this->assertDatabaseCount('bank_statements', 1);
+                $this->assertDatabaseCount('bank_statement_lines', 2);
                 $feePath = '/api/treasury/bank-statements/'.$statementId.'/fees';
                 $fee = ['line_id' => $lineId, 'reference' => 'QA-JAN-BANK-FEE',
                     'reason' => 'Synthetic documented bank service fee', 'evidence' => 'Synthetic independent bank fee evidence',
@@ -2801,8 +2784,43 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         ['bank_reference' => 'QA-JAN-COLLECTION-LINE', 'booked_on' => '2027-01-31', 'amount' => '0.30'],
                     ],
                 ]);
-                $collectionStatementId = $this->postJson('/api/treasury/accounts/'.$collectionBankId.'/bank-statements',
-                    $collectionStatement, $requestHeaders)->assertOk()->json('statement.id');
+                // The old runtime route cannot create this statement. The
+                // independent process authenticates and executes the same
+                // public API request without direct financial DML rights.
+                $collectionPath = '/api/treasury/accounts/'.$collectionBankId.'/bank-statements';
+                $this->postJson($collectionPath, $collectionStatement, $requestHeaders)->assertStatus(409);
+                $this->assertDatabaseMissing('bank_statements', ['reference' => $collectionStatement['reference']]);
+                config(['database.financial_http_write_worker' => false,
+                    'database.financial_bank_import_worker' => true,
+                    'database.financial_bank_authorizer_identity' => 'water_full_authorizer@%',
+                    'database.financial_bank_executor_identity' => 'water_full_bank_executor@%',
+                    'database.financial_bank_executor_connection' => 'full_bank_executor']);
+                try {
+                    $db->setDefaultConnection('full_authorizer');
+                    app('auth')->forgetGuards();
+                    $deny('INSERT INTO bank_statements (id) VALUES (999999999)');
+                    $deny('INSERT INTO bank_statement_lines (id) VALUES (999999999)');
+                    $this->postJson('/api/payments', [], $requestHeaders)->assertForbidden();
+                    $this->postJson($collectionPath, $collectionStatement, [])->assertUnauthorized();
+                    app('auth')->forgetGuards();
+                    $collectionStatementId = $this->postJson($collectionPath, $collectionStatement, $requestHeaders)
+                        ->assertOk()->assertJsonPath('statement_integrity_matches', true)->json('statement.id');
+                    $this->postJson($collectionPath, $collectionStatement, $requestHeaders)
+                        ->assertOk()->assertJsonPath('statement.id', $collectionStatementId);
+                    $this->postJson($collectionPath, array_replace($collectionStatement, [
+                        'evidence' => 'Changed independent statement evidence',
+                    ]), $requestHeaders)->assertStatus(409);
+                } finally {
+                    config(['database.financial_bank_import_worker' => false,
+                        'database.financial_bank_authorizer_identity' => null,
+                        'database.financial_bank_executor_identity' => null,
+                        'database.financial_bank_executor_connection' => 'financial_bank_executor',
+                        'database.financial_http_write_worker' => true]);
+                    $db->purge('full_authorizer');
+                    $db->purge('full_bank_executor');
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                }
                 $claim = ['sync_uuid' => '72000000-0000-4000-8000-000000000002',
                     'subscriber_id' => $autoSubscriber->id, 'amount' => '0.30', 'payment_method' => 'bank_transfer',
                     'instrument_reference' => 'QA-JAN-CLAIM-INSTRUMENT', 'instrument_on' => '2027-01-31'];

@@ -20,6 +20,7 @@ final class FinancialHttpProcessBoundary
     public function handle(Request $request, Closure $next): Response
     {
         $roles = [
+            'bank_import' => config('database.financial_bank_import_worker') === true,
             'reader' => config('database.financial_front_read_worker') === true,
             'runtime' => config('database.financial_http_write_worker') === true,
             'review' => config('database.financial_review_worker') === true,
@@ -28,7 +29,7 @@ final class FinancialHttpProcessBoundary
         $selected = array_keys(array_filter($roles));
         $bound = false;
         foreach (['financial_runtime_identity', 'financial_review_worker_identity',
-            'financial_close_worker_identity', 'financial_reader_identity',
+            'financial_close_worker_identity', 'financial_bank_authorizer_identity', 'financial_bank_executor_identity', 'financial_reader_identity',
             'financial_front_read_identity'] as $key) {
             $value = config('database.'.$key);
             if ($value !== null && $value !== '') $bound = true;
@@ -43,6 +44,7 @@ final class FinancialHttpProcessBoundary
         }
         if ($bound && $enforce && $selected === []) abort(503);
 
+        if ($roles['bank_import']) app(\App\Services\FinancialBankImportBoundary::class)->admit($request);
         return $next($request);
     }
 }

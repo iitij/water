@@ -33,6 +33,11 @@ return [
     'financial_front_read_worker' => env('FINANCIAL_FRONT_READ_WORKER', false),
     'financial_front_read_identity' => env('FINANCIAL_FRONT_READ_IDENTITY'),
     'financial_http_write_worker' => env('FINANCIAL_HTTP_WRITE_WORKER', false),
+    // Only the separate bank import process may receive executor credentials.
+    'financial_bank_import_worker' => env('FINANCIAL_BANK_IMPORT_WORKER', false),
+    'financial_bank_authorizer_identity' => env('FINANCIAL_BANK_AUTHORIZER_IDENTITY'),
+    'financial_bank_executor_identity' => env('FINANCIAL_BANK_EXECUTOR_IDENTITY'),
+    'financial_bank_executor_connection' => 'financial_bank_executor',
     // Only used in disposable tests; bound non-test HTTP processes always enforce role selection.
     'financial_test_http_process_boundary' => false,
 
@@ -80,6 +85,24 @@ return [
             'prefix_indexes' => true,
             'strict' => true,
             'engine' => 'InnoDB',
+            'timezone' => '+00:00',
+            'options' => extension_loaded('pdo_mysql') ? array_filter([
+                Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
+            ]) : [],
+        ],
+
+        'financial_bank_executor' => [
+            'driver' => 'mysql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '3306'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('FINANCIAL_BANK_EXECUTOR_USERNAME'),
+            'password' => env('FINANCIAL_BANK_EXECUTOR_PASSWORD'),
+            'unix_socket' => env('DB_SOCKET', ''),
+            'charset' => env('DB_CHARSET', 'utf8mb4'),
+            'collation' => env('DB_COLLATION', 'utf8mb4_unicode_ci'),
+            'prefix' => '',
+            'strict' => true,
             'timezone' => '+00:00',
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),

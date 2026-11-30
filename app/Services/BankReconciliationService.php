@@ -172,7 +172,35 @@ final class BankReconciliationService
             $this->reject('closing_amount', 'رصيد الإغلاق لا يساوي الافتتاح مضافاً إليه صافي حركات البنك.');
         }
         usort($lines, fn ($a, $b) => strcmp($a['bank_reference'], $b['bank_reference']));
-        $record['content_hash'] = hash('sha256', json_encode([$record, $lines], JSON_THROW_ON_ERROR));
+        $bytes = json_encode([$record, $lines], JSON_THROW_ON_ERROR);
+        $hash = hash('sha256', $bytes);
+        if (config('database.financial_bank_import_worker') === true) {
+            $boundary = app(FinancialBankImportBoundary::class);
+            $boundary->connections();
+            $authenticated = request()->user();
+            abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+                && ! $authenticated->isCurrentlyDisabled(), 403);
+            $account = DB::table('treasury_accounts')->where('id', $accountId)->first();
+            abort_unless($account !== null, 404);
+            if ($account->channel !== 'bank') $this->reject('account', 'المطابقة تخص الحسابات البنكية فقط.');
+            $existing = DB::table('bank_statements')->where('treasury_account_id', $accountId)
+                ->where('reference', $record['reference'])->first();
+            if ($existing) {
+                abort_unless(hash_equals($existing->content_hash, $hash), 409, 'مرجع الكشف مرتبط ببيانات مختلفة.');
+                $id = (int) $existing->id;
+            } else {
+                $id = $boundary->submit($actor, $record, $lines);
+            }
+            // Read-only report after the independent executor committed.
+            return DB::transaction(function () use ($id, $accountId, $hash): array {
+                $statement = DB::table('bank_statements')->where('id', $id)->where('treasury_account_id', $accountId)->sole();
+                $account = DB::table('treasury_accounts')->where('id', $accountId)->sole();
+                $report = $this->report($statement, $account);
+                abort_unless(hash_equals($statement->content_hash, $hash) && $report['statement_integrity_matches'], 409);
+                return $report;
+            });
+        }
+        $record['content_hash'] = $hash;
         return $this->evidenceTransaction($actor, $from, $to, function (User $actor, bool $gated) use ($accountId, $record, $lines, $from, $to): array {
             $this->lock();
             $account = $this->account($accountId);
@@ -183,6 +211,11 @@ final class BankReconciliationService
                 $report = $this->report($existing, $account);
                 abort_if(! $report['statement_integrity_matches'], 409, 'بيانات الكشف المسجل لا تطابق بصمته الأصلية.');
                 return $report;
+            }
+            // The bound posting identity cannot create bank statements by
+            // this legacy service. Route new imports to the independent process.
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('bank_import_independent_process_required');
             }
             if ($from < $account->opening_on) $this->reject('from_date', 'الفترة تسبق افتتاح الحساب.');
             $statements = DB::table('bank_statements')->where('treasury_account_id', $accountId);

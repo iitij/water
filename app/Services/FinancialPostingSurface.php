@@ -52,8 +52,6 @@ final class FinancialPostingSurface
             'treasury_bank_collections',
         ],
         'bank_reconciliation' => [
-            'bank_statements',
-            'bank_statement_lines',
             'bank_statement_matches',
             'treasury_bank_fees',
         ],
