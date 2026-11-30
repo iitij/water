@@ -806,7 +806,8 @@ final class BankReconciliationService
                 409, 'يوجد إيداع غير مطابق بالقيمة نفسها؛ يلزم مراجعة احتمال الازدواجية.');
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
                 [$collectionId, $postingId, $matchId] = app(FinancialCollectionTreasuryRoutine::class)
-                    ->append('bank', $paymentId, $lineId, (int) $actor->id, $reference, $evidence, $line->booked_on);
+                    ->append('bank', $paymentId, $lineId, (int) $actor->id, $reference, $evidence, $line->booked_on,
+                        $gatedWriter?->treasuryAuthorization());
             } else {
                 $collectionId = DB::table('treasury_bank_collections')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
                 $postingId = DB::table('treasury_postings')->insertGetId([
