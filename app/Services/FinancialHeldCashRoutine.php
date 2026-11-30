@@ -58,6 +58,17 @@ final class FinancialHeldCashRoutine
                 DECLARE v_used DECIMAL(65,0) DEFAULT 0;
                 DECLARE v_cash DECIMAL(65,0) DEFAULT NULL;
                 DECLARE v_result BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE release_credit BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE release_revision BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE release_proposer BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE release_date DATE DEFAULT NULL;
+                DECLARE release_hash VARCHAR(64) DEFAULT NULL;
+                DECLARE release_amount DECIMAL(65,0) DEFAULT NULL;
+                DECLARE release_applied DECIMAL(65,0) DEFAULT NULL;
+                DECLARE release_total DECIMAL(65,0) DEFAULT NULL;
+                DECLARE release_reserve DECIMAL(65,0) DEFAULT NULL;
+                DECLARE release_pending DECIMAL(65,0) DEFAULT NULL;
+                DECLARE release_proof JSON;
                 SAVEPOINT water_held_cash;
                 ROLLBACK TO SAVEPOINT water_held_cash;
                 BEGIN
@@ -69,7 +80,7 @@ final class FinancialHeldCashRoutine
                     IF NOT COALESCE(p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
                         AND BINARY p_kind IN (BINARY 'recognize', BINARY 'assign', BINARY 'authorize',
-                            BINARY 'cancel', BINARY 'payout', BINARY 'credit'),0)
+                            BINARY 'cancel', BINARY 'payout', BINARY 'credit', BINARY 'release_propose', BINARY 'release_withdraw'),0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash request invalid';
                     END IF;
@@ -87,7 +98,107 @@ final class FinancialHeldCashRoutine
                     IF v_scope IS NULL OR v_period IS NULL OR v_lock IS NULL THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash period invalid';
                     END IF;
-                    IF BINARY p_kind = BINARY 'recognize' THEN
+                    IF BINARY p_kind IN (BINARY 'release_propose', BINARY 'release_withdraw') THEN
+                        IF NOT COALESCE(p_actor>0 AND p_target>0 AND p_other>0 AND p_assignment IS NULL
+                            AND p_stamp IS NULL AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 4000,0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id=m.role_id
+                                WHERE m.model_id=p_actor AND HEX(m.model_type)='__USER_TYPE__'
+                                AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web' FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release actor invalid';
+                        END IF;
+                        SELECT c.id,c.subscriber_id,c.approved_by,c.amount*100,d.treasury_account_id,c.effective_on
+                            INTO release_credit,v_subscriber,v_authorizer,release_amount,v_account,v_source_day
+                            FROM treasury_held_cash_credits c
+                            JOIN treasury_held_cash_assignments a ON a.operation_uuid=c.assignment_uuid
+                            JOIN treasury_held_cash_liabilities l ON l.id=a.liability_id
+                            JOIN treasury_cash_adjustments d ON d.id=l.treasury_cash_adjustment_id
+                            JOIN treasury_accounts t ON t.id=d.treasury_account_id
+                            WHERE c.id=p_target AND t.id=p_other AND t.channel='cash' AND t.opening_on<=p_day
+                                AND c.effective_on<=p_day FOR UPDATE;
+                        SELECT id,allocation_hash INTO release_revision,release_hash
+                            FROM payment_allocation_revisions WHERE subscriber_id=v_subscriber
+                            ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                        SELECT COALESCE(SUM(amount_minor),0),COALESCE(SUM(IF(invoice_id IS NULL,0,amount_minor)),0)
+                            INTO release_total,release_applied FROM payment_allocations
+                            WHERE revision_id=release_revision AND held_cash_credit_id=release_credit FOR UPDATE;
+                        IF NOT COALESCE(release_credit=p_target AND release_revision>0 AND release_amount>0
+                            AND release_total=release_amount AND release_applied BETWEEN 0 AND release_amount
+                            AND REGEXP_LIKE(release_hash,'^[0-9a-f]{64}$','c'),0)
+                            OR EXISTS (SELECT 1 FROM payment_allocations x LEFT JOIN invoices inv ON inv.id=x.invoice_id
+                                WHERE x.revision_id=release_revision AND x.held_cash_credit_id=release_credit
+                                AND x.invoice_id IS NOT NULL AND (inv.id IS NULL OR inv.subscriber_id<>v_subscriber
+                                    OR inv.deleted_at IS NOT NULL OR inv.status IN ('draft','cancelled')) FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release allocation source invalid';
+                        END IF;
+                        IF BINARY p_kind=BINARY 'release_propose' THEN
+                            IF NOT COALESCE(p_actor<>v_authorizer AND p_minor>0 AND p_minor<=release_applied
+                                AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150,0)
+                                OR EXISTS (SELECT 1 FROM held_cash_release_proposals WHERE operation_uuid=p_uuid OR reference=p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE operation_uuid=p_uuid FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release proposal invalid';
+                            END IF;
+                            -- The stored proposal is non-operative. Derive its
+                            -- monetary values, never accept them from the caller.
+                            SELECT opening_minor + COALESCE((SELECT SUM(t.amount_minor) FROM treasury_postings t
+                                WHERE t.treasury_account_id=p_other),0) INTO v_cash FROM treasury_accounts
+                                WHERE id=p_other FOR UPDATE;
+                            SELECT COALESCE(SUM(f.amount*100),0) INTO release_pending FROM payment_refunds f
+                                WHERE f.method='treasury_cash' AND NOT EXISTS
+                                    (SELECT 1 FROM treasury_postings t WHERE t.payment_refund_id=f.id) FOR UPDATE;
+                            SELECT COALESCE(SUM(amount_minor),0) INTO release_reserve FROM treasury_cash_adjustments
+                                WHERE treasury_account_id=p_other AND classification='unattributed_cash_held' FOR UPDATE;
+                            SET release_reserve=release_reserve-COALESCE((SELECT SUM(p.amount_minor)
+                                FROM treasury_held_cash_payouts p JOIN treasury_held_cash_assignments a ON a.operation_uuid=p.assignment_uuid
+                                JOIN treasury_held_cash_liabilities l ON l.id=a.liability_id
+                                JOIN treasury_cash_adjustments d ON d.id=l.treasury_cash_adjustment_id
+                                WHERE d.treasury_account_id=p_other),0)+COALESCE((SELECT SUM(
+                                    CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reserved_minor')) AS SIGNED))
+                                FROM audit_events a WHERE a.event='financial.handover_surplus_reserved'
+                                    AND JSON_EXTRACT(a.`after`,'$.account_id')=p_other),0);
+                            IF NOT COALESCE(release_reserve>=release_amount AND release_pending>=0
+                                AND v_cash-release_pending-release_reserve>=0,0)
+                                OR EXISTS (SELECT 1 FROM treasury_postings WHERE treasury_account_id=p_other AND effective_on>p_day FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release proposal liquidity invalid';
+                            END IF;
+                            INSERT INTO held_cash_release_proposals
+                                (operation_uuid,credit_id,treasury_account_id,subscriber_id,revision_id,period_id,proposed_by,
+                                allocation_hash,amount_minor,applied_minor,recorded_balance_minor,pending_refunds_minor,protected_minor,
+                                effective_on,reference,evidence)
+                                VALUES (p_uuid,release_credit,p_other,v_subscriber,release_revision,p_period,p_actor,
+                                    release_hash,p_minor,release_applied,v_cash,release_pending,release_reserve,p_day,p_reference,p_evidence);
+                            SET release_proof=JSON_OBJECT('operation_uuid',p_uuid,'credit_id',CAST(release_credit AS SIGNED),
+                                'treasury_account_id',CAST(p_other AS SIGNED),'subscriber_id',CAST(v_subscriber AS SIGNED),
+                                'revision_id',CAST(release_revision AS SIGNED),'period_id',CAST(p_period AS SIGNED),
+                                'proposed_by',CAST(p_actor AS SIGNED),'allocation_hash',release_hash,'amount_minor',p_minor,
+                                'applied_minor',CAST(release_applied AS SIGNED),'recorded_balance_minor',CAST(v_cash AS SIGNED),
+                                'pending_refunds_minor',CAST(release_pending AS SIGNED),'protected_minor',CAST(release_reserve AS SIGNED),
+                                'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence);
+                        ELSE
+                            SELECT proposed_by,effective_on INTO release_proposer,release_date
+                                FROM held_cash_release_proposals WHERE operation_uuid=p_uuid AND credit_id=release_credit
+                                    AND treasury_account_id=p_other AND subscriber_id=v_subscriber FOR UPDATE;
+                            IF NOT COALESCE(release_proposer>0 AND release_proposer<>p_actor AND release_date<=p_day,0)
+                                OR p_minor IS NOT NULL OR p_reference IS NOT NULL
+                                OR EXISTS (SELECT 1 FROM held_cash_release_withdrawals WHERE proposal_uuid=p_uuid FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM held_cash_release_journal WHERE proposal_uuid=p_uuid FOR UPDATE)
+                                OR NOT EXISTS (SELECT 1 FROM audit_events WHERE event='treasury.held_release_proposed'
+                                    AND entity_type='held_cash_release_proposal' AND entity_id=p_uuid
+                                    AND actor_user_id=release_proposer AND source='internal' FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release withdrawal invalid';
+                            END IF;
+                            INSERT INTO held_cash_release_withdrawals
+                                (proposal_uuid,withdrawn_by,revision_id,period_id,allocation_hash,applied_minor,effective_on,evidence)
+                                VALUES (p_uuid,p_actor,release_revision,p_period,release_hash,release_applied,p_day,p_evidence);
+                            SET release_proof=JSON_OBJECT('proposal_uuid',p_uuid,'withdrawn_by',CAST(p_actor AS SIGNED),
+                                'revision_id',CAST(release_revision AS SIGNED),'period_id',CAST(p_period AS SIGNED),
+                                'allocation_hash',release_hash,'applied_minor',CAST(release_applied AS SIGNED),
+                                'effective_on',CAST(p_day AS CHAR),'evidence',p_evidence);
+                        END IF;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,IF(BINARY p_kind=BINARY 'release_propose','treasury.held_release_proposed','treasury.held_release_withdrawn'),
+                                'held_cash_release_proposal',p_uuid,release_proof,'internal',p_recorded,p_recorded,p_recorded);
+                    ELSEIF BINARY p_kind = BINARY 'recognize' THEN
                         IF NOT COALESCE(p_target > 0,0) OR p_actor IS NOT NULL OR p_assignment IS NOT NULL
                             OR p_other IS NOT NULL OR p_minor IS NOT NULL OR p_reference IS NOT NULL
                             OR p_evidence IS NOT NULL OR p_stamp IS NOT NULL THEN
@@ -289,6 +400,24 @@ final class FinancialHeldCashRoutine
             END
             SQL;
         DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)), $sql));
+    }
+
+    public function releaseProposal(array $row): void
+    {
+        $this->call('release_propose', $row['operation_uuid'], $row['proposed_by'], $row['credit_id'],
+            other: $row['treasury_account_id'], minor: $row['amount_minor'], reference: $row['reference'],
+            evidence: $row['evidence'], date: $row['effective_on']);
+        $this->verify('held_cash_release_proposals', $row);
+    }
+
+    public function releaseWithdrawal(array $row, int $accountId, int $creditId): void
+    {
+        $this->call('release_withdraw', $row['proposal_uuid'], $row['withdrawn_by'], $creditId,
+            other: $accountId, evidence: $row['evidence'], date: $row['effective_on']);
+        $actual = DB::table('held_cash_release_withdrawals')->where('proposal_uuid', $row['proposal_uuid'])->lockForUpdate()->sole();
+        foreach ($row as $key => $value) {
+            if ((string) $actual->$key !== (string) $value) throw new \DomainException('held_cash_routine_result_mismatch');
+        }
     }
 
     public function recognize(array $record): int
