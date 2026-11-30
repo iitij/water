@@ -28,6 +28,12 @@ final class FinancialHttpProcessBoundary
             'close' => config('database.financial_close_worker') === true,
         ];
         $selected = array_keys(array_filter($roles));
+        $privatePermit = \App\Services\RefundPermitTransport::isPrivatePath($request->path());
+        if ($privatePermit || $roles['refund_verifier']) {
+            abort_unless($selected === ['refund_verifier'] && $privatePermit, 403);
+            app(\App\Services\RefundPermitTransport::class)->admit($request);
+            return $next($request);
+        }
         $bound = false;
         foreach (['financial_runtime_identity', 'financial_review_worker_identity',
             'financial_close_worker_identity', 'financial_bank_authorizer_identity', 'financial_bank_executor_identity', 'financial_reader_identity',
@@ -40,7 +46,7 @@ final class FinancialHttpProcessBoundary
         $enforce = ! app()->environment('testing')
             || config('database.financial_test_http_process_boundary') === true;
         if (count($selected) > 1 || in_array('review', $selected, true)
-            || in_array('close', $selected, true) || in_array('refund_verifier', $selected, true)) {
+            || in_array('close', $selected, true)) {
             abort(503);
         }
         if ($bound && $enforce && $selected === []) abort(503);
