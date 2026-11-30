@@ -72,7 +72,11 @@ class SubscriberController extends ApiController
             'address' => ['nullable', 'string'],
         ]);
         $data['status'] ??= 'active';
-        $subscriber = Subscriber::create($data)->load('square');
+        $bound = config('database.financial_runtime_identity');
+        $subscriber = ($bound !== null && $bound !== '') || config('database.financial_http_write_worker') === true
+            ? app(\App\Services\FinancialSubscriberBirthRoutine::class)->create($data, $request->user())
+            : Subscriber::create($data);
+        $subscriber->load('square');
 
         return response()->json(['message' => 'تم إضافة المشترك بنجاح.', 'subscriber' => $subscriber], 201);
     }

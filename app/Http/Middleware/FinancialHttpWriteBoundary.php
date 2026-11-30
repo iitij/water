@@ -27,7 +27,7 @@ final class FinancialHttpWriteBoundary
             && ! config('database.financial_front_read_worker'), 503);
 
         $path = $request->path();
-        $allowed = in_array($path, ['api/payments', 'api/invoices/pay', 'api/cash-sessions',
+        $allowed = in_array($path, ['api/payments', 'api/invoices/pay', 'api/cash-sessions', 'api/subscribers',
             'api/readings', 'api/readings/sync-batch', 'api/readings/bulk-invoice', 'api/readings/bulk-issue-invoices',
             'api/treasury/accounts', 'api/treasury/transfers', 'api/late-receipt-reviews', 'api/noncash-claims'], true)
             || preg_match('/\Aapi\/subscribers\/[1-9][0-9]*\/collect-payment\z/', $path) === 1

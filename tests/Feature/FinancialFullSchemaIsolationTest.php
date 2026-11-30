@@ -285,6 +285,34 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $deny('UPDATE invoices SET total_amount = total_amount WHERE 1 = 0');
             $deny('INSERT INTO financial_posting_operations (operation_uuid) SELECT operation_uuid FROM financial_posting_operations WHERE 1 = 0');
             $deny('UPDATE subscribers SET balance = balance WHERE 1 = 0');
+            $deny('INSERT INTO subscribers (id) SELECT id FROM subscribers WHERE 1 = 0');
+            $birthBefore = DB::table('subscribers')->orderBy('id')->get()->all();
+            DB::beginTransaction();
+            try {
+                foreach ([0, (int) $actor->id] as $birthActor) {
+                    $statement = DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?)');
+                    try {
+                        $statement->execute([$birthActor, $subscriber->square_id, 'QA isolated subscriber birth',
+                            null, null, 'active', null]);
+                        if ($birthActor === 0) $this->fail('Subscriber birth accepted missing actor.');
+                        $birthId = (int) $statement->fetchColumn();
+                    } catch (\PDOException $error) {
+                        if ($birthActor !== 0) throw $error;
+                        $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    } finally {
+                        $statement->closeCursor();
+                    }
+                }
+                $birth = \App\Models\Subscriber::query()->findOrFail($birthId);
+                $this->assertSame('0.00', (string) $birth->balance);
+                $this->assertSame((int) $subscriber->square_id, (int) $birth->square_id);
+                $this->assertSame('QA isolated subscriber birth', $birth->name);
+                $this->assertNotNull($birth->created_at);
+                $this->assertFalse($birth->transactions()->exists());
+            } finally {
+                DB::rollBack();
+            }
+            $this->assertEquals($birthBefore, DB::table('subscribers')->orderBy('id')->get()->all());
             try {
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     fn () => $this->fail('Front-read identity reached financial mutation callback.'));
@@ -802,6 +830,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame([], $surface['issues']);
             $this->assertNotContains('document_sequences', array_column($surface['writes'], 'table'));
             $this->assertNotContains('meters', array_column($surface['writes'], 'table'));
+            $this->assertNotContains('subscribers', array_column($surface['writes'], 'table'));
             $this->assertNotContains(['table' => 'subscribers', 'right' => 'UPDATE', 'columns' => ['balance', 'updated_at']], $surface['writes']);
             $this->assertNotContains('transactions', array_column($surface['writes'], 'table'));
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
