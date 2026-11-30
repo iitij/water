@@ -72,7 +72,9 @@ final class CustodyShortageLossDecision
             if ($existing && (! $this->sameDocument($existing->after, $decision) || (int) $existing->actor_user_id !== (int) $actor->id)) {
                 throw new DomainException('shortage_loss_decision_conflict');
             }
-            $row = $existing ?? $this->record(self::APPROVED, $sessionId, $actor, $decision);
+            $preimage = [$source, $p['proposed_by'], $p['proposed_on'], $p['reason'], $p['evidence']];
+            if ($recovery !== null) $preimage[] = $recovery;
+            $row = $existing ?? $this->record(self::APPROVED, $sessionId, $actor, $decision, $preimage);
             return ['created' => $existing === null, 'decision_id' => (int) $row->id,
                 'source_coverage_verified' => false] + $result;
         });
@@ -225,7 +227,7 @@ final class CustodyShortageLossDecision
             ->where('entity_id', (string) $id)->lockForUpdate()->first();
     }
 
-    private function record(string $event, int $id, User $actor, array $payload): AuditEvent
+    private function record(string $event, int $id, User $actor, array $payload, ?array $preimage = null): AuditEvent
     {
         if (FinancialCashControlRoutine::enabled()) {
             if ($event === self::PROPOSED) {
@@ -233,11 +235,7 @@ final class CustodyShortageLossDecision
                     'reason' => $payload['reason'], 'evidence' => $payload['evidence']];
                 $kind = 'propose_loss';
             } else {
-                $p = $this->find(self::PROPOSED, $id)->after;
-                $source = ['session_id' => $p['session_id'], 'collector_id' => $p['collector_id'],
-                    'count_approval_id' => $p['count_approval_id'], 'shortage_minor' => $p['shortage_minor']];
-                $preimage = [$source, $p['proposed_by'], $p['proposed_on'], $p['reason'], $p['evidence']];
-                if ($p['prior_recovery'] !== null) $preimage[] = $p['prior_recovery'];
+                if ($preimage === null) throw new DomainException('shortage_loss_document_mismatch');
                 $binding = ['payload' => json_encode($preimage, JSON_THROW_ON_ERROR)];
                 $kind = 'approve_loss';
             }
