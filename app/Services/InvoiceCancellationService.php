@@ -64,7 +64,13 @@ final class InvoiceCancellationService
                 'void_reason' => $reason,
                 'voided_by' => $actorId,
                 'amount_paid' => 0,
-            ])->saveQuietly(['financial_invoice_writer' => $gatedWriter]);
+            ]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_invoice_writer_required');
+                app(FinancialInvoiceProjectionRoutine::class)->cancel($invoice, $gatedWriter);
+            } else {
+                $invoice->saveQuietly(['financial_invoice_writer' => $gatedWriter]);
+            }
 
             // Original payment references remain intact. Allocation ignores
             // cancelled invoices, freeing credit for other invoices or future use.

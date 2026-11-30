@@ -333,6 +333,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $deny('INSERT INTO meters (id) SELECT id FROM meters WHERE 1 = 0');
                     $deny('INSERT INTO payments (id) SELECT id FROM payments WHERE 1 = 0');
                     $deny('INSERT INTO invoices (id) SELECT id FROM invoices WHERE 1 = 0');
+                    $deny('UPDATE invoices SET amount_paid = amount_paid WHERE 1 = 0');
+                    $deny('UPDATE invoices SET status = status WHERE 1 = 0');
                     $deny('INSERT INTO invoice_items (id) SELECT id FROM invoice_items WHERE 1 = 0');
                     $deny('INSERT INTO invoice_tariff_lines (id) SELECT id FROM invoice_tariff_lines WHERE 1 = 0');
                     $deny('UPDATE payments SET void_requested_at = void_requested_at WHERE 1 = 0');
@@ -691,19 +693,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             // Original financial values are denied by column grants before
             // triggers run. Permitted projection columns still require evidence.
             foreach ([
-                ['invoices', (int) $invoice['invoice']->id, ['total_amount' => '0.11'], 1143, 'UPDATE command denied'],
-                ['invoices', (int) $invoice['invoice']->id, ['bill_date' => '2026-11-24'], 1143, 'UPDATE command denied'],
+                ['invoices', (int) $invoice['invoice']->id, ['total_amount' => '0.11'], 1142, 'UPDATE command denied'],
+                ['invoices', (int) $invoice['invoice']->id, ['bill_date' => '2026-11-24'], 1142, 'UPDATE command denied'],
                 ['payments', (int) $receiptId, ['amount' => '0.05'], 1142, 'UPDATE command denied'],
                 ['payments', (int) $receiptId, ['payment_date' => '2026-11-24'], 1142, 'UPDATE command denied'],
                 ['invoices', (int) $invoice['invoice']->id, ['amount_paid' => '0.05'], 1644, 'Registered invoice projection requires financial evidence'],
             ] as [$table, $sourceId, $change, $expectedCode, $message]) {
                 $before = DB::table($table)->where('id', $sourceId)->sole();
+                // Direct projection is now denied. Prove the existing
+                // evidence trigger independently with the schema owner.
+                if ($expectedCode === 1644) $db->setDefaultConnection($admin);
                 try {
                     DB::table($table)->where('id', $sourceId)->update($change);
                     $this->fail('Registered financial values mutated: '.$table);
                 } catch (QueryException $error) {
                     $this->assertSame($expectedCode, (int) $error->errorInfo[1]);
                     $this->assertStringContainsString($message, $error->getMessage());
+                } finally {
+                    if ($expectedCode === 1644) $use('runtime');
                 }
                 $this->assertEquals($before, DB::table($table)->where('id', $sourceId)->sole());
             }

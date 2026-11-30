@@ -1,0 +1,197 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\Invoice;
+use Illuminate\Support\Facades\DB;
+
+/** Restricted invoice lifecycle. The paid amount comes from the latest
+ * immutable allocation revision; status is derived rather than supplied.
+ * Cancellation requires the original registered debit and matching reversal.
+ * The parent writer still owns authorization, audit, allocation replay,
+ * observation links and registry verification in its gate-first transaction. */
+final class FinancialInvoiceProjectionRoutine
+{
+    public const NAME = 'financial_transition_invoice';
+
+    public function install(): void
+    {
+        if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql') {
+            throw new \LogicException('Invoice transition requires candidate MySQL.');
+        }
+        $sql = <<<'SQL'
+            (IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_action VARCHAR(16),
+             IN p_actor BIGINT UNSIGNED, IN p_reason TEXT, IN p_day DATE, IN p_recorded DATETIME)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE scope_value VARCHAR(64) DEFAULT NULL;
+                DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE issuer_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE subscriber_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE meter_value BIGINT UNSIGNED;
+                DECLARE retired_value BIGINT UNSIGNED;
+                DECLARE bill_value DATE;
+                DECLARE total_value DECIMAL(12,2);
+                DECLARE paid_value DECIMAL(12,2);
+                DECLARE status_value VARCHAR(32);
+                DECLARE derived_paid DECIMAL(65,2);
+                DECLARE derived_status VARCHAR(32);
+                DECLARE revision_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE latest_value BIGINT UNSIGNED;
+                DECLARE grace_value TEXT DEFAULT '14';
+                DECLARE grace_days INT;
+                DECLARE strict_value TEXT DEFAULT '0';
+                SAVEPOINT water_invoice_transition;
+                ROLLBACK TO SAVEPOINT water_invoice_transition;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_invoice_transition;
+                        RELEASE SAVEPOINT water_invoice_transition;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(p_id > 0 AND p_day IS NOT NULL AND p_recorded IS NOT NULL
+                        AND p_day IN (DATE(p_recorded), DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)))
+                        AND BINARY p_action IN (BINARY 'allocation', BINARY 'status', BINARY 'cancel'), 0)
+                        OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice transition request invalid';
+                    END IF;
+                    SELECT scope_key INTO scope_value FROM financial_scopes WHERE scope_key = 'water'
+                        AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
+                        AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
+                    SELECT id INTO period_value FROM financial_periods WHERE id = p_period AND scope_key = 'water'
+                        AND state = 'OPEN' AND start_on = CONCAT(month, '-01') AND next_on = DATE_ADD(start_on, INTERVAL 1 MONTH)
+                        AND DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)) >= start_on
+                        AND DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)) < next_on
+                        AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
+                        AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
+                    SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    SELECT subscriber_id, meter_id, retired_meter_id, bill_date, total_amount, amount_paid, status
+                        INTO subscriber_value, meter_value, retired_value, bill_value, total_value, paid_value, status_value
+                        FROM invoices WHERE id = p_id AND deleted_at IS NULL FOR UPDATE;
+                    IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL OR subscriber_value IS NULL
+                        OR status_value IN ('draft','cancelled') OR total_value < 0
+                        OR paid_value < 0 OR paid_value > total_value
+                        OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = subscriber_value AND deleted_at IS NULL FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice transition source invalid';
+                    END IF;
+                    IF BINARY p_action = BINARY 'cancel' THEN
+                        IF retired_value IS NOT NULL OR NOT COALESCE(p_actor > 0 AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000, 0)
+                            OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
+                            OR NOT (EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
+                                WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                                AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id = m.role_id
+                                    JOIN permissions q ON q.id = rp.permission_id WHERE m.model_id = p_actor
+                                    AND HEX(m.model_type) = '__USER_TYPE__' AND BINARY q.name = BINARY 'Delete:Invoice'
+                                    AND BINARY q.guard_name = BINARY 'web' FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM model_has_permissions m JOIN permissions q ON q.id = m.permission_id
+                                    WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
+                                    AND BINARY q.name = BINARY 'Delete:Invoice' AND BINARY q.guard_name = BINARY 'web' FOR UPDATE))
+                            OR NOT EXISTS (SELECT 1 FROM transactions t JOIN financial_posting_events e
+                                ON e.source_type = 'ledger_transaction' AND e.leg = 'subscriber' AND e.scope_key = 'water'
+                                AND BINARY e.source_id = BINARY CAST(t.id AS CHAR)
+                                WHERE HEX(t.reference_type) = '__INVOICE_TYPE__' AND t.reference_id = p_id
+                                AND t.type = 'invoice' AND t.deleted_at IS NULL AND t.subscriber_id = subscriber_value
+                                AND t.meter_id <=> meter_value AND t.amount = -total_value AND e.amount_minor = -total_value * 100 FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM transactions t WHERE HEX(t.reference_type) = '__INVOICE_TYPE__'
+                                AND t.reference_id = p_id AND t.type = 'invoice_reversal' AND t.deleted_at IS NULL
+                                AND t.subscriber_id = subscriber_value AND t.meter_id <=> meter_value AND t.amount = total_value
+                                AND DATE(DATE_ADD(t.created_at, INTERVAL 3 HOUR)) = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)) FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice cancellation evidence invalid';
+                        END IF;
+                        UPDATE invoices SET status = 'cancelled', amount_paid = 0, voided_at = p_recorded,
+                            void_reason = p_reason, voided_by = p_actor, updated_at = p_recorded WHERE id = p_id;
+                    ELSE
+                        IF p_actor IS NOT NULL OR p_reason IS NOT NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice projection request invalid';
+                        END IF;
+                        SELECT id INTO revision_value FROM payment_allocation_revisions WHERE subscriber_id = subscriber_value
+                            ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                        IF revision_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice allocation revision missing';
+                        END IF;
+                        SELECT COALESCE(SUM(amount_minor), 0) / 100.00 INTO derived_paid FROM payment_allocations
+                            WHERE revision_id = revision_value AND invoice_id = p_id FOR UPDATE;
+                        IF derived_paid < 0 OR derived_paid > total_value THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice allocation invalid';
+                        END IF;
+                        IF BINARY p_action = BINARY 'allocation' THEN
+                            UPDATE invoices SET amount_paid = derived_paid, updated_at = p_recorded WHERE id = p_id;
+                        ELSE
+                            IF paid_value <> derived_paid THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice allocation not applied';
+                            END IF;
+                            SELECT value INTO grace_value FROM settings WHERE BINARY __KEY__ = BINARY 'grace_period' FOR UPDATE;
+                            SELECT value INTO strict_value FROM settings WHERE BINARY __KEY__ = BINARY 'strict_overdue_on_new_invoice' FOR UPDATE;
+                            IF NOT COALESCE(REGEXP_LIKE(grace_value, '^[+-]?[0-9]{1,10}$','c'), 0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice grace setting invalid';
+                            END IF;
+                            SET grace_days = GREATEST(0, LEAST(365, CAST(grace_value AS SIGNED)));
+                            SELECT MAX(id) INTO latest_value FROM invoices WHERE subscriber_id = subscriber_value
+                                AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') FOR UPDATE;
+                            SET derived_status = CASE
+                                WHEN paid_value = total_value THEN 'paid'
+                                WHEN (BINARY strict_value = BINARY '1' AND latest_value <> p_id)
+                                    OR (bill_value IS NOT NULL AND p_day > DATE_ADD(bill_value, INTERVAL grace_days DAY)) THEN 'overdue'
+                                WHEN paid_value > 0 THEN 'partially_paid'
+                                ELSE 'issued' END;
+                            UPDATE invoices SET status = derived_status, updated_at = p_recorded WHERE id = p_id;
+                        END IF;
+                    END IF;
+                    RELEASE SAVEPOINT water_invoice_transition;
+                END;
+            END
+            SQL;
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
+            '__INVOICE_TYPE__' => strtoupper(bin2hex(Invoice::class)), '__KEY__' => chr(96).'key'.chr(96),
+        ]));
+    }
+
+    public function allocation(Invoice $invoice): void
+    {
+        $this->apply($invoice, 'allocation');
+    }
+
+    public function status(Invoice $invoice): void
+    {
+        $this->apply($invoice, 'status');
+    }
+
+    public function cancel(Invoice $invoice, GatedInvoiceTransferWriter $writer): void
+    {
+        if (! $writer->allowsCancellation((int) $invoice->id, (int) $invoice->voided_by)) {
+            throw new \DomainException('gated_invoice_writer_required');
+        }
+        $this->apply($invoice, 'cancel');
+    }
+
+    private function apply(Invoice $invoice, string $action): void
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        $stamp = $action === 'cancel' ? $invoice->getAttributes()['voided_at'] : now()->utc()->format('Y-m-d H:i:s');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?)');
+        try {
+            $statement->execute([$context['period_id'], $invoice->id, $action,
+                $action === 'cancel' ? $invoice->voided_by : null,
+                $action === 'cancel' ? $invoice->void_reason : null,
+                today()->toDateString(), $stamp]);
+        } finally {
+            $statement->closeCursor();
+        }
+        $actual = Invoice::query()->findOrFail($invoice->id);
+        foreach ($invoice->getDirty() as $key => $value) {
+            if ($key === 'updated_at') continue;
+            $stored = $actual->getAttributes()[$key] ?? null;
+            $matches = match ($key) {
+                'amount_paid' => \App\Support\AccountMoney::stored($actual, 'amount_paid') === \App\Support\AccountMoney::stored($invoice, 'amount_paid'),
+                'voided_by' => (int) $stored === (int) $value,
+                default => $stored === $value,
+            };
+            if (! $matches) throw new \DomainException('invoice_projection_result_mismatch');
+        }
+        $invoice->setRawAttributes($actual->getAttributes(), true);
+    }
+}

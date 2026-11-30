@@ -67,8 +67,12 @@ class PaymentService
             // Persist all allocations before deriving any cumulative status.
             foreach ($invoices as $invoice) {
                 $invoice->amount_paid = MoneyBoundary::writeDecimal($paid[$invoice->id], DecimalDomain::D12);
-                if ($invoice->isDirty('amount_paid') && ! $invoice->saveQuietly()) {
-                    throw new \RuntimeException('Invoice allocation was not persisted.');
+                if ($invoice->isDirty('amount_paid')) {
+                    if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                        app(FinancialInvoiceProjectionRoutine::class)->allocation($invoice);
+                    } elseif (! $invoice->saveQuietly()) {
+                        throw new \RuntimeException('Invoice allocation was not persisted.');
+                    }
                 }
             }
             foreach ($invoices as $invoice) {

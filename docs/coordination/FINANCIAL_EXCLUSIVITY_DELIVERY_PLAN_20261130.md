@@ -75,3 +75,7 @@ MySQL full schema and review isolation passed at e4c66b2. The new candidate remo
 ## Invoice issuance checkpoint
 
 All three workflows passed at 6168de5. The next candidate derives invoice header, consumption and arrears items and historical tariff detail from the entire locked pending reading set and tariff catalog, in one fixed routine. Removes direct INSERT on invoices, invoice_items and invoice_tariff_lines. Existing PHP allocation, observation links, ledger and independent quote verification remain within the same outer transaction. Adds a source-only rollback probe before first invoice; retains sequence trigger tests through the schema owner and verifies runtime direct INSERT denial. 24 direct INSERT tables and five financial UPDATE tables remain pending testing. No independent parent authorization or production activation claimed.
+
+## Invoice projection checkpoint
+
+All three workflows passed at 0cf0f93. The next candidate removes runtime direct invoice UPDATE and derives amount_paid from the latest allocation revision and status from the current allocation, existing grace policy and latest invoice. Cancellation checks actor permission, original registered debit and reversal. Existing audit, reading-link changes and registry remain in the parent transaction. The runtime direct grant denial and owner-side evidence trigger checks are retained. 24 direct INSERT tables and four financial UPDATE tables remain, subject to testing. Independent operation authorization and production activation remain open.

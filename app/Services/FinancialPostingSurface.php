@@ -15,7 +15,6 @@ final class FinancialPostingSurface
         'billing_receipts_allocations' => [
             'subscribers',
             'readings',
-            'invoices',
             'payment_refunds',
             'payment_account_transfers',
         ],
@@ -61,7 +60,7 @@ final class FinancialPostingSurface
 
     public static function insertTables(): array
     {
-        return array_values(array_diff(array_merge(...array_values(self::INSERT_FAMILIES)), ['invoices']));
+        return array_merge(...array_values(self::INSERT_FAMILIES));
     }
 
     /** Classify every observed right, fail closed on unknown/malformed rights.

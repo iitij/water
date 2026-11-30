@@ -303,7 +303,12 @@ class Invoice extends Model
         }
 
         if ($this->status !== $status) {
-            $this->updateQuietly(['status' => $status]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                $this->status = $status;
+                app(\App\Services\FinancialInvoiceProjectionRoutine::class)->status($this);
+            } else {
+                $this->updateQuietly(['status' => $status]);
+            }
         }
     }
 
