@@ -6,6 +6,10 @@ return [
     'completed_cash_refund' => env('WATER_CANDIDATE_COMPLETED_CASH_REFUND', false),
     // Empty by default. Reviewed deployment must provision external Ed25519 public keys only.
     'refund_source_public_keys' => [],
+    // Private HTTPS verifier origin and a deployment-provisioned random shared secret.
+    // Never embed a real secret in repository configuration.
+    'refund_verifier_origin' => env('WATER_REFUND_VERIFIER_ORIGIN'),
+    'refund_verifier_transport_secret' => env('WATER_REFUND_VERIFIER_TRANSPORT_SECRET'),
     // Read-only archive: issuer => SHA-256 of raw public key => canonical base64 public key.
     // Deployment-controlled; never sufficient to establish current trust or authorize a posting.
     'refund_source_archived_public_keys' => [],
