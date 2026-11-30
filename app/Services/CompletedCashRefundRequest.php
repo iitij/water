@@ -195,13 +195,22 @@ final class CompletedCashRefundRequest
                     }
                     return ['created' => false] + $status;
                 }
-                $this->recordDocument(self::CLOSED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
-                    'actor_user_id' => $actor->id, 'source' => 'internal',
-                    'after' => ['request_id' => (int) $row->id, 'operation_uuid' => $uuid,
-                        'decision' => $decision, 'reason' => $reason, 'decided_on' => $date,
-                        'incident_unresolved' => true],
-                ]);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $closed = app(FinancialReceiptCorrectionRoutine::class)->closeCompletedRefund(
+                        (int) $row->id, $uuid, (int) $actor->id, $decision, $reason);
+                    if ((int) $this->decision($row)?->id !== (int) $closed->id) {
+                        throw new DomainException('completed_cash_refund_decision_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($closed);
+                } else {
+                    $this->recordDocument(self::CLOSED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
+                        'actor_user_id' => $actor->id, 'source' => 'internal',
+                        'after' => ['request_id' => (int) $row->id, 'operation_uuid' => $uuid,
+                            'decision' => $decision, 'reason' => $reason, 'decided_on' => $date,
+                            'incident_unresolved' => true],
+                    ]);
+                }
                 return ['created' => true] + $this->status($row);
             });
     }
