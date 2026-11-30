@@ -51,7 +51,7 @@ final class FinancialInvoiceDocumentRoutine
                 DECLARE previous_value DECIMAL(65,2);
                 DECLARE credit_value DECIMAL(65,2);
                 DECLARE doc_id BIGINT UNSIGNED;
-                DECLARE lines LONGTEXT DEFAULT '[]';
+                DECLARE tariff_payload LONGTEXT DEFAULT '[]';
                 SAVEPOINT water_invoice_document;
                 ROLLBACK TO SAVEPOINT water_invoice_document;
                 BEGIN
@@ -128,7 +128,7 @@ final class FinancialInvoiceDocumentRoutine
                         IF line_value < 0 OR total_value > 9999999999.99 THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice amount outside storage range';
                         END IF;
-                        SET lines = JSON_ARRAY_APPEND(lines, '$', JSON_ARRAY(read_id, tariff_id_value, tariff_name_value,
+                        SET tariff_payload = JSON_ARRAY_APPEND(tariff_payload, '$', JSON_ARRAY(read_id, tariff_id_value, tariff_name_value,
                             CAST(start_value AS CHAR), CAST(end_value AS CHAR), CAST(units_value AS CHAR),
                             CAST(rate_value AS CHAR), CAST(line_value AS CHAR)));
                         SET first_date = IF(first_date IS NULL, start_value, LEAST(first_date, start_value));
@@ -164,14 +164,14 @@ final class FinancialInvoiceDocumentRoutine
                     WHILE index_value < count_value DO
                         INSERT INTO invoice_tariff_lines (invoice_id, reading_id, tariff_id, tariff_name, period_start,
                             period_end, units, unit_price, amount) VALUES (doc_id,
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][0]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][1]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][2]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][3]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][4]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][5]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][6]'))),
-                            JSON_UNQUOTE(JSON_EXTRACT(lines, CONCAT('$[', index_value, '][7]'))));
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][0]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][1]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][2]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][3]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][4]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][5]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][6]'))),
+                            JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][7]'))));
                         SET index_value = index_value + 1;
                     END WHILE;
                     RELEASE SAVEPOINT water_invoice_document;
