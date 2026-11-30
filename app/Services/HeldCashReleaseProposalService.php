@@ -125,39 +125,74 @@ final class HeldCashReleaseProposalService
 
     /** Candidate only, never activate existing shadow history. */
     public function recordActiveRelease(User $actor, int $accountId, string $proposalUuid, string $uuid,
-        string $evidence, DateTimeImmutable $now): array
+        string $evidence, DateTimeImmutable $now, ?string $permit = null): array
     {
-        return $this->release($actor, $accountId, $proposalUuid, $uuid, $evidence, $now, true);
+        return $this->release($actor, $accountId, $proposalUuid, $uuid, $evidence, $now, true, $permit);
     }
 
     private function release(User $actor, int $accountId, string $proposalUuid, string $uuid,
-        string $evidence, DateTimeImmutable $now, bool $active): array
+        string $evidence, DateTimeImmutable $now, bool $active, ?string $permit = null): array
     {
         return $this->journalCommand($actor, $accountId, $uuid, $evidence, $now,
-            function (array $proof, array $state) use ($actor, $proposalUuid): array {
-                $proposal = DB::table('held_cash_release_proposals')->where('operation_uuid', $proposalUuid)->lockForUpdate()->first();
-                $this->need($proposal !== null && (int) $proposal->treasury_account_id === $proof['account_id']
-                    && (int) $proposal->proposed_by !== (int) $actor->id
-                    && ! DB::table('held_cash_release_withdrawals')->where('proposal_uuid', $proposalUuid)->exists(),
-                    'held_release_journal_proposal');
-                $credit = $this->credit($proof, (int) $proposal->credit_id);
-                $source = DB::table('treasury_held_cash_credits')->where('id', $credit['credit_id'])->first();
-                $this->need($source !== null && (int) $source->approved_by !== (int) $actor->id,
-                    'held_release_proposal_independence');
-                $before = $state[$credit['credit_id']] ?? 0;
-                $minor = SignedMinor::parse($proposal->amount_minor);
-                $this->need($credit['revision_id'] === (int) $proposal->revision_id
-                    && hash_equals($credit['allocation_hash'], $proposal->allocation_hash)
-                    && $proof['effective_on'] === $proposal->effective_on
-                    && $proof['recorded_balance_minor'] === SignedMinor::parse($proposal->recorded_balance_minor)
-                    && $proof['pending_refunds_minor'] === SignedMinor::parse($proposal->pending_refunds_minor)
-                    && $proof['protected_minor'] === SignedMinor::parse($proposal->protected_minor),
-                    'held_release_journal_stale');
-                $this->need(! DB::table('held_cash_release_journal')->where('proposal_uuid', $proposalUuid)->exists()
-                    && $minor > 0 && SignedMinor::add($before, $minor) <= $credit['applied_minor']
-                    && $minor <= $proof['candidate_additional_release_minor'], 'held_release_journal_capacity');
-                return $this->journalRow($proof, $credit, 'release', $before, SignedMinor::add($before, $minor), $proposalUuid);
-            }, $active, $proposalUuid);
+            fn (array $proof, array $state): array => $this->releasePlanLocked($actor,$proposalUuid,$proof,$state),
+            $active,$proposalUuid,$permit);
+    }
+
+    private function releasePlanLocked(User $actor, string $proposalUuid, array $proof, array $state): array
+    {
+        $proposal = DB::table('held_cash_release_proposals')->where('operation_uuid', $proposalUuid)->lockForUpdate()->first();
+        $this->need($proposal !== null && (int) $proposal->treasury_account_id === $proof['account_id']
+            && (int) $proposal->proposed_by !== (int) $actor->id
+            && ! DB::table('held_cash_release_withdrawals')->where('proposal_uuid', $proposalUuid)->exists(),
+            'held_release_journal_proposal');
+        $credit = $this->credit($proof, (int) $proposal->credit_id);
+        $source = DB::table('treasury_held_cash_credits')->where('id', $credit['credit_id'])->first();
+        $this->need($source !== null && (int) $source->approved_by !== (int) $actor->id,
+            'held_release_proposal_independence');
+        $before = $state[$credit['credit_id']] ?? 0;
+        $minor = SignedMinor::parse($proposal->amount_minor);
+        $this->need($credit['revision_id'] === (int) $proposal->revision_id
+            && hash_equals($credit['allocation_hash'], $proposal->allocation_hash)
+            && $proof['effective_on'] === $proposal->effective_on
+            && $proof['recorded_balance_minor'] === SignedMinor::parse($proposal->recorded_balance_minor)
+            && $proof['pending_refunds_minor'] === SignedMinor::parse($proposal->pending_refunds_minor)
+            && $proof['protected_minor'] === SignedMinor::parse($proposal->protected_minor),
+            'held_release_journal_stale');
+        $this->need(! DB::table('held_cash_release_journal')->where('proposal_uuid', $proposalUuid)->exists()
+            && $minor > 0 && SignedMinor::add($before, $minor) <= $credit['applied_minor']
+            && $minor <= $proof['candidate_additional_release_minor'], 'held_release_journal_capacity');
+        return $this->journalRow($proof, $credit, 'release', $before, SignedMinor::add($before, $minor), $proposalUuid);
+    }
+
+    public function prepareActivationPermit(User $actor, int $accountId, string $proposalUuid, string $uuid,
+        string $evidence, DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $issuer=app(RefundSourcePermitIssuer::class);
+        $connection=$issuer->enter();
+        $evidence=trim($evidence);
+        $this->need(config('financial_candidate.active_held_release')===true
+            && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/',$uuid)===1
+            && mb_strlen($evidence)>=20 && mb_strlen($evidence)<=4000,'held_release_proposal_input');
+        return app(HeldCashReleaseReadiness::class)->withinPreview($accountId,$now,
+            function(array $proof) use($issuer,$connection,$actor,$proposalUuid,$uuid,$evidence): string {
+                $issuer->assertLocked($connection);
+                $actor=User::query()->lockForUpdate()->findOrFail($actor->id);
+                CompletedCashRefundRequest::authenticated($actor);
+                $this->authorize($actor);
+                $this->verifyLocked($proof);
+                $this->verifiedActiveState($proof);
+                $state=$this->journalState($proof);
+                $row=$this->releasePlanLocked($actor,$proposalUuid,$proof,$state)
+                    + ['operation_uuid'=>$uuid,'actor_id'=>(int)$actor->id,'evidence'=>$evidence];
+                $this->need(! DB::table('held_cash_release_journal')->where('credit_id',$row['credit_id'])->exists()
+                    && ! DB::table('held_cash_release_journal')->where('operation_uuid',$uuid)->exists()
+                    && ! DB::table('held_cash_active_releases')->where('credit_id',$row['credit_id'])->exists(),
+                    'active_held_release_no_shadow_adoption');
+                return $issuer->issueLocked($connection,(int)$actor->id,$proof['period_id'],
+                    FinancialHeldCashRoutine::activationPayload($row,$proof),'held_release_activation');
+            });
+
     }
 
     /** Record the exact per-credit reduction required by the latest allocation. */
@@ -175,13 +210,13 @@ final class HeldCashReleaseProposalService
     }
 
     private function journalCommand(User $actor, int $accountId, string $uuid, string $evidence,
-        DateTimeImmutable $now, callable $plan, bool $active = false, ?string $proposalUuid = null): array
+        DateTimeImmutable $now, callable $plan, bool $active = false, ?string $proposalUuid = null, ?string $permit = null): array
     {
         $evidence = trim($evidence);
         $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1
             && mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
         return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
-            function (array $proof) use ($actor, $uuid, $evidence, $plan, $active, $proposalUuid): array {
+            function (array $proof) use ($actor, $uuid, $evidence, $plan, $active, $proposalUuid, $permit): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
                 $state = $this->journalState($proof);
@@ -216,11 +251,10 @@ final class HeldCashReleaseProposalService
                         ->where('credit_id', $row['credit_id'])->exists(), 'active_held_release_no_shadow_adoption');
                 }
                 if (FinancialHeldCashRoutine::enabled()) {
-                    // Active release remains unavailable until its independent
-                    // authorization and atomic marker insertion are implemented.
-                    $this->need(! $active && $row['kind'] === 'release', 'held_release_restricted_activation_unavailable');
-                    $journalId = app(FinancialHeldCashRoutine::class)->shadowReleaseDecision($row);
-                    FinancialWriteGate::recordHeldReleaseDocument('journal', $uuid, $proof['account_id']);
+                    $this->need($row['kind'] === 'release', 'held_release_restricted_activation_unavailable');
+                    $routine=app(FinancialHeldCashRoutine::class);
+                    $journalId=$active ? $routine->activateRelease($row,$proof,$permit) : $routine->shadowReleaseDecision($row);
+                    FinancialWriteGate::recordHeldReleaseDocument($active ? 'active' : 'journal', $uuid, $proof['account_id']);
                 } else {
                     $journalId = DB::table('held_cash_release_journal')->insertGetId($row);
                     $this->need($journalId > 0, 'held_release_proposal_write');
@@ -232,10 +266,12 @@ final class HeldCashReleaseProposalService
                 if ($active) {
                     $marker = ['journal_id' => (int) $journalId, 'credit_id' => (int) $row['credit_id'],
                         'treasury_account_id' => (int) $row['treasury_account_id']];
-                    $this->need(DB::table('held_cash_active_releases')->insert($marker), 'active_held_release_write');
-                    app(AuditLogger::class)->recordRequired('treasury.held_release_activated', [
-                        'entity_type' => 'held_cash_active_release', 'entity_id' => $uuid,
-                        'actor_user_id' => $actor->id, 'after' => $marker, 'source' => 'internal']);
+                    if (! FinancialHeldCashRoutine::enabled()) {
+                        $this->need(DB::table('held_cash_active_releases')->insert($marker), 'active_held_release_write');
+                        app(AuditLogger::class)->recordRequired('treasury.held_release_activated', [
+                            'entity_type' => 'held_cash_active_release', 'entity_id' => $uuid,
+                            'actor_user_id' => $actor->id, 'after' => $marker, 'source' => 'internal']);
+                    }
                     $this->verifiedActiveState($proof);
                 }
                 return $this->result($row, true) + ['active_release_recorded' => $active];
@@ -378,11 +414,11 @@ final class HeldCashReleaseProposalService
     {
         $proof = app(HeldCashReleaseReadiness::class)->lockedPreview($accountId);
         $this->verifyLocked($proof);
-        if ($kind === 'journal') {
+        if (in_array($kind,['journal','active'],true)) {
             $journal = DB::table('held_cash_release_journal')->where('operation_uuid', $uuid)->lockForUpdate()->sole();
             $this->need((int) $journal->treasury_account_id === $accountId && $journal->kind === 'release'
                 && (int) $journal->period_id === $proof['period_id'] && $journal->effective_on === $proof['effective_on']
-                && ! DB::table('held_cash_active_releases')->where('journal_id',$journal->id)->exists(),
+                && DB::table('held_cash_active_releases')->where('journal_id',$journal->id)->exists() === ($kind === 'active'),
                 'held_release_journal_chain');
             $credit = $this->credit($proof, (int) $journal->credit_id);
             $proposal = DB::table('held_cash_release_proposals')->where('operation_uuid', $journal->proposal_uuid)->lockForUpdate()->sole();
@@ -394,6 +430,7 @@ final class HeldCashReleaseProposalService
                 && SignedMinor::parse($journal->amount_minor) <= $proof['candidate_additional_release_minor'],
                 'held_release_journal_stale');
             $this->journalState($proof);
+            if ($kind === 'active') $this->verifiedActiveState($proof);
             return;
         }
         $proposal = DB::table('held_cash_release_proposals')->where('operation_uuid', $uuid)->lockForUpdate()->sole();
