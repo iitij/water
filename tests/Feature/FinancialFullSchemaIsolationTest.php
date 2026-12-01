@@ -3859,6 +3859,46 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $this->assertSame($before, $snapshot());
                             $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $permit), 'consumed_at' => null]);
                         }
+                        if ($kind === 'late_cash') {
+                            $proof = app(\App\Services\CollectionSettlementSignature::class)->verifyCurrent($document, $issuer, $signature);
+                            $payload = \App\Services\CollectionSettlementPermitIssuer::payload($proof);
+                            $rawTables = [...$tables, 'payment_allocations', 'payment_allocation_revisions',
+                                'late_receipt_reviews', 'treasury_late_cash_receipts', 'financial_operation_permits',
+                                'subscribers', 'meters', 'invoices', 'document_sequences', 'audit_events'];
+                            $rawSnapshot = fn () => array_map(fn ($table) => DB::table($table)->get()->all(), $rawTables);
+                            $rawBefore = $rawSnapshot();
+                            DB::beginTransaction();
+                            try {
+                                $source = DB::table('late_receipt_reviews')->where('id', $id)->sole();
+                                $meter = $source->invoice_id === null ? null : DB::table('invoices')->where('id', $source->invoice_id)->value('meter_id');
+                                $month = now('Asia/Aden')->format('Ym');
+                                $last = DB::table('document_sequences')->where('kind', 'REC')->where('period', $month)->value('last_number') ?? 0;
+                                $number = 'REC-'.$month.'-'.str_pad((string) ($last + 1), 4, '0', STR_PAD_LEFT);
+                                $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0,20,'?')).')');
+                                try {
+                                    $stmt->execute([$document['period_id'], 'late', $id, $source->subscriber_id, $meter,
+                                        $source->invoice_id, $source->collector_id, null, $number,
+                                        $document['amount_minor'], $day, 'cash', $source->reference_number, $source->notes,
+                                        $source->reason, $uuid, now()->utc()->format('Y-m-d H:i:s'), $permit, $payload, $evidence]);
+                                    do {
+                                        if ($stmt->columnCount() > 0) $stmt->fetchAll();
+                                    } while ($stmt->nextRowset());
+                                } finally {
+                                    $stmt->closeCursor();
+                                }
+                                $this->assertDatabaseHas('late_receipt_reviews', ['id' => $id, 'status' => 'approved',
+                                    'settlement_method' => 'separate_handover', 'evidence' => $evidence]);
+                                $cashReceipt = DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $id)->sole();
+                                $this->assertSame($destination, (int) $cashReceipt->treasury_account_id);
+                                $this->assertDatabaseHas('treasury_postings', ['treasury_late_cash_receipt_id' => $cashReceipt->id,
+                                    'amount_minor' => $document['amount_minor']]);
+                                $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $uuid)->count());
+                                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $permit))->sole()->consumed_at);
+                            } finally {
+                                DB::rollBack();
+                            }
+                            $this->assertEquals($rawBefore, $rawSnapshot());
+                        }
                         $result = $execute($authorization);
                         $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $permit))->sole()->consumed_at);
                         $this->assertDatabaseHas('financial_operation_permits', [
