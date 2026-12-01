@@ -843,6 +843,36 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         app('auth')->forgetGuards();
                     }
                 };
+                $issueVoidPermit = function (\App\Models\User $approver, int $receiptId, string $uuid, string $reason,
+                    ?string $notes, ?int $requestId) use ($db, $use, $verifierSettings): array {
+                    $settings = array_replace($verifierSettings, [
+                        'database.financial_http_write_worker' => false,
+                        'database.financial_close_worker' => false,
+                        'database.financial_review_worker' => false,
+                        'database.financial_bank_import_worker' => false,
+                        'database.financial_front_read_worker' => false,
+                    ]);
+                    $prior = [];
+                    foreach ($settings as $key => $value) $prior[$key] = config($key);
+                    try {
+                        $db->setDefaultConnection('full_refund_verifier');
+                        config($settings);
+                        app('auth')->forgetGuards();
+                        $approver = \App\Models\User::findOrFail($approver->id);
+                        $this->actingAs($approver, 'sanctum');
+                        $issuer = app(\App\Services\ReceiptVoidPermitIssuer::class);
+                        $args = [$approver, $receiptId, $uuid, $reason, $notes, $requestId];
+                        $connection = app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                        $document = DB::transaction(fn () => $issuer->locked(...[...$args, $connection]));
+                        return ['permit' => $issuer->prepare(...$args),
+                            'payload' => \App\Services\ReceiptVoidPermitIssuer::payload($document)];
+                    } finally {
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        config($prior);
+                        app('auth')->forgetGuards();
+                    }
+                };
                 $cashReceiptPermit = $issueCashPermit($actor, $payload)['permit'];
                 $priorCashPermitFlag = config('financial_candidate.independent_cash_receipts');
                 config(['financial_candidate.independent_cash_receipts' => true]);
@@ -3284,7 +3314,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertEquals($beforeAtomicVoid, $voidState());
                 }
                 app('auth')->forgetGuards();
-                $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
+                $this->postJson($decisionPath, $decision, $reviewHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $authority = $issueVoidPermit($receiver, (int) $reversalPayment->id, $decision['operation_uuid'],
+                    $intent['reason'], $decision['notes'], (int) $requestId);
+                $this->postJson($decisionPath, $decision + ['void_permit' => str_repeat('0',64)], $reviewHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $this->postJson($decisionPath, array_replace($decision, ['notes' => 'Altered decision evidence',
+                    'void_permit' => $authority['permit']]), $reviewHeaders)->assertStatus(409);
+                $this->assertEquals($beforeAtomicVoid, $voidState());
+                $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $authority['permit']),
+                    'operation_type' => 'receipt_void', 'consumed_at' => null]);
+                app('auth')->forgetGuards();
+                $this->postJson($decisionPath, $decision + ['void_permit' => $authority['permit']], $reviewHeaders)->assertOk();
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $authority['permit']))->sole()->consumed_at);
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
                 $this->assertDatabaseCount('financial_posting_operations', 23);
                 $this->assertDatabaseCount('financial_posting_events', 26);
@@ -3738,9 +3781,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'intent_uuid' => '76000000-0000-4000-8000-000000000002',
                 ], $lossCollectorHeaders)->assertStatus(202)->json('request_id');
                 app('auth')->forgetGuards();
+                $preCountAuthority = $issueVoidPermit($receiver, (int) $cancelledId, '76000000-0000-4000-8000-000000000003',
+                    'Synthetic pre-count receipt reversal', 'Independent pre-count decision', (int) $voidId);
                 $this->postJson('/api/payments/'.$cancelledId.'/void-decision', ['approve' => true,
                     'request_id' => $voidId, 'operation_uuid' => '76000000-0000-4000-8000-000000000003',
-                    'notes' => 'Independent pre-count decision'], $reviewHeaders)->assertOk();
+                    'notes' => 'Independent pre-count decision', 'void_permit' => $preCountAuthority['permit']], $reviewHeaders)->assertOk();
                 app('auth')->forgetGuards();
                 $this->postJson('/api/cash-sessions/'.$newSessionId.'/close', ['counted_amount' => '0.07'],
                     $lossCollectorHeaders)->assertOk()->assertJsonPath('cash_session.variance_amount', '0.00');
