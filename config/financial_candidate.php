@@ -19,6 +19,12 @@ return [
     'invoices' => env('WATER_CANDIDATE_INVOICES', false),
     // Fixed HTTPS endpoint on separately deployed source verifier; never a caller-supplied URL.
     'reading_invoice_authority_url' => env('WATER_READING_INVOICE_AUTHORITY_URL'),
+    // Only the read-only web authentication worker holds the signing key.
+    // Runtime and verifier receive public key and deployment audience only.
+    'admin_action_secret_key' => env('WATER_ADMIN_ACTION_SECRET_KEY'),
+    'admin_action_public_key' => env('WATER_ADMIN_ACTION_PUBLIC_KEY'),
+    'admin_action_audience' => env('WATER_ADMIN_ACTION_AUDIENCE'),
+    'admin_action_runtime_origin' => env('WATER_ADMIN_ACTION_RUNTIME_ORIGIN'),
     'subscriber_transfers' => env('WATER_CANDIDATE_SUBSCRIBER_TRANSFERS', false),
     'treasury_opening_funding' => env('WATER_CANDIDATE_TREASURY_OPENING_FUNDING', false),
     'treasury_transfers' => env('WATER_CANDIDATE_TREASURY_TRANSFERS', false),

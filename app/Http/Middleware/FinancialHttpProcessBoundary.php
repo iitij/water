@@ -24,6 +24,7 @@ final class FinancialHttpProcessBoundary
             'bank_import' => config('database.financial_bank_import_worker') === true,
             'reader' => config('database.financial_front_read_worker') === true,
             'runtime' => config('database.financial_http_write_worker') === true,
+            'admin_bridge' => config('database.financial_admin_bridge_worker') === true,
             'review' => config('database.financial_review_worker') === true,
             'close' => config('database.financial_close_worker') === true,
         ];
@@ -31,7 +32,7 @@ final class FinancialHttpProcessBoundary
         $bound = false;
         foreach (['financial_runtime_identity', 'financial_review_worker_identity',
             'financial_close_worker_identity', 'financial_bank_authorizer_identity', 'financial_bank_executor_identity', 'financial_reader_identity',
-            'financial_front_read_identity', 'financial_refund_verifier_identity'] as $key) {
+            'financial_front_read_identity', 'financial_refund_verifier_identity','financial_admin_bridge_identity'] as $key) {
             $value = config('database.'.$key);
             if ($value !== null && $value !== '') $bound = true;
         }
@@ -43,6 +44,7 @@ final class FinancialHttpProcessBoundary
             || in_array('close', $selected, true)) {
             abort(503);
         }
+        if (!$roles['admin_bridge'] && config('financial_candidate.admin_action_secret_key')!==null) abort(503);
         if ($roles['refund_verifier']) {
             // The independent verifier never dispatches the general API
             // or activity-writing authentication middleware.
@@ -52,6 +54,7 @@ final class FinancialHttpProcessBoundary
         abort_if($request->path()===\App\Services\ReadingInvoiceAuthorityEndpoint::PATH,403);
         if ($bound && $enforce && $selected === []) abort(503);
 
+        if ($roles['admin_bridge']) return app(FinancialAdminBridgeBoundary::class)->handle($request,$next);
         if ($roles['bank_import']) app(\App\Services\FinancialBankImportBoundary::class)->admit($request);
         return $next($request);
     }

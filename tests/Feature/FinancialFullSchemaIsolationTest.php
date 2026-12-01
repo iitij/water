@@ -2412,9 +2412,83 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($countPath,array_replace($countPayload,['counted_amount'=>'125.24','observation_permit'=>$countPermit]),
                 $issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$countPermit),'consumed_at'=>null]);
-            $count=$treasuryAuthority('cash_count',['id'=>$toId,'amount'=>$countPayload['counted_amount'],'reference'=>$countPayload['reference'],
-                'evidence'=>$countPayload['evidence']],$issued->plainTextToken,
-                fn()=>$treasuryHttp($countPath,$countPayload,$issued->plainTextToken)->assertOk()->json(),$countPayload['reference']);
+            $adminAction=function(\App\Models\User $principal,string $action,int $id,array $payload,?string $subject=null) use ($db,$use,$verifierSettings): array {
+                $pair=sodium_crypto_sign_keypair();
+                $settings=[
+                    'database.financial_admin_bridge_worker'=>true,'database.financial_admin_bridge_identity'=>'water_full_reader@%',
+                    'session.driver'=>'file','session.secure'=>true,'session.http_only'=>true,'session.domain'=>null,'cache.default'=>'file',
+                    'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($pair)),
+                    'financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($pair)),
+                    'financial_candidate.admin_action_audience'=>'qa-full-schema-admin',
+                    'financial_candidate.reading_invoice_authority_url'=>'https://admin-'.$action.'.water.test/api/financial-authority/reading-invoice',
+                ];
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$payload);
+                $header=\App\Services\FinancialAdminActionProof::HEADER;
+                $url=$settings['financial_candidate.reading_invoice_authority_url'];
+                try {
+                    config($settings);
+                    $use('reader');
+                    app(\App\Services\FinancialAdminBridgeBoundaryService::class)->verify();
+                    $this->postJson('/api/payments',[])->assertForbidden();
+                    $proof=\App\Services\FinancialAdminActionProof::sign($principal,$intent);
+                    config(['database.financial_admin_bridge_worker'=>false,'financial_candidate.admin_action_secret_key'=>null]);
+                    $verifier=array_replace($verifierSettings,[
+                        'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                        'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                        'database.financial_front_read_worker'=>false,
+                    ]);
+                    $priorVerifier=[];
+                    foreach ($verifier as $key=>$value) $priorVerifier[$key]=config($key);
+                    try {
+                        config($verifier);
+                        $db->setDefaultConnection('full_refund_verifier');
+                        app('auth')->forgetGuards();
+                        $tampered=$intent['authority'];
+                        $tampered['financial_request']['arguments']['evidence']='Changed evidence not approved by administrator';
+                        $this->postJson('/api/financial-authority/reading-invoice',$tampered,[$header=>$proof])->assertForbidden();
+                        $response=$this->postJson('/api/financial-authority/reading-invoice',$intent['authority'],[$header=>$proof])
+                            ->assertOk()->assertJsonPath('operation',$action);
+                        $identityKey=$subject===null?'operation_uuid':'subject';
+                        $identity=$subject??$payload['operation_uuid'];
+                        $response->assertJsonPath($identityKey,$identity);
+                        $ticket=$response->json('permit');
+                    } finally {
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        config($priorVerifier);
+                        app('auth')->forgetGuards();
+                    }
+                    $calls=0;
+                    \Illuminate\Support\Facades\Http::fake([$url=>function($request) use ($header,$proof,$intent,$ticket,$action,$identityKey,$identity,&$calls) {
+                        $calls++;
+                        $this->assertTrue($request->hasHeader($header,$proof));
+                        $this->assertFalse($request->hasHeader('Authorization'));
+                        $this->assertEquals($intent['authority'],$request->data());
+                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$action,$identityKey=>$identity],200);
+                    }]);
+                    config(['database.financial_http_write_worker'=>true]);
+                    $path='/'.$intent['path'];
+                    $this->postJson($path,array_replace($payload,['evidence'=>'Changed unsigned evidence']),[$header=>$proof])->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $this->postJson('/api/payments',[],[$header=>$proof])->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $result=$this->postJson($path,$payload,[$header=>$proof])->assertOk()->json();
+                    $this->assertSame(1,$calls);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$ticket))->sole()->consumed_at);
+                    app('auth')->forgetGuards();
+                    $this->postJson($path,$payload,[$header=>$proof])->assertOk();
+                    $this->assertSame(1,$calls);
+                    return $result;
+                } finally {
+                    config($prior);
+                    config(['database.financial_http_write_worker'=>false]);
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                }
+            };
+            $count=$adminAction($actor,'cash_count',(int)$toId,$countPayload,$countPayload['reference']);
             $countId = (int) $count['count']['id'];
             $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('count.id', $countId);
@@ -2466,8 +2540,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($reviewPath,array_replace($reviewPayload,['accept'=>false,'observation_permit'=>$reviewPermit]),
                 $treasuryReceiverToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$reviewPermit),'consumed_at'=>null]);
-            $treasuryAuthority('cash_review',['id'=>$countId,'accept'=>true,'evidence'=>$reviewPayload['evidence']],$treasuryReceiverToken,
-                fn()=>$treasuryHttp($reviewPath,$reviewPayload,$treasuryReceiverToken)->assertOk(),(string)$countId);
+            $adminAction($receiver,'cash_review',$countId,$reviewPayload,(string)$countId);
             $treasuryHttp($reviewPath, $reviewPayload, $treasuryReceiverToken)->assertOk();
             $treasuryHttp($reviewPath, array_replace($reviewPayload, ['accept' => false]), $treasuryReceiverToken)
                 ->assertStatus(409);
@@ -2550,10 +2623,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'adjustment_permit'=>$adjustmentPermit]),$treasuryReceiverToken)->assertStatus(409);
             $this->assertDatabaseCount('treasury_held_cash_liabilities',0);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$adjustmentPermit),'consumed_at'=>null]);
-            $adjusted=$treasuryAuthority('cash_adjustment',['id'=>$countId,'uuid'=>$adjustmentPayload['operation_uuid'],
-                'reference'=>$adjustmentPayload['reference'],'classification'=>$adjustmentPayload['classification'],
-                'reason'=>$adjustmentPayload['reason'],'evidence'=>$adjustmentPayload['evidence']],$treasuryReceiverToken,
-                fn()=>$treasuryHttp($adjustmentPath,$adjustmentPayload,$treasuryReceiverToken)->assertOk()->json());
+            $adjusted=$adminAction($receiver,'cash_adjustment',$countId,$adjustmentPayload);
             $lotId = (int) $adjusted['held_liability_id'];
             $this->assertGreaterThan(0, $lotId);
             $lotBefore=DB::table('treasury_held_cash_liabilities')->orderBy('id')->get()->all();

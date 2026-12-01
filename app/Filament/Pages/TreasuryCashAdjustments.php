@@ -56,8 +56,13 @@ final class TreasuryCashAdjustments extends Page
                 ->action(function (array $data): void {
                     abort_unless(self::canAccess(), 403);
                     try {
-                        app(TreasuryCashCountService::class)->record(Auth::guard('web')->user(),
-                            (int) $data['account_id'], (string) $data['counted_amount'], $data['reference'], $data['evidence']);
+                        if (config('database.financial_admin_bridge_worker')===true) {
+                            app(\App\Services\FinancialAdminBridge::class)->execute('cash_count',(int)$data['account_id'],[
+                                'counted_amount'=>(string)$data['counted_amount'],'reference'=>$data['reference'],'evidence'=>$data['evidence']]);
+                        } else {
+                            app(TreasuryCashCountService::class)->record(Auth::guard('web')->user(),
+                                (int) $data['account_id'], (string) $data['counted_amount'], $data['reference'], $data['evidence']);
+                        }
                     } catch (DomainException $error) {
                         throw ValidationException::withMessages(['data' => $error->getMessage()]);
                     }
@@ -77,8 +82,13 @@ final class TreasuryCashAdjustments extends Page
                 ->action(function (array $data): void {
                     abort_unless(self::canAccess(), 403);
                     try {
-                        app(TreasuryCashCountService::class)->review(Auth::guard('web')->user(),
-                            (int) $data['count_id'], (string) $data['accept'] === '1', $data['evidence']);
+                        if (config('database.financial_admin_bridge_worker')===true) {
+                            app(\App\Services\FinancialAdminBridge::class)->execute('cash_review',(int)$data['count_id'],[
+                                'accept'=>(string)$data['accept']==='1','evidence'=>$data['evidence']]);
+                        } else {
+                            app(TreasuryCashCountService::class)->review(Auth::guard('web')->user(),
+                                (int) $data['count_id'], (string) $data['accept'] === '1', $data['evidence']);
+                        }
                     } catch (DomainException $error) {
                         throw ValidationException::withMessages(['data' => $error->getMessage()]);
                     }
@@ -105,9 +115,15 @@ final class TreasuryCashAdjustments extends Page
                     $actor = Auth::guard('web')->user();
                     app(TreasuryRegisterService::class)->authorize($actor);
                     try {
-                        app(GatedCashCountAdjustmentWriter::class)->adjust($actor, (int) $data['count_id'],
-                            $data['reference'], $data['classification'], $data['reason'], $data['evidence'],
-                            strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
+                        if (config('database.financial_admin_bridge_worker')===true) {
+                            app(\App\Services\FinancialAdminBridge::class)->execute('cash_adjustment',(int)$data['count_id'],[
+                                'operation_uuid'=>strtolower($data['operation_uuid']),'reference'=>$data['reference'],
+                                'classification'=>$data['classification'],'reason'=>$data['reason'],'evidence'=>$data['evidence']]);
+                        } else {
+                            app(GatedCashCountAdjustmentWriter::class)->adjust($actor, (int) $data['count_id'],
+                                $data['reference'], $data['classification'], $data['reason'], $data['evidence'],
+                                strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
+                        }
                     } catch (DomainException $error) {
                         throw ValidationException::withMessages(['data' => $error->getMessage()]);
                     }

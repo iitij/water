@@ -18,6 +18,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->prepend(\App\Http\Middleware\FinancialHttpProcessBoundary::class);
         // يسجل جميع طلبات الـ API وزمن الاستجابة وأي أخطاء بين التطبيق والخادم
         $middleware->api(prepend: [
+            \App\Http\Middleware\FinancialAdminActionAuthentication::class,
             \App\Http\Middleware\LogApiRequests::class,
         ]);
         // يرفض أي طلب من جهاز أُبطل (خطة 2.0 — الفصل 9.7).

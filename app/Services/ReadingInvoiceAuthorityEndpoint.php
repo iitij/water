@@ -38,17 +38,34 @@ final class ReadingInvoiceAuthorityEndpoint
             'subscriber'=>['required_without_all:reading_id,observation,financial_request','prohibits:reading_id,observation,financial_request','array:square_id,name,phone,address,status,subscription_start_date'],
             'financial_request'=>['required_without_all:reading_id,observation,subscriber','prohibits:reading_id,observation,subscriber','array:operation,arguments'],
         ]);
-        $bearer=$request->bearerToken();
-        abort_unless(is_string($bearer) && strlen($bearer)<=512 && str_contains($bearer,'|'),401);
-        [$id,$secret]=explode('|',$bearer,2);
-        abort_unless(ctype_digit($id) && $secret!=='',401);
+        $adminActor=null;
+        $id=$secret=null;
+        if ($request->hasHeader(FinancialAdminActionProof::HEADER)) {
+            try {
+                $adminActor=FinancialAdminActionProof::authorityActor($request,$data);
+            } catch (\Throwable) {
+                abort(403);
+            }
+        } else {
+            $bearer=$request->bearerToken();
+            abort_unless(is_string($bearer) && strlen($bearer)<=512 && str_contains($bearer,'|'),401);
+            [$id,$secret]=explode('|',$bearer,2);
+            abort_unless(ctype_digit($id) && $secret!=='',401);
+        }
         try {
-            $authorize=function () use ($id,$secret,$data,$request,$issuer,$connection): array {
+            $authorize=function () use ($id,$secret,$data,$request,$issuer,$connection,$adminActor): array {
                 // Acquire the common scope before locks on identity or reading data.
                 $issuer->assertLocked($connection);
                 $scope=DB::table('financial_scopes')->where('scope_key','water')->lockForUpdate()->first();
                 if (! $scope || $scope->mode!=='ACTIVE' || $scope->active_freeze_uuid!==null) {
                     throw new DomainException('invoice_authority_scope');
+                }
+                if ($adminActor!==null) {
+                    $actor=User::query()->lockForUpdate()->find($adminActor);
+                    abort_unless($actor && !$actor->isDisabled(),403);
+                    $actor->setRelation('roles',$actor->roles()->lockForUpdate()->get());
+                    abort_unless($actor->hasRole('super_admin'),403);
+                    return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
                 }
                 $token=PersonalAccessToken::query()->lockForUpdate()->find($id);
                 $expiration=config('sanctum.expiration');

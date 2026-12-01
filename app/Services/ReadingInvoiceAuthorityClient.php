@@ -84,11 +84,14 @@ final class ReadingInvoiceAuthorityClient
         }
         $request=request();
         $bearer=$request->bearerToken();
-        if (! is_string($bearer) || $bearer==='' || (int) $request->user()?->id!==(int) $actor->id) {
+        $adminProof=$request->hasHeader(FinancialAdminActionProof::HEADER)
+            ?FinancialAdminActionProof::forwardingProof($request,$actor,$body):null;
+        if ((int)$request->user()?->id!==(int)$actor->id || ($adminProof===null && (!is_string($bearer) || $bearer===''))) {
             throw new DomainException('invoice_authority_actor_unavailable');
         }
         try {
-            $client=Http::acceptJson()->asJson()->withToken($bearer)->withoutRedirecting()->connectTimeout(3)->timeout(10);
+            $client=Http::acceptJson()->asJson()->withoutRedirecting()->connectTimeout(3)->timeout(10);
+            $client=$adminProof===null?$client->withToken($bearer):$client->withHeaders([FinancialAdminActionProof::HEADER=>$adminProof]);
             $device=$request->header('X-Device-Id');
             if (is_string($device) && $device!=='') $client=$client->withHeaders(['X-Device-Id'=>$device]);
             $response=$client->post($url,$body);
