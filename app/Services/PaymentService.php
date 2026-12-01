@@ -788,7 +788,7 @@ class PaymentService
                 } elseif (! $payment->save(['financial_receipt_service' => $this])) {
                     throw new \RuntimeException('Receipt was not persisted.');
                 }
-                if (! ($gatedWriter !== null && FinancialWriteGate::hasBoundWriter())) {
+                if (! (($gatedWriter !== null || $settlementWriter instanceof GatedCountedCashWriter) && FinancialWriteGate::hasBoundWriter())) {
                 $this->distributePayment($payment);
                 (new TransactionService())->recordTransaction(
                     subscriber: $subscriber, type: 'payment', amount: $amount,
