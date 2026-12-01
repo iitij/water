@@ -46,10 +46,15 @@ final class ProspectiveHandoverEntry
                     'handover_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
                 ])->validate();
                 $minor = Cash::input($data['amount'], 'amount', DecimalDomain::D14, 1);
+                $permit=app(ReadingInvoiceAuthorityClient::class)->forNewOperation($actor,'cash_handover',[
+                    'uuid'=>strtolower($data['operation_uuid']),'day'=>$data['received_on'],'amount'=>Cash::sessionDecimal($minor),
+                    'reference'=>$data['reference'],'evidence'=>$data['evidence'],'session_id'=>(int)$session->id,
+                    'account_id'=>(int)$data['treasury_account_id'],
+                ],$data['handover_permit']??null);
                 $result = app(GatedCashHandoverWriter::class)->receive(
                     $actor, (int) $session->id, (int) $data['treasury_account_id'], Cash::sessionDecimal($minor),
                     $data['reference'], $data['received_on'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(),$data['handover_permit']??null
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(),$permit
                 );
                 return ['handover' => $result['handover'], 'treasury_handover' => $service->summary($session->fresh()),
                     'posting' => $result['posting']];

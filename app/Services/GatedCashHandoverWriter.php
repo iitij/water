@@ -51,12 +51,20 @@ final class GatedCashHandoverWriter
         return $this->process($actor,$sessionId,$accountId,$amount,$reference,$date,$evidence,$uuid,$now,null,$connection)['permit'];
     }
 
+    public function prepareWithinVerifierGate(User $actor,int $sessionId,int $accountId,string $amount,string $reference,string $date,
+        string $evidence,string $uuid,DateTimeImmutable $now,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new DomainException('handover_permit_context');
+        return $this->process($actor,$sessionId,$accountId,$amount,$reference,$date,$evidence,$uuid,$now,null,$connection,true)['permit'];
+    }
+
     private function process(User $actor,int $sessionId,int $accountId,string $amount,string $reference,string $date,
-        string $evidence,string $uuid,DateTimeImmutable $now,?string $permit,?int $verifier): array
+        string $evidence,string $uuid,DateTimeImmutable $now,?string $permit,?int $verifier,bool $existingVerifierGate=false): array
     {
         $reference = mb_strtoupper(trim($reference));
         $evidence=trim($evidence);
-        return $this->gate->withinOpenPeriod('water', $date, $now, function (array $context) use ($actor, $sessionId, $accountId, $amount, $reference, $date, $evidence, $uuid, $now,$permit,$verifier): array {
+        $action=function (array $context) use ($actor, $sessionId, $accountId, $amount, $reference, $date, $evidence, $uuid, $now,$permit,$verifier): array {
             if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
             app(TreasuryFinancialWriteProtection::class)->requireActive();
             try {
@@ -229,7 +237,9 @@ final class GatedCashHandoverWriter
                     'gated_handover_surplus_reserve_invalid');
             }
             return ['handover' => $handover, 'posting' => $posting, 'registry_created' => $created];
-        });
+        };
+        return $existingVerifierGate?$action(FinancialWriteGate::currentContext())
+            :$this->gate->withinOpenPeriod('water',$date,$now,$action);
     }
 
     public function operationAuthority(): array

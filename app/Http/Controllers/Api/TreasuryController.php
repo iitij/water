@@ -16,6 +16,11 @@ final class TreasuryController extends ApiController
             'certified_balance' => false]);
     }
 
+    private function authority(Request $request,string $operation,array $arguments,?string $permit): ?string
+    {
+        return app(\App\Services\ReadingInvoiceAuthorityClient::class)->forNewOperation($request->user(),$operation,$arguments,$permit);
+    }
+
     public function store(Request $request, TreasuryRegisterService $service)
     {
         $service->authorize($request->user());
@@ -30,9 +35,15 @@ final class TreasuryController extends ApiController
             'operation_uuid' => ['nullable', 'uuid'],
             'opening_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
-        return $this->openingFundingEntry($request, $data, fn ($uuid, $input) =>
-            ['account' => app(\App\Services\GatedTreasuryOpeningFundingWriter::class)->open(
-                $request->user(), $input, $uuid, now()->toDateTimeImmutable())['account'], 'certified_balance' => false],
+        return $this->openingFundingEntry($request,$data,function($uuid,$input) use ($request) {
+            $input['opening_permit']=$this->authority($request,'treasury_opening',[
+                'uuid'=>$uuid,'day'=>$input['opening_on'],'amount'=>(string)$input['opening_amount'],
+                'reference'=>$input['opening_reference'],'evidence'=>$input['opening_evidence'],
+                'code'=>$input['code'],'name'=>$input['name'],'channel'=>$input['channel'],
+            ],$input['opening_permit']??null);
+            return ['account'=>app(\App\Services\GatedTreasuryOpeningFundingWriter::class)->open(
+                $request->user(),$input,$uuid,now()->toDateTimeImmutable())['account'],'certified_balance'=>false];
+        },
             fn ($input) => ['account' => $service->open($request->user(), $input), 'certified_balance' => false]);
     }
 
@@ -57,6 +68,12 @@ final class TreasuryController extends ApiController
         ]);
         $collector = \App\Models\User::findOrFail($data['collector_id']);
         return $this->openingFundingEntry($request, $data, function ($uuid, $input) use ($collector, $request, $id, $sessions) {
+            $input['funding_permit']=$this->authority($request,'collector_funding',[
+                'uuid'=>$uuid,'day'=>now('Asia/Aden')->toDateString(),'amount'=>(string)$input['amount'],
+                'reference'=>$input['reference'],'evidence'=>$input['evidence'],'account_id'=>$id,
+                'collector_id'=>(int)$collector->id,'square_id'=>isset($input['square_id'])?(int)$input['square_id']:null,
+                'notes'=>$input['notes']??null,
+            ],$input['funding_permit']??null);
             $result = app(\App\Services\GatedTreasuryOpeningFundingWriter::class)->fund(
                 $collector, $request->user(), $id, (string) $input['amount'], $input['reference'], $input['evidence'],
                 $uuid, now()->toDateTimeImmutable(), $input['square_id'] ?? null, $input['notes'] ?? null,$input['funding_permit']??null);
@@ -99,9 +116,15 @@ final class TreasuryController extends ApiController
             'operation_uuid' => ['nullable', 'uuid'],
             'transfer_permit' => ['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
-        return $this->transferEntry($request, $data, fn ($uuid, $input) =>
-            app(\App\Services\GatedTreasuryTransferWriter::class)->dispatch($request->user(),
-                $input, $uuid, now()->toDateTimeImmutable())['transfer'],
+        return $this->transferEntry($request,$data,function($uuid,$input) use ($request) {
+            $input['transfer_permit']=$this->authority($request,'treasury_dispatch',[
+                'uuid'=>$uuid,'day'=>$input['dispatched_on'],'amount'=>(string)$input['amount'],
+                'reference'=>$input['reference'],'evidence'=>$input['evidence'],
+                'from_account_id'=>(int)$input['from_account_id'],'to_account_id'=>(int)$input['to_account_id'],
+            ],$input['transfer_permit']??null);
+            return app(\App\Services\GatedTreasuryTransferWriter::class)->dispatch($request->user(),
+                $input,$uuid,now()->toDateTimeImmutable())['transfer'];
+        },
             fn ($input) => $service->dispatch($request->user(), $input));
     }
 
@@ -115,9 +138,14 @@ final class TreasuryController extends ApiController
             'operation_uuid' => ['nullable', 'uuid'],
             'transfer_permit' => ['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
-        return $this->transferEntry($request, $data, fn ($uuid, $input) =>
-            app(\App\Services\GatedTreasuryTransferWriter::class)->receive($request->user(), $id,
-                $input, $uuid, now()->toDateTimeImmutable())['transfer'],
+        return $this->transferEntry($request,$data,function($uuid,$input) use ($request,$id) {
+            $input['transfer_permit']=$this->authority($request,'treasury_receive',[
+                'uuid'=>$uuid,'day'=>$input['received_on'],'amount'=>(string)$input['amount'],
+                'reference'=>$input['reference'],'evidence'=>$input['evidence'],'transfer_id'=>$id,
+            ],$input['transfer_permit']??null);
+            return app(\App\Services\GatedTreasuryTransferWriter::class)->receive($request->user(),$id,
+                $input,$uuid,now()->toDateTimeImmutable())['transfer'];
+        },
             fn ($input) => $service->receive($request->user(), $id, $input));
     }
 

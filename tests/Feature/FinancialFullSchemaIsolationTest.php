@@ -1774,11 +1774,55 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
             };
             $treasuryHttp('/api/treasury/accounts',$fromPayload,$issued->plainTextToken)->assertStatus(409);
+            $treasuryAuthority=function(string $operation,array $args,string $token,callable $action) use ($db,$use,$verifierSettings): mixed {
+                $headers=['Authorization'=>'Bearer '.$token];
+                $body=['financial_request'=>['operation'=>$operation,'arguments'=>$args]];
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $ticket=$this->postJson('/api/financial-authority/reading-invoice',$body,$headers)
+                        ->assertOk()->assertJsonPath('operation',$operation)->assertJsonPath('operation_uuid',$args['uuid'])->json('permit');
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+                $url='https://'.$operation.'.authority.water.test/api/financial-authority/reading-invoice';
+                $previous=config('financial_candidate.reading_invoice_authority_url');
+                $calls=0;
+                config(['financial_candidate.reading_invoice_authority_url'=>$url]);
+                \Illuminate\Support\Facades\Http::fake([$url=>function($request) use ($headers,$body,$ticket,$operation,$args,&$calls) {
+                    $calls++;
+                    $this->assertTrue($request->hasHeader('Authorization',$headers['Authorization']));
+                    $this->assertEquals($body,$request->data());
+                    return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$args['uuid']],200);
+                }]);
+                try {
+                    $result=$action();
+                    $this->assertSame(1,$calls);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$ticket))->sole()->consumed_at);
+                    return $result;
+                } finally {
+                    config(['financial_candidate.reading_invoice_authority_url'=>$previous]);
+                    app('auth')->forgetGuards();
+                }
+            };
             $fromPermit=$issueOpeningFundingPermit($actor,$fromPayload);
             $treasuryHttp('/api/treasury/accounts',array_replace($fromPayload,['opening_amount'=>'100.26','opening_permit'=>$fromPermit]),$issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$fromPermit),'consumed_at'=>null]);
-            $from = $treasuryHttp('/api/treasury/accounts', $fromPayload+['opening_permit'=>$fromPermit], $issued->plainTextToken)->assertOk()->json();
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$fromPermit))->sole()->consumed_at);
+            $from=$treasuryAuthority('treasury_opening',['uuid'=>$fromPayload['operation_uuid'],'day'=>$fromPayload['opening_on'],
+                'amount'=>$fromPayload['opening_amount'],'reference'=>$fromPayload['opening_reference'],'evidence'=>$fromPayload['opening_evidence'],
+                'code'=>$fromPayload['code'],'name'=>$fromPayload['name'],'channel'=>$fromPayload['channel']],$issued->plainTextToken,
+                fn()=>$treasuryHttp('/api/treasury/accounts',$fromPayload,$issued->plainTextToken)->assertOk()->json());
             $toPermit=$issueOpeningFundingPermit($receiver,$toPayload);
             $to = $treasuryHttp('/api/treasury/accounts', $toPayload+['opening_permit'=>$toPermit], $treasuryReceiverToken)->assertOk()->json();
             $treasuryHttp('/api/treasury/accounts', $fromPayload, $issued->plainTextToken)->assertOk()
@@ -1889,8 +1933,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $fundPermit=$issueOpeningFundingPermit($actor,$fundPayload,$fromId);
             $treasuryHttp($fundPath,array_replace($fundPayload,['amount'=>'10.26','funding_permit'=>$fundPermit]),$issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$fundPermit),'consumed_at'=>null]);
-            $fundSessionId = $treasuryHttp($fundPath, $fundPayload+['funding_permit'=>$fundPermit], $issued->plainTextToken)->assertOk()->json('cash_session.id');
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$fundPermit))->sole()->consumed_at);
+            $fundSessionId=$treasuryAuthority('collector_funding',['uuid'=>$fundPayload['operation_uuid'],'day'=>now('Asia/Aden')->toDateString(),
+                'amount'=>$fundPayload['amount'],'reference'=>$fundPayload['reference'],'evidence'=>$fundPayload['evidence'],
+                'account_id'=>$fromId,'collector_id'=>(int)$collector->id,'square_id'=>null,'notes'=>null],$issued->plainTextToken,
+                fn()=>$treasuryHttp($fundPath,$fundPayload,$issued->plainTextToken)->assertOk()->json('cash_session.id'));
             $treasuryHttp($fundPath, $fundPayload, $issued->plainTextToken)->assertOk()->assertJsonPath('cash_session.id', $fundSessionId);
             $funded = $fund();
             $this->assertFalse($funded['registry_created']);
@@ -1932,8 +1978,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$outTicket),'consumed_at'=>null]);
             $this->assertDatabaseCount('treasury_transfers',0);
-            $sent = $treasuryHttp('/api/treasury/transfers', $outPayload+['transfer_permit'=>$outTicket], $issued->plainTextToken)->assertOk()->json();
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$outTicket))->sole()->consumed_at);
+            $sent=$treasuryAuthority('treasury_dispatch',['uuid'=>$outPayload['operation_uuid'],'day'=>$out['dispatched_on'],
+                'amount'=>$out['amount'],'reference'=>$out['reference'],'evidence'=>$out['evidence'],'from_account_id'=>$fromId,'to_account_id'=>$toId],
+                $issued->plainTextToken,fn()=>$treasuryHttp('/api/treasury/transfers',$outPayload,$issued->plainTextToken)->assertOk()->json());
             $treasuryHttp('/api/treasury/transfers', $outPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('transfer.id', $sent['transfer']['id']);
             $this->assertFalse($dispatch()['registry_created']);
@@ -1948,8 +1995,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($receivePath,$inPayload,$treasuryReceiverToken)->assertStatus(409);
             $this->assertDatabaseCount('treasury_transfer_receipts',0);
             $inTicket=$issueTransferPermit($receiver,'receive',$in,$inPayload['operation_uuid'],(int)$sent['transfer']['id']);
-            $receiptId = $treasuryHttp($receivePath, $inPayload+['transfer_permit'=>$inTicket], $treasuryReceiverToken)->assertOk()->json('transfer.receipt.id');
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$inTicket))->sole()->consumed_at);
+            $receiptId=$treasuryAuthority('treasury_receive',['uuid'=>$inPayload['operation_uuid'],'day'=>$in['received_on'],
+                'amount'=>$in['amount'],'reference'=>$in['reference'],'evidence'=>$in['evidence'],'transfer_id'=>(int)$sent['transfer']['id']],
+                $treasuryReceiverToken,fn()=>$treasuryHttp($receivePath,$inPayload,$treasuryReceiverToken)->assertOk()->json('transfer.receipt.id'));
             $this->assertNotNull($receiptId);
             $treasuryHttp($receivePath, $inPayload, $treasuryReceiverToken)->assertOk()
                 ->assertJsonPath('transfer.receipt.id', $receiptId);

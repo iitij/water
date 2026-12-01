@@ -43,7 +43,7 @@ final class ReadingInvoiceAuthorityEndpoint
         [$id,$secret]=explode('|',$bearer,2);
         abort_unless(ctype_digit($id) && $secret!=='',401);
         try {
-            $result=DB::transaction(function () use ($id,$secret,$data,$request,$issuer,$connection): array {
+            $authorize=function () use ($id,$secret,$data,$request,$issuer,$connection): array {
                 // Acquire the common scope before locks on identity or reading data.
                 $issuer->assertLocked($connection);
                 $scope=DB::table('financial_scopes')->where('scope_key','water')->lockForUpdate()->first();
@@ -96,7 +96,16 @@ final class ReadingInvoiceAuthorityEndpoint
                 $ticket=$issuer->issueLocked($connection,$document['actor_id'],$document['period_id'],
                     InvoiceIssuePermitIssuer::payload($document),InvoiceIssuePermitIssuer::OPERATION);
                 return ['permit'=>$ticket,'operation_uuid'=>$document['operation_uuid']];
-            });
+            };
+            $operation=$data['financial_request']['operation']??null;
+            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover'],true)) {
+                $arguments=$data['financial_request']['arguments']??[];
+                $date=$operation==='collector_funding'?now('Asia/Aden')->toDateString():($arguments['day']??null);
+                if (!is_string($date)) throw new DomainException('financial_authority_date');
+                $result=app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,now()->toDateTimeImmutable(),$authorize);
+            } else {
+                $result=DB::transaction($authorize);
+            }
         } catch (DomainException) {
             abort(409,'Reading invoice authorization rejected.');
         }
@@ -108,10 +117,13 @@ final class ReadingInvoiceAuthorityEndpoint
     private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
     {
         $input=\Illuminate\Support\Facades\Validator::make($input,[
-            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject'],
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover'],
             'arguments'=>['required','array'],
         ])->validate();
         $operation=$input['operation'];
+        if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover'],true)) {
+            return $this->treasuryPermit($actor,$operation,$input['arguments'],$issuer,$connection);
+        }
         $id=['required','integer','min:1'];
         $optionalId=['nullable','integer','min:1'];
         $uuid=['required','string','regex:/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/'];
@@ -158,6 +170,52 @@ final class ReadingInvoiceAuthorityEndpoint
             throw new DomainException('financial_authority_document_mismatch');
         }
         $ticket=$issuer->issueLocked($connection,$document['actor_id'],$document['period_id'],$class::payload($document),$operation);
+        return ['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$a['uuid']];
+    }
+
+    private function treasuryPermit(User $actor,string $operation,array $args,RefundSourcePermitIssuer $issuer,int $connection): array
+    {
+        $context=FinancialWriteGate::currentContext();
+        $id=['required','integer','min:1'];
+        $rules=['uuid'=>['required','string','regex:/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/'],
+            'day'=>['required','date_format:Y-m-d'],'amount'=>['required','string','regex:/\A\d{1,12}(?:\.\d{1,2})?\z/'],
+            'reference'=>['required','string','min:3','max:150'],'evidence'=>['required','string','min:10','max:2000']]+match($operation) {
+            'treasury_opening'=>['code'=>['required','string','max:50'],'name'=>['required','string','max:150'],'channel'=>['required','in:cash,bank']],
+            'collector_funding'=>['account_id'=>$id,'collector_id'=>$id,'square_id'=>['nullable','integer','min:1'],'notes'=>['nullable','string','max:1000']],
+            'treasury_dispatch'=>['from_account_id'=>$id,'to_account_id'=>$id],
+            'treasury_receive'=>['transfer_id'=>$id],
+            'cash_handover'=>['session_id'=>$id,'account_id'=>$id],
+        };
+        if (array_diff(array_keys($args),array_keys($rules))!==[]) throw new DomainException('financial_authority_arguments_invalid');
+        $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
+        if ($a['day']!==$context['effective_on']) throw new DomainException('financial_authority_date');
+        $minor=\App\Support\CashCustodyAmounts::input($a['amount'],'amount',\App\Support\DecimalDomain::D14,
+            $operation==='treasury_opening'?0:1,digitsOnly:true);
+        $ref=mb_strtoupper(trim($a['reference']));
+        $proof=trim($a['evidence']);
+        if ($operation==='cash_handover') {
+            $ticket=app(GatedCashHandoverWriter::class)->prepareWithinVerifierGate($actor,(int)$a['session_id'],(int)$a['account_id'],
+                $a['amount'],$ref,$a['day'],$proof,$a['uuid'],now()->toDateTimeImmutable(),$connection);
+        } else {
+            if ($operation==='treasury_opening') {
+                $record=['code'=>mb_strtoupper(trim($a['code'])),'name'=>trim($a['name']),'channel'=>$a['channel'],
+                    'opening_on'=>$a['day'],'opening_minor'=>$minor,'opening_reference'=>$ref,'opening_evidence'=>$proof,'opened_by'=>(int)$actor->id];
+                $document=app(TreasuryOpeningFundingPermitIssuer::class)->locked($actor,$operation,$record,$a['uuid'],$connection);
+            } elseif ($operation==='collector_funding') {
+                $record=['account_id'=>(int)$a['account_id'],'collector_id'=>(int)$a['collector_id'],'amount_minor'=>$minor,
+                    'reference'=>$ref,'evidence'=>$proof,'square_id'=>isset($a['square_id'])?(int)$a['square_id']:null,'notes'=>$a['notes']??null];
+                $document=app(TreasuryOpeningFundingPermitIssuer::class)->locked($actor,$operation,$record,$a['uuid'],$connection);
+            } else {
+                $dispatch=$operation==='treasury_dispatch';
+                $record=['amount_minor'=>$minor,'reference'=>$ref,'evidence'=>$proof,($dispatch?'dispatched_on':'received_on')=>$a['day']]
+                    +($dispatch?['from_account_id'=>(int)$a['from_account_id'],'to_account_id'=>(int)$a['to_account_id'],'dispatched_by'=>(int)$actor->id]
+                    :['treasury_transfer_id'=>(int)$a['transfer_id'],'received_by'=>(int)$actor->id]);
+                $document=app(TreasuryTransferPermitIssuer::class)->locked($actor,$dispatch?'dispatch':'receive',$record,$a['uuid'],$connection);
+            }
+            if ($document['operation']!==$operation || $document['actor_id']!==(int)$actor->id
+                || $document['operation_uuid']!==$a['uuid']) throw new DomainException('financial_authority_document_mismatch');
+            $ticket=$issuer->issueLocked($connection,$document['actor_id'],$document['period_id'],CashRefundPermitIssuer::payload($document),$operation);
+        }
         return ['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$a['uuid']];
     }
 }
