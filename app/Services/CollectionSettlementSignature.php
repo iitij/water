@@ -22,7 +22,7 @@ final class CollectionSettlementSignature
         sort($keys, SORT_STRING);
         sort($fields, SORT_STRING);
         if ($keys !== $fields || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
-            || ! in_array($document['operation'], ['claim', 'late_bank', 'late_cash'], true)) {
+            || ! in_array($document['operation'], ['claim', 'late_bank', 'late_cash', 'already_counted'], true)) {
             throw new DomainException('settlement_signature_document');
         }
         foreach (['actor_id', 'source_id', 'destination_id', 'period_id', 'amount_minor'] as $field) {
@@ -35,7 +35,7 @@ final class CollectionSettlementSignature
                 throw new DomainException('settlement_signature_document');
             }
         }
-        $cash = $document['operation'] === 'late_cash';
+        $cash = in_array($document['operation'], ['late_cash', 'already_counted'], true);
         $lateBank = $document['operation'] === 'late_bank';
         if (($cash ? $document['line_id'] !== null : (! is_int($document['line_id']) || $document['line_id'] <= 0))
             || ($lateBank ? ! self::referenceValid($document['bank_reference']) : $document['bank_reference'] !== null)
