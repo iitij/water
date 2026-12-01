@@ -291,6 +291,7 @@ class SubscriberController extends ApiController
             'sync_uuid' => ['nullable', 'uuid'],
             'cash_session_id' => ['nullable', 'integer', 'min:1'],
             'deferred_sync' => ['sometimes', 'boolean'],
+            'cash_permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
         if (! empty($data['invoice_id']) && ! Invoice::where('id', $data['invoice_id'])->where('subscriber_id', $subscriber->id)->exists()) {
             return response()->json(['message' => 'الفاتورة المحددة لا تتبع هذا المشترك.'], 422);
