@@ -21,7 +21,7 @@ final class FinancialAdminActionProof
         if ($id<=0) throw new DomainException('admin_action_id');
         if (in_array($action,['bank_statement_import','bank_statement_match','bank_fee_record'],true))
             return self::bankIntent($action,$id,$data);
-        if (in_array($action,['collection_claim_clear','collection_late_bank_clear'],true))
+        if (in_array($action,['collection_claim_clear','collection_late_bank_clear','collection_claim_preview','collection_late_bank_preview'],true))
             return self::collectionIntent($action,$id,$data);
         if ($action==='reading_observation') return self::readingIntent($id,$data);
         if ($action==='meter_replace') {
@@ -156,7 +156,8 @@ final class FinancialAdminActionProof
 
     private static function collectionIntent(string $action,int $id,array $data): array
     {
-        $late=$action==='collection_late_bank_clear';
+        $late=in_array($action,['collection_late_bank_clear','collection_late_bank_preview'],true);
+        $preview=str_ends_with($action,'_preview');
         $keys=$late?['statement_id','line_id','evidence_reference','bank_clearance_reference','evidence','authorization']
             :['statement_id','line_id','reference','evidence','authorization'];
         if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
@@ -165,10 +166,10 @@ final class FinancialAdminActionProof
             if (in_array($key,['statement_id','line_id'],true)) {
                 if (!is_int($value) || $value<=0) throw new DomainException('admin_collection_fields');
             } elseif ($key==='authorization') {
-                if (!is_array($value) || count($value)!==2 || !is_string($value['issuer']??null)
+                if (!is_array($value) || count($value)!==($preview?1:2) || !is_string($value['issuer']??null)
                     || !preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/',$value['issuer'])
-                    || !is_string($value['signature']??null) || strlen($value['signature'])!==88
-                    || !preg_match('/\A[A-Za-z0-9+\/]{86}==\z/',$value['signature']))
+                    || (!$preview && (!is_string($value['signature']??null) || strlen($value['signature'])!==88
+                    || !preg_match('/\A[A-Za-z0-9+\/]{86}==\z/',$value['signature']))))
                     throw new DomainException('admin_collection_signature');
             } else {
                 if (!is_string($value)) throw new DomainException('admin_collection_fields');
@@ -184,7 +185,12 @@ final class FinancialAdminActionProof
         $args=['kind'=>$late?'late_bank':'claim','id'=>$id,'destination'=>$data['statement_id'],'line_id'=>$data['line_id'],
             'day'=>$line->booked_on,'reference'=>$late?$data['evidence_reference']:$data['reference'],
             'bank_reference'=>$late?$data['bank_clearance_reference']:null,'evidence'=>$data['evidence'],
-            'issuer'=>$data['authorization']['issuer'],'signature'=>$data['authorization']['signature'],'uuid'=>$source->sync_uuid];
+            'issuer'=>$data['authorization']['issuer'],'uuid'=>$source->sync_uuid];
+        if ($preview) {
+            $body=['financial_request'=>['operation'=>'collection_settlement_preview','arguments'=>$args]];
+            return ['path'=>ReadingInvoiceAuthorityEndpoint::PATH,'body'=>$body,'authority'=>$body,'authority_preview'=>true];
+        }
+        $args['signature']=$data['authorization']['signature'];
         return ['path'=>$late?'api/late-receipt-reviews/'.$id.'/clear-bank':'api/noncash-claims/'.$id.'/clear',
             'body'=>$data,'authority'=>['financial_request'=>['operation'=>'collection_settlement','arguments'=>$args]]];
     }
@@ -408,7 +414,7 @@ final class FinancialAdminActionProof
             && hash_equals($p['authority'],self::hash($body))
             && hash_equals($p['authority'],self::hash($request->json()->all()))) return $p['actor'];
         if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment','cash_session_decision','cash_handover',
-                'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject','collection_settlement',
+                'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject','collection_settlement','collection_settlement_preview',
                 'receipt_void_request','receipt_void','receipt_void_reject','invoice_cancel','cash_refund','bank_refund','receipt_transfer','cash_receipt'],true)
             || !hash_equals($p['authority'],self::hash($body)) || !hash_equals($p['authority'],self::hash($request->json()->all())))
             throw new DomainException('admin_action_authority_binding');

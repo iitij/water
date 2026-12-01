@@ -92,6 +92,8 @@ final class TreasuryBankReconciliation extends Page
                 }),
             $this->collectionAction(false),
             $this->collectionAction(true),
+            $this->collectionAction(false,true),
+            $this->collectionAction(true,true),
             Action::make('import_statement')->label('تسجيل كشف بنكي')
                 ->visible(fn (): bool => self::canAccess())
                 ->form([
@@ -180,7 +182,7 @@ final class TreasuryBankReconciliation extends Page
         ];
     }
 
-    private function collectionAction(bool $late): Action
+    private function collectionAction(bool $late,bool $preview=false): Action
     {
         $fields = [
             Select::make('claim_id')->label($late ? 'طلب التحصيل المتأخر' : 'طلب التحصيل غير النقدي')
@@ -195,8 +197,33 @@ final class TreasuryBankReconciliation extends Page
         if (config('database.financial_admin_bridge_worker')===true) {
             $fields[]=TextInput::make('settlement_issuer')->label('معرف مصدر دليل التسوية المستقل')
                 ->required()->rules(['regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/']);
-            $fields[]=Textarea::make('settlement_signature')->label('التوقيع المستقل لدليل التسوية')
+            if (!$preview) $fields[]=Textarea::make('settlement_signature')->label('التوقيع المستقل لدليل التسوية')
                 ->required()->rules(['size:88'])->helperText('أدخل التوقيع الصادر عن مصدر الدليل المعتمد؛ لا يُنشأ التوقيع داخل واجهة الإدارة.');
+        }
+        if ($preview) {
+            return Action::make($late?'export_late_bank_evidence':'export_claim_evidence')
+                ->label($late?'تصدير وثيقة التحصيل البنكي المتأخر للتوقيع':'تصدير وثيقة التحصيل غير النقدي للتوقيع')
+                ->visible(fn():bool=>self::canAccess() && self::enabled('noncash_settlements')
+                    && config('database.financial_admin_bridge_worker')===true)
+                ->form($fields)
+                ->action(function(array $data) use($late) {
+                    $this->actor();
+                    abort_unless(config('database.financial_admin_bridge_worker')===true && self::enabled('noncash_settlements'),403);
+                    $line=$this->line((int)$data['line_id']);
+                    $payload=['statement_id'=>(int)$line->bank_statement_id,'line_id'=>(int)$line->id,
+                        'evidence'=>$data['evidence'],'authorization'=>['issuer'=>$data['settlement_issuer']]];
+                    $payload+=$late?['evidence_reference'=>$data['review_reference'],'bank_clearance_reference'=>$data['reference']]
+                        :['reference'=>$data['reference']];
+                    try {
+                        $result=app(\App\Services\FinancialAdminBridge::class)->execute(
+                            $late?'collection_late_bank_preview':'collection_claim_preview',(int)$data['claim_id'],$payload);
+                    } catch (DomainException $error) {
+                        throw ValidationException::withMessages(['data'=>$error->getMessage()]);
+                    }
+                    // Preserve exact UTF-8 bytes: no BOM, newline, pretty printing or JSON wrapping.
+                    return response()->streamDownload(fn()=>print($result['statement']),
+                        'water-settlement-'.$result['operation_uuid'].'.txt',['Content-Type'=>'text/plain; charset=UTF-8','Cache-Control'=>'no-store']);
+                });
         }
         return Action::make($late ? 'clear_late_bank' : 'clear_claim')
             ->label($late ? 'اعتماد التحصيل البنكي المتأخر' : 'اعتماد التحصيل غير النقدي')

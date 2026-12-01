@@ -5789,8 +5789,51 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $connection = app(\App\Services\RefundSourcePermitIssuer::class)->enter();
                         $document = DB::transaction(fn () => app(\App\Services\CollectionSettlementDocument::class)
                             ->locked($reviewer, $kind, $id, $destination, $lineId, $day, $reference, $bankReference, $evidence, $connection));
-                        $signature = base64_encode(sodium_crypto_sign_detached(
-                            \App\Services\CollectionSettlementSignature::statement($document, $issuer), sodium_crypto_sign_secretkey($pair)));
+                        $statement=\App\Services\CollectionSettlementSignature::statement($document,$issuer);
+                        if (in_array($kind,['claim','late_bank'],true)) {
+                            $delegation=sodium_crypto_sign_keypair();
+                            $adminSettings=['database.financial_admin_bridge_worker'=>true,
+                                'database.financial_refund_verifier_worker'=>false,
+                                'financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($delegation)),
+                                'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($delegation)),
+                                'financial_candidate.admin_action_audience'=>'qa-settlement-preview'];
+                            $adminPrior=[];
+                            foreach ($adminSettings as $key=>$value) $adminPrior[$key]=config($key);
+                            $payload=['statement_id'=>$destination,'line_id'=>$lineId,'evidence'=>$evidence,'authorization'=>['issuer'=>$issuer]];
+                            $payload+=$kind==='claim'?['reference'=>$reference]:['evidence_reference'=>$reference,'bank_clearance_reference'=>$bankReference];
+                            $previewTables=['financial_operation_permits','payments','transactions','treasury_postings',
+                                'financial_posting_operations','financial_posting_events','noncash_collection_claims','late_receipt_reviews','audit_events'];
+                            $previewSnapshot=fn()=>array_map(fn($table)=>DB::table($table)->get()->all(),$previewTables);
+                            $beforePreview=$previewSnapshot();
+                            try {
+                                config($adminSettings);
+                                $use('reader');
+                                $intent=\App\Services\FinancialAdminActionProof::intent($kind==='claim'?'collection_claim_preview':'collection_late_bank_preview',$id,$payload);
+                                $proof=\App\Services\FinancialAdminActionProof::sign($reviewer,$intent);
+                                config(['database.financial_admin_bridge_worker'=>false,'database.financial_refund_verifier_worker'=>true,
+                                    'financial_candidate.admin_action_secret_key'=>null]);
+                                $db->setDefaultConnection('full_refund_verifier');
+                                app('auth')->forgetGuards();
+                                $header=[\App\Services\FinancialAdminActionProof::HEADER=>$proof];
+                                $altered=$intent['body'];
+                                $altered['financial_request']['arguments']['evidence']='Changed unsigned settlement evidence';
+                                $this->postJson('/'.$intent['path'],$altered,$header)->assertForbidden();
+                                $preview=$this->postJson('/'.$intent['path'],$intent['body'],$header)->assertOk()
+                                    ->assertJsonPath('operation','collection_settlement_preview')
+                                    ->assertJsonPath('operation_uuid',$uuid)->assertJsonMissingPath('permit')->json();
+                                $this->assertSame($statement,$preview['statement']);
+                                $this->assertSame(hash('sha256',$statement),$preview['statement_sha256']);
+                                $this->assertSame(hash('sha256',sodium_crypto_sign_publickey($pair)),$preview['issuer_key_fingerprint']);
+                                $this->assertEquals($beforePreview,$previewSnapshot());
+                                $statement=$preview['statement'];
+                            } finally {
+                                config($adminPrior);
+                                $db->setDefaultConnection('full_refund_verifier');
+                                app('auth')->forgetGuards();
+                                $this->actingAs($reviewer,'sanctum');
+                            }
+                        }
+                        $signature = base64_encode(sodium_crypto_sign_detached($statement, sodium_crypto_sign_secretkey($pair)));
                         $permit = app(\App\Services\CollectionSettlementPermitIssuer::class)->prepare($reviewer, $kind, $id,
                             $destination, $lineId, $day, $reference, $bankReference, $evidence, $issuer, $signature);
                         $use('runtime');

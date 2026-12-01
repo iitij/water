@@ -163,11 +163,11 @@ final class ReadingInvoiceAuthorityEndpoint
     private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
     {
         $input=\Illuminate\Support\Facades\Validator::make($input,[
-            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation,shortage_propose_recover,custody_shortage_recovery,shortage_propose_loss,shortage_approve_loss,refund_doc_request,refund_doc_close_request,refund_doc_propose,refund_doc_revise,refund_doc_record_doc,refund_doc_review_doc,refund_source_attestation,refund_doc_revise_group,refund_batch_approval,collection_claim_submit,collection_claim_reject,collection_late_submit,collection_late_reject,collection_settlement'],
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation,shortage_propose_recover,custody_shortage_recovery,shortage_propose_loss,shortage_approve_loss,refund_doc_request,refund_doc_close_request,refund_doc_propose,refund_doc_revise,refund_doc_record_doc,refund_doc_review_doc,refund_source_attestation,refund_doc_revise_group,refund_batch_approval,collection_claim_submit,collection_claim_reject,collection_late_submit,collection_late_reject,collection_settlement,collection_settlement_preview'],
             'arguments'=>['required','array'],
         ])->validate();
         $operation=$input['operation'];
-        if (in_array($operation,['collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject','collection_settlement'],true)) {
+        if (in_array($operation,['collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject','collection_settlement','collection_settlement_preview'],true)) {
             return $this->collectionPermit($actor,$operation,$input['arguments'],$connection);
         }
         if (in_array($operation,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval','collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject'],true)) {
@@ -415,16 +415,32 @@ final class ReadingInvoiceAuthorityEndpoint
                 'payment_date'=>['required','date'],'payment_method'=>['required','in:cash,bank_transfer,check'],
                 'reference_number'=>['nullable','string','max:255'],'reason'=>['nullable','string','max:255']],
             'collection_claim_reject','collection_late_reject'=>['id'=>$id,'evidence'=>$evidence],
-            'collection_settlement'=>['kind'=>['required','in:claim,late_bank,late_cash,already_counted'],'id'=>$id,
+            'collection_settlement','collection_settlement_preview'=>['kind'=>['required','in:claim,late_bank,late_cash,already_counted'],'id'=>$id,
                 'destination'=>$id,'line_id'=>['nullable','integer','min:1'],'day'=>$day,
                 'reference'=>['required','string','min:3','max:150'],'bank_reference'=>['nullable','string','max:150'],
                 'evidence'=>$evidence,'issuer'=>['required','string','regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
                 'signature'=>['required','string','size:88'],'uuid'=>$uuid],
         };
+        if ($operation==='collection_settlement_preview') unset($rules['signature']);
         if (array_diff(array_keys($args),array_keys($rules))!==[]) throw new DomainException('financial_authority_arguments_invalid');
         $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
         foreach (['id','destination','line_id','subscriber_id','invoice_id','cash_session_id','meter_id'] as $key)
             if (isset($a[$key])) $a[$key]=(int)$a[$key];
+        if ($operation==='collection_settlement_preview') {
+            // Export only bytes to be signed by the independent evidence owner.
+            // No permit issuance, private key, mutation or authorization here.
+            $keys=config('financial_candidate.settlement_source_public_keys',[]);
+            $encoded=is_array($keys)?($keys[$a['issuer']]??null):null;
+            $key=is_string($encoded)?base64_decode($encoded,true):false;
+            if ($key===false || strlen($key)!==SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES || base64_encode($key)!==$encoded)
+                throw new DomainException('settlement_signature_untrusted');
+            $document=app(CollectionSettlementDocument::class)->locked($actor,$a['kind'],$a['id'],$a['destination'],
+                $a['line_id']??null,$a['day'],$a['reference'],$a['bank_reference']??null,$a['evidence'],$connection);
+            if ($document['source_uuid']!==$a['uuid']) throw new DomainException('collection_settlement_uuid');
+            $statement=CollectionSettlementSignature::statement($document,$a['issuer']);
+            return ['operation'=>$operation,'operation_uuid'=>$document['source_uuid'],'statement'=>$statement,
+                'statement_sha256'=>hash('sha256',$statement),'issuer_key_fingerprint'=>hash('sha256',$key)];
+        }
         if ($operation==='collection_settlement') {
             $result=app(CollectionSettlementPermitIssuer::class)->locked($actor,$a['kind'],$a['id'],$a['destination'],$a['line_id']??null,
                 $a['day'],$a['reference'],$a['bank_reference']??null,$a['evidence'],$a['issuer'],$a['signature'],$connection);
