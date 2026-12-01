@@ -1997,9 +1997,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(8025, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
             // Two independent till discrepancies. Recovery is real new cash;
             // unexplained surplus is reserved, not released as free liquidity.
+            $shortFundingData=['collector_id'=>$shortCollector->id,'amount'=>'10.00','reference'=>'QA-SHORT-FUND',
+                'evidence'=>'Synthetic shortage funding evidence','operation_uuid'=>'10000001-1111-4111-8111-111111111111'];
+            $shortFundingPermit=$issueOpeningFundingPermit($actor,$shortFundingData,$fromId);
             $shortFund = $treasury->fund($shortCollector, $actor, $fromId, '10.00',
                 'QA-SHORT-FUND', 'Synthetic shortage funding evidence',
-                '10000001-1111-4111-8111-111111111111', $postingNow);
+                '10000001-1111-4111-8111-111111111111', $postingNow,null,null,$shortFundingPermit);
             $shortSession = $sessions->close($shortFund['session'], '8.00', 'Synthetic shortage count', $shortCollector);
             $this->assertSame('-2.00', $shortSession->variance_amount);
             $shortSession = $sessions->decide($shortSession, true, $receiver);
@@ -2114,9 +2117,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($recover()['registry_created']);
             $this->assertDatabaseCount('custody_shortage_recoveries', 1);
             $this->assertSame(8025, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
+            $surplusFundingData=['collector_id'=>$surplusCollector->id,'amount'=>'10.00','reference'=>'QA-SURPLUS-FUND',
+                'evidence'=>'Synthetic surplus funding evidence','operation_uuid'=>'10000004-1111-4111-8111-111111111111'];
+            $surplusFundingPermit=$issueOpeningFundingPermit($actor,$surplusFundingData,$fromId);
             $surplusFund = $treasury->fund($surplusCollector, $actor, $fromId, '10.00',
                 'QA-SURPLUS-FUND', 'Synthetic surplus funding evidence',
-                '10000004-1111-4111-8111-111111111111', $postingNow);
+                '10000004-1111-4111-8111-111111111111', $postingNow,null,null,$surplusFundingPermit);
             $surplusSession = $sessions->close($surplusFund['session'], '12.00', 'Synthetic surplus count', $surplusCollector);
             $this->assertSame('2.00', $surplusSession->variance_amount);
             $surplusSession = $sessions->decide($surplusSession, true, $receiver);
