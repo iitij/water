@@ -1802,13 +1802,43 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame($fundSessionId, $funded['session']->id);
             $this->assertSame('10.25', $funded['session']->opening_amount);
             $this->assertFalse($fund()['registry_created']);
+            $issueTransferPermit=function(\App\Models\User $principal,string $kind,array $data,string $uuid,?int $id=null) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    return app(\App\Services\TreasuryTransferPermitIssuer::class)->prepare($principal,$kind,$data,$uuid,$id);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
             $out = ['from_account_id' => $fromId, 'to_account_id' => $toId, 'amount' => '20.00',
                 'reference' => 'QA-FULL-OUT', 'dispatched_on' => '2026-11-25',
                 'evidence' => 'Independent synthetic physical transfer dispatch'];
             $dispatch = fn () => $transfer->dispatch($actor, $out,
                 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', $postingNow);
             $outPayload = $out + ['operation_uuid' => 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'];
-            $sent = $treasuryHttp('/api/treasury/transfers', $outPayload, $issued->plainTextToken)->assertOk()->json();
+            $treasuryHttp('/api/treasury/transfers',$outPayload,$issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseCount('treasury_transfers',0);
+            $outTicket=$issueTransferPermit($actor,'dispatch',$out,$outPayload['operation_uuid']);
+            $treasuryHttp('/api/treasury/transfers',array_replace($outPayload,['amount'=>'20.01','transfer_permit'=>$outTicket]),
+                $issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$outTicket),'consumed_at'=>null]);
+            $this->assertDatabaseCount('treasury_transfers',0);
+            $sent = $treasuryHttp('/api/treasury/transfers', $outPayload+['transfer_permit'=>$outTicket], $issued->plainTextToken)->assertOk()->json();
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$outTicket))->sole()->consumed_at);
             $treasuryHttp('/api/treasury/transfers', $outPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('transfer.id', $sent['transfer']['id']);
             $this->assertFalse($dispatch()['registry_created']);
@@ -1820,7 +1850,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $receivePath = '/api/treasury/transfers/'.$sent['transfer']['id'].'/receive';
             $treasuryHttp($receivePath, $inPayload, $issued->plainTextToken)->assertForbidden();
             $this->assertDatabaseCount('treasury_transfer_receipts', 0);
-            $receiptId = $treasuryHttp($receivePath, $inPayload, $treasuryReceiverToken)->assertOk()->json('transfer.receipt.id');
+            $treasuryHttp($receivePath,$inPayload,$treasuryReceiverToken)->assertStatus(409);
+            $this->assertDatabaseCount('treasury_transfer_receipts',0);
+            $inTicket=$issueTransferPermit($receiver,'receive',$in,$inPayload['operation_uuid'],(int)$sent['transfer']['id']);
+            $receiptId = $treasuryHttp($receivePath, $inPayload+['transfer_permit'=>$inTicket], $treasuryReceiverToken)->assertOk()->json('transfer.receipt.id');
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$inTicket))->sole()->consumed_at);
             $this->assertNotNull($receiptId);
             $treasuryHttp($receivePath, $inPayload, $treasuryReceiverToken)->assertOk()
                 ->assertJsonPath('transfer.receipt.id', $receiptId);
@@ -1853,11 +1887,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         } finally {
                             $statement->closeCursor();
                         }
-                        $this->assertDatabaseHas('treasury_transfers', ['reference' => 'QA-UNREGISTERED-TRANSFER']);
                     });
                 $this->fail('Unregistered dispatch survived gate commit.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Treasury transfer independent permit required',$error->errorInfo[2]);
             }
             $this->assertEquals($transferBefore, DB::table('treasury_transfers')->orderBy('id')->get()->all());
             $this->assertDatabaseMissing('treasury_transfers', ['reference' => 'QA-UNREGISTERED-TRANSFER']);
@@ -2058,8 +2092,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(8225, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
             $this->assertDatabaseCount('payments', 1);
             $this->assertDatabaseCount('transactions', 2);
-            $pending = $transfer->dispatch($actor, array_replace($out, ['amount' => '5.00',
-                'reference' => 'QA-FULL-PENDING']), 'ffffffff-ffff-4fff-8fff-ffffffffffff', $postingNow);
+            $pendingData=array_replace($out,['amount'=>'5.00','reference'=>'QA-FULL-PENDING']);
+            $pendingUuid='ffffffff-ffff-4fff-8fff-ffffffffffff';
+            $pendingTicket=$issueTransferPermit($actor,'dispatch',$pendingData,$pendingUuid);
+            $pending=$transfer->dispatch($actor,$pendingData+['transfer_permit'=>$pendingTicket],$pendingUuid,$postingNow);
             $this->assertTrue($pending['registry_created']);
             $pendingId = (int) $pending['transfer']['id'];
             $this->assertSame(7725, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
@@ -3202,10 +3238,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $use('runtime');
             $december = new DateTimeImmutable('2026-12-03T08:30:00Z');
             $this->travelTo(\Carbon\Carbon::instance($december));
-            $receiveCarried = fn () => $transfer->receive($receiver, $pendingId,
-                ['amount' => '5.00', 'reference' => 'QA-CARRIED-RECEIPT', 'received_on' => '2026-12-03',
-                    'evidence' => 'Independent synthetic next-period receipt'],
-                '10000011-1111-4111-8111-111111111111', $december);
+            $carriedData=['amount'=>'5.00','reference'=>'QA-CARRIED-RECEIPT','received_on'=>'2026-12-03',
+                'evidence'=>'Independent synthetic next-period receipt'];
+            $carriedUuid='10000011-1111-4111-8111-111111111111';
+            $carriedTicket=$issueTransferPermit($receiver,'receive',$carriedData,$carriedUuid,$pendingId);
+            $receiveCarried=fn()=>$transfer->receive($receiver,$pendingId,$carriedData+['transfer_permit'=>$carriedTicket],$carriedUuid,$december);
             $this->assertTrue($receiveCarried()['registry_created']);
             $this->assertFalse($receiveCarried()['registry_created']);
             $this->assertSame(7725, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);

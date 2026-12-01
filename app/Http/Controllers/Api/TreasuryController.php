@@ -95,6 +95,7 @@ final class TreasuryController extends ApiController
             'dispatched_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'transfer_permit' => ['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return $this->transferEntry($request, $data, fn ($uuid, $input) =>
             app(\App\Services\GatedTreasuryTransferWriter::class)->dispatch($request->user(),
@@ -110,6 +111,7 @@ final class TreasuryController extends ApiController
             'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'transfer_permit' => ['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return $this->transferEntry($request, $data, fn ($uuid, $input) =>
             app(\App\Services\GatedTreasuryTransferWriter::class)->receive($request->user(), $id,

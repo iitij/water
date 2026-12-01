@@ -48,6 +48,19 @@ final class FinancialTreasuryCustodyRoutine
                 DECLARE variance_value DECIMAL(14,2);
                 DECLARE prior_value DECIMAL(65,0);
                 DECLARE admin_value BOOLEAN DEFAULT FALSE;
+                DECLARE permit_ticket VARCHAR(64);
+                DECLARE permit_payload LONGTEXT;
+                DECLARE permit_doc JSON;
+                DECLARE operation_kind VARCHAR(32);
+                DECLARE source_hash VARCHAR(64);
+                DECLARE prior_hash VARCHAR(64);
+                DECLARE source_bytes LONGTEXT;
+                DECLARE registry_bytes LONGTEXT;
+                DECLARE scope_epoch BIGINT UNSIGNED;
+                DECLARE period_version BIGINT UNSIGNED;
+                DECLARE signed_minor BIGINT;
+                DECLARE dispatch_id BIGINT UNSIGNED;
+                DECLARE receipt_id BIGINT UNSIGNED DEFAULT NULL;
                 SAVEPOINT water_treasury_custody;
                 ROLLBACK TO SAVEPOINT water_treasury_custody;
                 BEGIN
@@ -56,6 +69,20 @@ final class FinancialTreasuryCustodyRoutine
                         RELEASE SAVEPOINT water_treasury_custody;
                         RESIGNAL;
                     END;
+                    IF BINARY p_kind IN (BINARY 'dispatch',BINARY 'receive') THEN
+                        IF NOT COALESCE(REGEXP_LIKE(p_code,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                            AND JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Treasury transfer independent permit required';
+                        END IF;
+                        SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                        SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Treasury transfer independent permit required';
+                        END IF;
+                        SET permit_doc=CAST(permit_payload AS JSON);
+                        SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.evidence'));
+                        SET operation_kind=IF(BINARY p_kind=BINARY 'dispatch','treasury_dispatch','treasury_receive');
+                    END IF;
                     IF NOT COALESCE(p_actor > 0 AND p_recorded IS NOT NULL AND p_day IS NOT NULL
                         AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND p_minor BETWEEN 0 AND 99999999999999
@@ -105,8 +132,46 @@ final class FinancialTreasuryCustodyRoutine
                                 'opening_minor',p_minor,'opening_reference',p_reference,'opening_evidence',p_evidence,'opened_by',p_actor),
                             'internal',p_recorded,p_recorded,p_recorded);
                     ELSE
-                        IF p_code IS NOT NULL OR p_name IS NOT NULL OR p_channel IS NOT NULL OR p_minor <= 0 THEN
+                        IF (BINARY p_kind=BINARY 'handover' AND p_code IS NOT NULL) OR p_name IS NOT NULL OR p_channel IS NOT NULL OR p_minor <= 0 THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury movement invalid';
+                        END IF;
+                        IF BINARY p_kind IN (BINARY 'dispatch',BINARY 'receive') THEN
+                            SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF BINARY p_kind=BINARY 'dispatch' THEN
+                                SET from_value=p_first;
+                                SET to_value=p_second;
+                                SET signed_minor=-p_minor;
+                            ELSE
+                                SELECT from_account_id,to_account_id INTO from_value,to_value
+                                    FROM treasury_transfers WHERE id=p_first FOR UPDATE;
+                                SELECT e.source_hash INTO prior_hash FROM treasury_postings t JOIN financial_posting_events e
+                                    ON e.scope_key='water' AND e.source_type='treasury_posting' AND e.leg='treasury'
+                                    AND BINARY e.source_id=BINARY CAST(t.id AS CHAR)
+                                    WHERE t.treasury_transfer_id=p_first AND t.kind='internal_transfer_out'
+                                    AND t.amount_minor=-p_minor AND e.amount_minor=t.amount_minor FOR UPDATE;
+                                SET signed_minor=p_minor;
+                            END IF;
+                            IF NOT COALESCE(JSON_LENGTH(permit_doc)=18 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                                'operation',operation_kind,'scope','water','currency','YER','actor_id',p_actor,
+                                'operation_uuid',p_code,'transfer_id',IF(BINARY p_kind=BINARY 'dispatch',NULL,p_first),
+                                'from_account_id',from_value,'to_account_id',to_value,'amount_minor',p_minor,
+                                'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence,
+                                'dispatch_hash',prior_hash,'period_id',p_period,'period_version',period_version,'fence_epoch',scope_epoch))
+                                AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR)
+                                AND ((BINARY p_kind=BINARY 'receive' AND prior_hash IS NOT NULL)
+                                    OR (BINARY p_kind=BINARY 'dispatch' AND JSON_CONTAINS(JSON_EXTRACT(permit_doc,'$.liquidity'),
+                                        JSON_OBJECT('account_id',from_value,'amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR)))
+                                        AND (JSON_EXTRACT(permit_doc,'$.liquidity.reserve_enforced')=JSON_EXTRACT('false','$')
+                                            OR CAST(JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.liquidity.margin_minor')) AS SIGNED)>=p_minor))),0)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_code FOR UPDATE)
+                                OR NOT EXISTS (SELECT 1 FROM financial_posting_events WHERE scope_key='water' AND source_type='treasury_opening'
+                                    AND leg='opening' AND BINARY source_id=BINARY CAST(from_value AS CHAR) FOR UPDATE)
+                                OR NOT EXISTS (SELECT 1 FROM financial_posting_events WHERE scope_key='water' AND source_type='treasury_opening'
+                                    AND leg='opening' AND BINARY source_id=BINARY CAST(to_value AS CHAR) FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Treasury transfer permit state invalid';
+                            END IF;
+                            CALL financial_consume_operation_permit(permit_ticket,operation_kind,p_actor,p_period,SHA2(permit_payload,256));
                         END IF;
                         IF BINARY p_kind = BINARY 'dispatch' THEN
                             IF NOT COALESCE(p_first > 0 AND p_second > 0 AND p_first <> p_second,0) THEN
@@ -193,12 +258,30 @@ final class FinancialTreasuryCustodyRoutine
                                 'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
                     END IF;
+                    IF BINARY p_kind IN (BINARY 'dispatch',BINARY 'receive') THEN
+                        SET dispatch_id=IF(BINARY p_kind=BINARY 'dispatch',doc_id,p_first);
+                        SET receipt_id=IF(BINARY p_kind=BINARY 'receive',doc_id,NULL);
+                        SET source_bytes=CONCAT('{"format":1,"posting_id":"',posting_id,
+                            '","kind":"',IF(BINARY p_kind=BINARY 'dispatch','internal_transfer_out','internal_transfer_in'),
+                            '","transfer_id":"',dispatch_id,'","receipt_id":',IF(receipt_id IS NULL,'null',JSON_QUOTE(CAST(receipt_id AS CHAR))),
+                            ',"from_account_id":"',from_value,'","to_account_id":"',to_value,'","amount_minor":"',signed_minor,
+                            '","effective_on":"',p_day,'","actor_id":"',p_actor,'","reference":',JSON_QUOTE(p_reference),
+                            ',"evidence":',JSON_QUOTE(p_evidence),',"currency":"YER"}');
+                        SET source_hash=SHA2(source_bytes,256);
+                        SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_code,'","scope":"water","period_id":',p_period,
+                            ',"effective_on":"',p_day,'","epoch":',scope_epoch,',"version":',period_version,
+                            ',"legs":[{"source_type":"treasury_posting","source_id":"',posting_id,
+                            '","leg":"treasury","amount_minor":"',signed_minor,'","currency":"YER","source_hash":"',source_hash,'"}]}');
+                        CALL financial_record_operation(p_code,'water',p_period,p_day,scope_epoch,period_version,
+                            DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                    END IF;
                     RELEASE SAVEPOINT water_treasury_custody;
                     SELECT doc_id AS id;
                 END;
             END
             SQL;
         DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__SOURCE_WATERMARK__' => CashRefundPermitIssuer::watermarkSql(),
             '__USER_TYPE__' => strtoupper(bin2hex(User::class)),
             '__HANDOVER_TYPE__' => strtoupper(bin2hex(CashHandover::class)),
         ]));
@@ -219,11 +302,20 @@ final class FinancialTreasuryCustodyRoutine
         if (! $writer->allowsMutation($kind, $dispatch ? $record['reference'] : (string) $record['treasury_transfer_id'], (int) $actor->id)) {
             throw new \DomainException('gated_treasury_transfer_writer_required');
         }
-        $id = $this->call($kind, (int) $actor->id, $dispatch ? $record['from_account_id'] : $record['treasury_transfer_id'],
-            $dispatch ? $record['to_account_id'] : null, $record['amount_minor'], null, null, null,
-            $record['reference'], $record['evidence'], $record[$dispatch ? 'dispatched_on' : 'received_on']);
+        [$uuid,$permit]=$writer->transferAuthority();
+        $document=app(TreasuryTransferPermitIssuer::class)->locked($actor,$kind,$record,$uuid);
+        $envelope=json_encode(['permit'=>$permit,'payload'=>CashRefundPermitIssuer::payload($document)],JSON_THROW_ON_ERROR);
+        try {
+            $id = $this->call($kind, (int) $actor->id, $dispatch ? $record['from_account_id'] : $record['treasury_transfer_id'],
+                $dispatch ? $record['to_account_id'] : null, $record['amount_minor'], $uuid, null, null,
+                $record['reference'], $envelope, $record[$dispatch ? 'dispatched_on' : 'received_on']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('treasury_transfer_permit_rejected',0,$error);
+        }
         $this->verify($dispatch ? 'treasury_transfers' : 'treasury_transfer_receipts', $id, $record);
         $posting = DB::table('treasury_postings')->where($dispatch ? 'treasury_transfer_id' : 'treasury_transfer_receipt_id', $id)->lockForUpdate()->sole();
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$uuid,$operation->payload_hash,1);
         return [$id, (int) $posting->id];
     }
 
@@ -247,7 +339,14 @@ final class FinancialTreasuryCustodyRoutine
         try {
             $statement->execute([$context['period_id'], $kind, $actor, $first, $second, $minor, $code, $name, $channel,
                 $reference, $evidence, $date, now()->utc()->format('Y-m-d H:i:s')]);
-            return (int) $statement->fetchColumn();
+            $id=null;
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    if (array_key_exists('id',$row)) $id=(int)$row['id'];
+                }
+            } while ($statement->nextRowset());
+            if ($id===null) throw new \DomainException('treasury_custody_result_mismatch');
+            return $id;
         } finally {
             $statement->closeCursor();
         }
