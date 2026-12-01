@@ -3572,6 +3572,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $permit = app(\App\Services\CollectionSettlementPermitIssuer::class)->prepare($reviewer, $kind, $id,
                             $destination, $lineId, $day, $reference, $bankReference, $evidence, $issuer, $signature);
                         $use('runtime');
+                        // The executor must never inherit the verifier process role.
+                        config(['database.financial_refund_verifier_worker' => false]);
                         $db->purge('full_refund_verifier');
                         $reviewer = \App\Models\User::findOrFail($receiver->id);
                         $writer = app(\App\Services\GatedCollectionWriter::class);
