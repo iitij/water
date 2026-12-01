@@ -289,10 +289,10 @@ class InvoiceController extends ApiController
     {
         $this->authorizeApi(Invoice::class, 'delete');
         $data = $request->validate(['reason' => ['required', 'string', 'min:10', 'max:1000'],
-            'operation_uuid' => ['nullable', 'uuid']]);
+            'operation_uuid' => ['nullable', 'uuid'], 'invoice_permit'=>['nullable','string','regex:/\A[0-9a-f]{64}\z/']]);
         $invoice = app(\App\Services\ProspectiveInvoiceEntry::class)->cancel(
             $request->user(), Invoice::findOrFail($id), $data['reason'], $data['operation_uuid'] ?? null,
-            $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api'
+            $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api', $data['invoice_permit'] ?? null
         );
         return response()->json(['message' => 'تم إلغاء الفاتورة بحركة عكسية.', 'invoice' => $this->decorate($invoice)]);
     }
