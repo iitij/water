@@ -46,6 +46,26 @@ final class FinancialRegistryOperationRoutine
                         RELEASE SAVEPOINT water_registry_operation;
                         RESIGNAL;
                     END;
+                    -- An ordinary receipt can register only its own authorized ledger leg.
+                    IF EXISTS (SELECT 1 FROM payments d WHERE BINARY d.sync_uuid=BINARY p_uuid
+                        AND NOT EXISTS (SELECT 1 FROM noncash_collection_claims c WHERE BINARY c.sync_uuid=BINARY p_uuid)
+                        AND NOT EXISTS (SELECT 1 FROM late_receipt_reviews r WHERE BINARY r.sync_uuid=BINARY p_uuid) FOR UPDATE) THEN
+                        IF leg_count<>1 OR NOT EXISTS (SELECT 1 FROM payments d
+                            JOIN financial_operation_permits t ON t.settlement_receipt_id=d.id
+                            JOIN transactions x ON x.reference_id=d.id AND HEX(x.reference_type)='".strtoupper(bin2hex(\App\Models\Payment::class))."'
+                                AND x.type='payment' AND x.deleted_at IS NULL
+                            WHERE BINARY d.sync_uuid=BINARY p_uuid AND d.deleted_at IS NULL AND d.voided_at IS NULL
+                            AND d.payment_method='cash' AND d.payment_date=p_effective
+                            AND t.operation_type='cash_receipt' AND t.settlement_kind='cash_receipt' AND t.actor_id=d.user_id
+                            AND t.consumed_at IS NOT NULL AND t.consumed_at<=t.expires_at
+                            AND t.period_id=p_period AND t.fence_epoch=p_epoch AND t.period_version=p_version
+                            AND x.amount=d.amount AND x.subscriber_id=d.subscriber_id
+                            AND JSON_CONTAINS(JSON_EXTRACT(p_payload,'$.legs'), JSON_OBJECT(
+                                'source_type','ledger_transaction','source_id',CAST(x.id AS CHAR),'leg','subscriber',
+                                'amount_minor',CAST(CAST(d.amount*100 AS SIGNED) AS CHAR),'currency','YER')) FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial cash receipt registry incomplete';
+                        END IF;
+                    END IF;
                     -- Settlement registration requires the complete authorized source,
                     -- not merely a valid receipt or a syntactically valid envelope.
                     IF EXISTS (SELECT 1 FROM noncash_collection_claims WHERE BINARY sync_uuid=BINARY p_uuid FOR UPDATE)
