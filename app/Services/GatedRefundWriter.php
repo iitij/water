@@ -253,8 +253,8 @@ final class GatedRefundWriter
                     && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $replay ? 0 : -$minor),
                     'gated_refund_effect_mismatch');
                 $created = $this->registry->record($context, $uuid, $legs, $now);
-                $atomicBank=FinancialWriteGate::hasBoundWriter() && $method==='bank_transfer';
-                $this->need($created === (! $replay && ! $atomicBank), 'gated_refund_operation_conflict');
+                $atomicRefund=FinancialWriteGate::hasBoundWriter() && ($method==='bank_transfer' || $reviewer===null);
+                $this->need($created === (! $replay && ! $atomicRefund), 'gated_refund_operation_conflict');
                 $result = ['refund' => $refund, 'posting' => $posting, 'transaction_id' => (int) $entry->id, 'registry_created' => ! $replay];
                 if ($reviewer !== null) {
                     if ($created) {

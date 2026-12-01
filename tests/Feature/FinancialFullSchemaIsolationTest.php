@@ -3980,22 +3980,74 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(-10, (int) $refundResult['posting']['amount_minor']);
                 $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('refund.id', $refundResult['refund']['id']);
-                // Exercise the cash source procedure inside a disposable transaction.
-                // This is not yet a complete cash outflow: the treasury reservation
-                // and incident authorization remain the next atomic boundary.
+                // The ordinary cash refund must now include both legs and a fresh
+                // independent permit; roll back the disposable probe to preserve
+                // the subsequent integrated closing fixture.
                 $cashSourceState=$bankRefundState();
+                $cashPayload=array_replace($refundPayload,[
+                    'amount'=>'0.05','method'=>'treasury_cash','treasury_account_id'=>$fromId,
+                    'disbursement_reference'=>'QA-JAN-CASH-ATOMIC-SOURCE',
+                    'operation_uuid'=>'70000000-0000-4000-8000-000000000019',
+                    'reason'=>'Synthetic cash refund source atomicity test',
+                    'evidence'=>'Synthetic cash source rollback evidence',
+                ]);
+                app('auth')->forgetGuards();
+                $this->postJson($refundPath,$cashPayload,$reviewHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $cashArgs=[$bankRefundPeriod,'refund',$creditReceiptId,$receiver->id,null,5,
+                    $cashPayload['disbursement_reference'],'treasury_cash',$cashPayload['disbursed_on'],
+                    $cashPayload['reason'],$cashPayload['evidence'],now()->utc()->format('Y-m-d H:i:s')];
+                try {
+                    DB::transaction(fn()=>DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',$cashArgs));
+                    $this->fail('Document-only ordinary cash refund accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertStringContainsString('Ordinary cash refund requires atomic operation',$error->getMessage());
+                }
+                $this->assertSame($cashSourceState,$bankRefundState());
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $cashApprover=\App\Models\User::findOrFail($receiver->id);
+                    $this->actingAs($cashApprover,'sanctum');
+                    $cashIssuer=app(\App\Services\CashRefundPermitIssuer::class);
+                    $cashPermitArgs=[$cashApprover,(int)$creditReceiptId,(int)$fromId,5,
+                        $cashPayload['disbursement_reference'],$cashPayload['disbursed_on'],$cashPayload['operation_uuid'],
+                        $cashPayload['reason'],$cashPayload['evidence']];
+                    $cashConnection=app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                    $cashDocument=app(FinancialWriteGate::class)->withinOpenPeriod('water',$cashPayload['disbursed_on'],
+                        now()->toDateTimeImmutable(),fn()=>$cashIssuer->locked(...[...$cashPermitArgs,$cashConnection]));
+                    $cashTicket=$cashIssuer->prepare(...$cashPermitArgs);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+                $cashArgs[4]=$fromId;
+                $stale=$cashDocument;
+                $stale['source_watermark'][0][0]++;
+                $cashArgs[9]=json_encode(['permit'=>$cashTicket,'payload'=>\App\Services\CashRefundPermitIssuer::payload($stale)],JSON_THROW_ON_ERROR);
+                try {
+                    DB::transaction(fn()=>DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',$cashArgs));
+                    $this->fail('Changed cash source watermark accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertStringContainsString('Cash refund liquidity permit stale or invalid',$error->getMessage());
+                }
+                $this->assertSame($cashSourceState,$bankRefundState());
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cashTicket),'consumed_at'=>null]);
+                $cashArgs[9]=json_encode(['permit'=>$cashTicket,'payload'=>\App\Services\CashRefundPermitIssuer::payload($cashDocument)],JSON_THROW_ON_ERROR);
                 DB::beginTransaction();
                 try {
                     $stmt=DB::connection()->getPdo()->prepare('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)');
                     $cashRefundId=null;
                     try {
-                        $stmt->execute([$bankRefundPeriod,'refund',$creditReceiptId,$receiver->id,null,5,
-                            'QA-JAN-CASH-ATOMIC-SOURCE','treasury_cash',$refundPayload['disbursed_on'],
-                            'Synthetic cash refund source atomicity test','Synthetic cash source rollback evidence',
-                            now()->utc()->format('Y-m-d H:i:s')]);
+                        $stmt->execute($cashArgs);
                         do {
                             if ($stmt->columnCount()>0) foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-                                if (isset($row['cash_refund_id'])) $cashRefundId=(int)$row['cash_refund_id'];
+                                if (isset($row['atomic_refund_id'])) $cashRefundId=(int)$row['atomic_refund_id'];
                             }
                         } while ($stmt->nextRowset());
                     } finally {
@@ -4007,6 +4059,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'reference_id'=>$cashRefundId,'type'=>'payment_refund','amount'=>'-0.05']);
                     $this->assertSame(15,$ledger->accountBalanceMinor($autoSubscriber));
                     $this->assertDatabaseHas('audit_events',['event'=>'payment.refunded','entity_id'=>(string)$cashRefundId]);
+                    $cashPosting=DB::table('treasury_postings')->where('payment_refund_id',$cashRefundId)->sole();
+                    $this->assertSame((int)$fromId,(int)$cashPosting->treasury_account_id);
+                    $this->assertSame(-5,(int)$cashPosting->amount_minor);
+                    $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$cashPayload['operation_uuid'])->count());
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cashTicket))->sole()->consumed_at);
                     try {
                         DB::statement('CALL financial_append_source_ledger(?,?,?,?,?)',[
                             'payment_refund',$cashRefundId,'Duplicate component call',now()->utc()->format('Y-m-d H:i:s'),$bankRefundPeriod]);
@@ -4020,6 +4077,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
                 $this->assertSame($cashSourceState,$bankRefundState());
                 $this->assertSame(20,$ledger->accountBalanceMinor($autoSubscriber));
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cashTicket),'consumed_at'=>null]);
                 $this->travelTo(\Carbon\Carbon::instance($reversalNow));
                 $this->assertDatabaseCount('payment_refunds', 1);
                 $this->assertSame(20, $ledger->accountBalanceMinor($autoSubscriber));

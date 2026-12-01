@@ -139,7 +139,7 @@ final class PaymentRefundService
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
                 if ($gatedWriter === null) throw new \DomainException('gated_refund_writer_required');
                 $refund = app(FinancialReceiptCorrectionRoutine::class)->refund($refund, $gatedWriter, $accountId, $uuid, $permit);
-                if ($method==='bank_transfer') return $refund;
+                if ($method==='bank_transfer' || ! $gatedWriter->allowsCompletedCashPosting($refund,(int)$accountId,(int)$actor->id)) return $refund;
             } elseif (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Refund document was not persisted.');
             }

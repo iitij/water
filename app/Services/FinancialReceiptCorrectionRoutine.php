@@ -83,6 +83,11 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE transfer_to_balance DECIMAL(65,0);
                 DECLARE transfer_reason TEXT;
                 DECLARE transfer_evidence TEXT;
+                DECLARE cash_restore DECIMAL(65,0) DEFAULT 0;
+                DECLARE cash_liquidity JSON;
+                DECLARE cash_margins JSON;
+                DECLARE cash_watermark JSON;
+                DECLARE refund_operation VARCHAR(32);
                 DECLARE refund_uuid VARCHAR(36);
                 DECLARE refund_posting BIGINT UNSIGNED;
                 DECLARE refund_channel VARCHAR(16);
@@ -166,7 +171,9 @@ final class FinancialReceiptCorrectionRoutine
                         CALL financial_consume_operation_permit(source_ticket,'refund_source_attestation',p_actor,p_period,SHA2(source_payload,256));
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[6]'));
                     END IF;
-                    IF BINARY p_kind=BINARY 'refund' AND BINARY p_method=BINARY 'bank_transfer' THEN
+                    IF BINARY p_kind=BINARY 'refund' AND
+                        (BINARY p_method=BINARY 'bank_transfer' OR (BINARY p_method=BINARY 'treasury_cash' AND p_destination IS NOT NULL)) THEN
+                        SET refund_operation=IF(BINARY p_method=BINARY 'bank_transfer','bank_refund','cash_refund');
                         IF NOT COALESCE(JSON_VALID(p_reason),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
                         END IF;
@@ -821,8 +828,7 @@ final class FinancialReceiptCorrectionRoutine
                     IF BINARY p_kind = BINARY 'refund' THEN
                         SELECT COALESCE(SUM(amount * 100),0) INTO prior_value FROM payment_refunds WHERE payment_id = p_payment FOR UPDATE;
                         SELECT COALESCE(SUM(amount * 100),0) INTO balance_value FROM transactions WHERE subscriber_id = subscriber_value AND deleted_at IS NULL FOR UPDATE;
-                        IF (BINARY p_method=BINARY 'treasury_cash' AND p_destination IS NOT NULL)
-                            OR (BINARY p_method=BINARY 'bank_transfer' AND p_destination IS NULL)
+                        IF (BINARY p_method=BINARY 'bank_transfer' AND p_destination IS NULL)
                             OR NOT COALESCE(p_minor > 0 AND p_minor <= 999999999999
                             AND p_minor <= amount_value * 100 - prior_value AND p_minor <= balance_value
                             AND p_day >= date_value AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
@@ -837,10 +843,10 @@ final class FinancialReceiptCorrectionRoutine
                                 WHERE c.payment_id = p_payment AND t.kind = 'bank_collection' AND t.amount_minor = amount_value * 100 FOR UPDATE)) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt refund capacity or evidence invalid';
                         END IF;
-                        IF BINARY p_method=BINARY 'bank_transfer' THEN
+                        IF p_destination IS NOT NULL THEN
                             SELECT channel INTO refund_channel FROM treasury_accounts WHERE id=p_destination
                                 AND opening_on<=p_day FOR UPDATE;
-                            IF NOT COALESCE(BINARY refund_channel=BINARY 'bank',0)
+                            IF NOT COALESCE(BINARY refund_channel=BINARY IF(BINARY p_method=BINARY 'bank_transfer','bank','cash'),0)
                                 OR NOT EXISTS (SELECT 1 FROM financial_posting_events e
                                     JOIN financial_posting_operations o ON BINARY o.operation_uuid=BINARY e.operation_uuid AND o.scope_key='water'
                                     WHERE e.scope_key='water' AND e.source_type='treasury_opening' AND e.leg='opening'
@@ -865,22 +871,38 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT sync_uuid INTO transfer_source_uuid FROM payments WHERE id=p_payment FOR UPDATE;
                             SELECT fence_epoch INTO transfer_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
                             SELECT version INTO transfer_version FROM financial_periods WHERE id=p_period FOR UPDATE;
-                            IF NOT COALESCE(JSON_LENGTH(refund_audit)=18 AND JSON_CONTAINS(refund_audit,JSON_OBJECT(
-                                'operation','bank_refund','scope','water','currency','YER','actor_id',p_actor,
+                            IF NOT COALESCE(JSON_LENGTH(refund_audit)=IF(BINARY refund_operation=BINARY 'cash_refund',21,18)
+                                AND JSON_CONTAINS(refund_audit,JSON_OBJECT(
+                                'operation',refund_operation,'scope','water','currency','YER','actor_id',p_actor,
                                 'receipt_id',p_payment,'subscriber_id',subscriber_value,'treasury_account_id',p_destination,
                                 'amount_minor',p_minor,'source_uuid',transfer_source_uuid,'operation_uuid',refund_uuid,
-                                'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'method','bank_transfer',
+                                'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'method',p_method,
                                 'reason',p_reason,'evidence',p_evidence,'period_id',p_period,'period_version',transfer_version,
                                 'fence_epoch',transfer_epoch)),0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund independent permit mismatch';
                             END IF;
-                            CALL financial_consume_operation_permit(source_ticket,'bank_refund',p_actor,p_period,SHA2(source_payload,256));
+                            IF BINARY refund_operation=BINARY 'cash_refund' THEN
+                                SET cash_liquidity=JSON_EXTRACT(refund_audit,'$.liquidity');
+                                SET cash_margins=JSON_EXTRACT(refund_audit,'$.affected_margins');
+                                SET cash_watermark=__CASH_WATERMARK__;
+                                IF NOT COALESCE(JSON_TYPE(cash_liquidity)='OBJECT' AND JSON_TYPE(cash_margins)='OBJECT'
+                                    AND JSON_CONTAINS(cash_liquidity,JSON_OBJECT('account_id',p_destination,'channel','cash',
+                                        'effective_on',CAST(p_day AS CHAR),'amount_minor',p_minor))
+                                    AND BINARY CAST(JSON_EXTRACT(refund_audit,'$.source_watermark') AS CHAR)=BINARY CAST(cash_watermark AS CHAR)
+                                    AND (JSON_EXTRACT(cash_liquidity,'$.reserve_enforced')=JSON_EXTRACT('false','$')
+                                        OR CAST(JSON_UNQUOTE(JSON_EXTRACT(cash_liquidity,'$.margin_minor')) AS SIGNED)>=p_minor),0)
+                                    OR EXISTS (SELECT 1 FROM audit_events WHERE event='financial.completed_cash_refund_requested'
+                                        AND BINARY entity_id=BINARY refund_uuid FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash refund liquidity permit stale or invalid';
+                                END IF;
+                            END IF;
+                            CALL financial_consume_operation_permit(source_ticket,refund_operation,p_actor,p_period,SHA2(source_payload,256));
                         END IF;
                         INSERT INTO payment_refunds (payment_id, subscriber_id, recorded_by, amount, disbursement_reference,
                             method, disbursed_on, reason, evidence, created_at, updated_at)
                         VALUES (p_payment, subscriber_value, p_actor, p_minor / 100.00, p_reference, p_method,
                             p_day, p_reason, p_evidence, p_recorded, p_recorded);
-                        IF BINARY p_method=BINARY 'bank_transfer' THEN
+                        IF p_destination IS NOT NULL THEN
                             SET doc_value=LAST_INSERT_ID();
                             CALL financial_apply_source_ledger('payment_refund',doc_value,
                                 CONCAT('استرداد رصيد دائن - ',p_reference),p_recorded,p_period);
@@ -906,6 +928,16 @@ final class FinancialReceiptCorrectionRoutine
                                 AND status NOT IN ('draft','cancelled') AND amount_paid<total_amount FOR UPDATE) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund affects settled invoices';
                             END IF;
+                            IF BINARY refund_operation=BINARY 'cash_refund' AND transfer_revision_from IS NOT NULL THEN
+                                IF EXISTS (SELECT a.treasury_account_id FROM held_cash_shadow_reinstatements r
+                                    JOIN held_cash_active_releases a ON a.journal_id=r.journal_id
+                                    WHERE r.revision_id=transfer_revision_from GROUP BY a.treasury_account_id
+                                    HAVING NOT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cash_margins,
+                                        CONCAT('$.a',a.treasury_account_id))) AS SIGNED)>=SUM(r.before_minor-r.after_minor)
+                                        +IF(a.treasury_account_id=p_destination,p_minor,0),0)) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash refund reinstatement liquidity insufficient';
+                                END IF;
+                            END IF;
                             INSERT INTO treasury_postings (treasury_account_id,payment_refund_id,kind,amount_minor,
                                 effective_on,evidence_reference,posted_by,created_at,updated_at)
                             VALUES (p_destination,doc_value,'payment_refund',-p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
@@ -925,7 +957,7 @@ final class FinancialReceiptCorrectionRoutine
                                 ',"reference_id":"',doc_value,'","amount_minor":"',-p_minor,'","currency":"YER"}');
                             SET refund_ledger_hash=SHA2(transfer_out_bytes,256);
                             SET transfer_in_bytes=CONCAT('{"format":1,"posting_id":"',refund_posting,
-                                '","kind":"payment_refund","account_id":"',p_destination,'","channel":"bank","source_id":"',doc_value,
+                                '","kind":"payment_refund","account_id":"',p_destination,'","channel":"',refund_channel,'","source_id":"',doc_value,
                                 '","parent":{"payment_id":"',p_payment,'","subscriber_id":"',subscriber_value,
                                 '","refund_ledger_hash":"',refund_ledger_hash,'","reason":',JSON_QUOTE(p_reason),
                                 '},"source_actor":"',p_actor,'","posted_by":"',p_actor,'","amount_minor":"',-p_minor,
@@ -944,8 +976,20 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT doc_value AS atomic_refund_id,transfer_revision_from AS allocation_revision;
                             LEAVE main;
                         END IF;
-                        -- For cash, preserve the parent writer's existing reservation and incident checks.
-                        -- The document and subscriber ledger must nevertheless never be independently created.
+                        -- The legacy split source is only for an explicitly recorded
+                        -- completed-cash incident. Ordinary cash needs the atomic permit.
+                        IF NOT EXISTS (SELECT 1 FROM audit_events q
+                            WHERE q.event='financial.completed_cash_refund_requested'
+                            AND q.entity_type='completed_cash_refund_request' AND q.source='internal'
+                            AND q.actor_user_id=p_actor
+                            AND JSON_EXTRACT(q.`after`,'$.payment_id')=p_payment
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount')) AS DECIMAL(12,2))*100=p_minor
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference'))=BINARY p_reference
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reason'))=BINARY p_reason
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.evidence'))=BINARY p_evidence
+                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date')) AS DATE)<=p_day FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Ordinary cash refund requires atomic operation';
+                        END IF;
                         SET doc_value=LAST_INSERT_ID();
                         CALL financial_apply_source_ledger('payment_refund',doc_value,
                             CONCAT('استرداد رصيد دائن - ',p_reference),p_recorded,p_period);
@@ -1080,6 +1124,7 @@ final class FinancialReceiptCorrectionRoutine
             END
             SQL;
         DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+            '__CASH_WATERMARK__' => CashRefundPermitIssuer::watermarkSql(),
             '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)),
             '__REFUND_TYPE__' => strtoupper(bin2hex(PaymentRefund::class)),
             '__TRANSFER_TYPE__' => strtoupper(bin2hex(PaymentAccountTransfer::class)),
@@ -1245,17 +1290,19 @@ final class FinancialReceiptCorrectionRoutine
     {
         $expected->assertGatedWriter($writer);
         $context = FinancialWriteGate::currentContext();
-        if ($expected->method==='bank_transfer') {
+        if ($expected->method==='bank_transfer' || ($expected->method==='treasury_cash'
+            && ! $writer->allowsCompletedCashPosting($expected,(int)$accountId,(int)$expected->recorded_by))) {
             FinancialWriteGate::requireConfiguredRuntimeContext();
             if ($accountId===null || $uuid===null) throw new \DomainException('bank_refund_atomic_context_required');
             if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
                 throw new \DomainException('bank_refund_independent_permit_required');
             }
-            $document=app(BankRefundPermitIssuer::class)->locked(
+            $issuer=$expected->method==='bank_transfer' ? BankRefundPermitIssuer::class : CashRefundPermitIssuer::class;
+            $document=app($issuer)->locked(
                 \App\Models\User::query()->findOrFail($expected->recorded_by),(int) $expected->payment_id,
                 $accountId,\App\Support\FinancialAmount::parse($expected->amount)->minor,$expected->disbursement_reference,
                 $expected->disbursed_on->toDateString(),$uuid,$expected->reason,$expected->evidence);
-            $envelope=json_encode(['permit'=>$permit,'payload'=>BankRefundPermitIssuer::payload($document)],JSON_THROW_ON_ERROR);
+            $envelope=json_encode(['permit'=>$permit,'payload'=>$issuer::payload($document)],JSON_THROW_ON_ERROR);
             $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
             $result=null;
             try {
@@ -1270,7 +1317,8 @@ final class FinancialReceiptCorrectionRoutine
                 } while ($statement->nextRowset());
             } catch (\PDOException $error) {
                 if ((int) ($error->errorInfo[1] ?? 0)===1644 && in_array($error->errorInfo[2] ?? '',[
-                    'Bank refund independent permit mismatch','Financial permit missing, expired, used or mismatched'],true)) {
+                    'Bank refund independent permit mismatch','Cash refund liquidity permit stale or invalid',
+                    'Cash refund reinstatement liquidity insufficient','Financial permit missing, expired, used or mismatched'],true)) {
                     throw new \DomainException('bank_refund_independent_permit_rejected',0,$error);
                 }
                 throw $error;
