@@ -291,7 +291,7 @@ final class FinancialReceiptDocumentRoutine
                             CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,p_date,p_recorded);
                             CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,p_date,p_recorded);
                         END LOOP;
-                        CALL financial_append_source_ledger('payment',receipt_id,CONCAT('سند قبض رقم ',p_number),p_recorded,p_period);
+                        CALL financial_apply_source_ledger('payment',receipt_id,CONCAT('سند قبض رقم ',p_number),p_recorded,p_period);
                         SELECT id INTO ledger_value FROM transactions WHERE reference_id=receipt_id
                             AND HEX(reference_type)='__PAYMENT_TYPE__' AND type='payment' AND deleted_at IS NULL FOR UPDATE;
                         IF ledger_value IS NULL THEN

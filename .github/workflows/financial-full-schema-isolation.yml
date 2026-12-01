@@ -124,7 +124,6 @@ jobs:
           GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_runtime'@'%';
           GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_refresh_meter_balance TO 'water_full_runtime'@'%';
-          GRANT EXECUTE ON PROCEDURE water_test.financial_append_source_ledger TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_append_allocation_snapshot TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_operation TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_issue_receipt_document TO 'water_full_runtime'@'%';

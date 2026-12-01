@@ -1257,8 +1257,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ['payment', $receiptId, 'QA standalone source', '2026-11-25 08:30:00', $periodForAppend]);
                 $this->fail('Standalone ledger append reached source processing.');
             } catch (QueryException $error) {
-                $this->assertSame(1644, (int) $error->errorInfo[1]);
-                $this->assertSame('Ledger append requires a caller transaction', $error->errorInfo[2]);
+                $this->assertSame(1370, (int) $error->errorInfo[1]);
             }
             $this->assertEquals($ledgerBefore, DB::table('transactions')->orderBy('id')->get()->all());
             foreach ([['invoice', $invoice['invoice']->id], ['payment', $receiptId], ['invoice', 0]] as [$type, $source]) {
@@ -1267,9 +1266,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         [$type, $source, 'QA duplicate or missing source', '2026-11-25 08:30:00', $periodForAppend]));
                     $this->fail('Duplicate or missing ledger source was accepted.');
                 } catch (QueryException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertSame($type === 'invoice' ? 'Invoice ledger requires atomic issuance or cancellation' :
-                        'Ledger append source missing or already posted', $error->errorInfo[2]);
+                    $this->assertSame(1370, (int) $error->errorInfo[1]);
                 }
                 $this->assertEquals($ledgerBefore, DB::table('transactions')->orderBy('id')->get()->all());
             }
@@ -3839,7 +3836,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $beforeAtomicVoid = $voidState();
                 foreach ([
                     ['financial_append_source_ledger', ['payment_reversal', $reversalPayment->id, 'QA standalone reversal',
-                        now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1644],
+                        now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1370],
                     ['financial_apply_source_ledger', ['payment_reversal', $reversalPayment->id, 'QA private reversal',
                         now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1370],
                     ['financial_transition_receipt', [$voidPeriod, $reversalPayment->id, 'void', $actor->id,
@@ -3979,7 +3976,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'consumed_at'=>null]);
                 $cancelStamp = now()->utc()->format('Y-m-d H:i:s');
                 foreach ([
-                    ['financial_append_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA isolated invoice reversal', $cancelStamp, $voidPeriod], 1644],
+                    ['financial_append_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA isolated invoice reversal', $cancelStamp, $voidPeriod], 1370],
                     ['financial_apply_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA private invoice reversal', $cancelStamp, $voidPeriod], 1370],
                     ['financial_transition_invoice', [$voidPeriod, $reversalInvoice->id, 'cancel', $actor->id,
                         $cancel['reason'], '2027-01-31', $cancelStamp], 1644],
@@ -4491,8 +4488,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             'payment_refund',$cashRefundId,'Duplicate component call',now()->utc()->format('Y-m-d H:i:s'),$bankRefundPeriod]);
                         $this->fail('Standalone cash refund ledger write accepted.');
                     } catch (QueryException $error) {
-                        $this->assertSame(1644,(int)$error->errorInfo[1]);
-                        $this->assertStringContainsString('Refund ledger requires source operation',$error->getMessage());
+                        $this->assertSame(1370,(int)$error->errorInfo[1]);
                     }
                 } finally {
                     DB::rollBack();

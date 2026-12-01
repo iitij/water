@@ -195,8 +195,9 @@ class TransactionService
                 $transaction->forceFill(['retired_meter_id' => $reference->retired_meter_id, 'retired_meter_code' => $reference->retired_meter_code]);
             }
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                // All document and writer authorization checks above remain mandatory.
-                $transaction = app(FinancialLedgerInsertRoutine::class)->append($transaction);
+                // Bound monetary operations create their ledger entries inside the atomic
+                // SQL parent. A missing entry must fail rather than invoke a separate writer.
+                throw new \DomainException('financial_atomic_source_ledger_required');
             } elseif (! $transaction->save(['financial_invoice_writer' => $invoiceWriter, 'financial_receipt_service' => $receiptService, 'financial_receipt_reversal_writer' => $reversalWriter, 'financial_correction_writer' => $correctionWriter, 'financial_held_credit_writer' => $heldCreditWriter]) || ! $transaction->exists || $transaction->getKey() === null) {
                 throw new \RuntimeException('Ledger posting was not persisted.');
             }
