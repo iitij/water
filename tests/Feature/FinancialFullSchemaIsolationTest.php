@@ -3252,6 +3252,36 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'operation_uuid' => '64444444-4444-4444-8444-444444444444', 'notes' => 'Independent synthetic decision'];
                 $this->postJson($decisionPath, $decision, $requestHeaders)->assertForbidden();
                 $this->assertDatabaseCount('financial_posting_operations', 22);
+                $voidPeriod = (int) DB::table('financial_periods')->where('month', '2027-01')->sole()->id;
+                $voidState = fn () => array_map(fn ($table) => DB::table($table)->orderBy('id')->get()->all(),
+                    ['payments','transactions','payment_allocation_revisions','payment_allocations',
+                        'invoices','meters','subscribers','audit_events','financial_posting_operations','financial_posting_events']);
+                $beforeAtomicVoid = $voidState();
+                foreach ([
+                    ['financial_append_source_ledger', ['payment_reversal', $reversalPayment->id, 'QA standalone reversal',
+                        now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1644],
+                    ['financial_apply_source_ledger', ['payment_reversal', $reversalPayment->id, 'QA private reversal',
+                        now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1370],
+                    ['financial_transition_receipt', [$voidPeriod, $reversalPayment->id, 'void', $actor->id,
+                        $intent['reason'], null, 'gated', now()->utc()->format('Y-m-d H:i:s'), now()->utc()->format('Y-m-d H:i:s')], 1644],
+                    ['financial_apply_receipt_lifecycle', [$voidPeriod, $reversalPayment->id, 'void', $actor->id,
+                        $intent['reason'], null, 'gated', now()->utc()->format('Y-m-d H:i:s'), now()->utc()->format('Y-m-d H:i:s')], 1370],
+                ] as [$routine, $args, $code]) {
+                    try {
+                        DB::transaction(function () use ($routine, $args): void {
+                            $stmt = DB::connection()->getPdo()->prepare('CALL '.$routine.'('.implode(',', array_fill(0, count($args), '?')).')');
+                            try {
+                                $stmt->execute($args);
+                            } finally {
+                                $stmt->closeCursor();
+                            }
+                        });
+                        $this->fail('Standalone receipt reversal or transition accepted.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame($code, (int) $error->errorInfo[1]);
+                    }
+                    $this->assertEquals($beforeAtomicVoid, $voidState());
+                }
                 app('auth')->forgetGuards();
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
