@@ -5387,6 +5387,71 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertFalse($incidents->postMixedResolution($as('approve'),(int)$toId,$proposalIds,$attestationIds,
                         $confirmation,$incidentNow)['registry_created']);
                     $this->assertEquals($after,$snapshot());
+
+                    // Independently observed cash loss: retain the real negative
+                    // variance without manufacturing a held liability.
+                    $negativeOpening=array_replace($lossAccount,['code'=>'QA-ATOMIC-CASH-LOSS',
+                        'name'=>'Synthetic atomic cash loss account','opening_amount'=>'9.80',
+                        'opening_reference'=>'QA-ATOMIC-LOSS-OPEN','operation_uuid'=>'79000000-0000-4000-8000-000000000004']);
+                    $negativeOpeningPermit=$issueOpeningFundingPermit($principals['approve'],$negativeOpening);
+                    $negativeAccountId=(int)$treasury->open($as('approve'),$negativeOpening+['opening_permit'=>$negativeOpeningPermit],
+                        $negativeOpening['operation_uuid'],$incidentNow)['account']['id'];
+                    $lossBefore=$register->inspect($as('counter'),(int)$negativeAccountId)['provisional_recorded_balance_minor'];
+                    $this->assertSame(980,$lossBefore);
+                    $negative=$counts->record($as('counter'),(int)$negativeAccountId,'9.75','QA-ATOMIC-COUNT-LOSS',
+                        'Synthetic independently observed negative cash variance');
+                    $negativeId=(int)$negative['count']['id'];
+                    $this->assertSame(-5,(int)$negative['count']['variance_minor']);
+                    $counts->review($as('count_reviewer'),$negativeId,true,'Synthetic independent cash loss review');
+                    $negativeUuid='79000000-0000-4000-8000-000000000003';
+                    $negativeArgs=[$negativeId,'QA-ATOMIC-CASH-LOSS','confirmed_cash_loss',
+                        'Synthetic independently investigated physical cash loss','Synthetic retained cash loss evidence',$negativeUuid,$incidentNow];
+                    $negativeTicket=$withVerifier(fn()=>$adjuster->prepare($as('approve'),...$negativeArgs));
+                    $negativeState=fn()=>[
+                        'adjustments'=>DB::table('treasury_cash_adjustments')->orderBy('id')->get()->all(),
+                        'postings'=>DB::table('treasury_postings')->orderBy('id')->get()->all(),
+                        'liabilities'=>DB::table('treasury_held_cash_liabilities')->orderBy('id')->get()->all(),
+                        'operations'=>DB::table('financial_posting_operations')->orderBy('operation_uuid')->get()->all(),
+                        'events'=>DB::table('financial_posting_events')->orderBy('id')->get()->all(),
+                        'audit'=>DB::table('audit_events')->orderBy('id')->get()->all(),
+                        'ticket'=>DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$negativeTicket))->sole(),
+                    ];
+                    $negativeBefore=$negativeState();
+                    $db->setDefaultConnection($admin);
+                    try {
+                        DB::unprepared("CREATE TRIGGER qa_fail_cash_loss_registry BEFORE INSERT ON financial_posting_events FOR EACH ROW BEGIN
+                            IF NEW.operation_uuid='79000000-0000-4000-8000-000000000003' THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA cash loss registry failure';
+                            END IF; END");
+                    } finally { $use('runtime'); }
+                    try {
+                        try {
+                            $adjuster->adjust($as('approve'),...([...$negativeArgs,$negativeTicket]));
+                            $this->fail('Cash loss committed without its registry.');
+                        } catch (\DomainException $error) {
+                            $this->assertSame('cash_adjustment_permit_rejected',$error->getMessage());
+                            $cause=$error;
+                            while ($cause->getPrevious()!==null) $cause=$cause->getPrevious();
+                            $this->assertStringContainsString('QA cash loss registry failure',$cause->getMessage());
+                        }
+                        $this->assertEquals($negativeBefore,$negativeState());
+                        $this->assertSame(0,DB::transactionLevel());
+                    } finally {
+                        $db->setDefaultConnection($admin);
+                        try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_cash_loss_registry'); }
+                        finally { $use('runtime'); }
+                    }
+                    $negativeResult=$adjuster->adjust($as('approve'),...([...$negativeArgs,$negativeTicket]));
+                    $this->assertTrue($negativeResult['registry_created']);
+                    $this->assertSame(-5,(int)$negativeResult['adjustment']['amount_minor']);
+                    $this->assertArrayNotHasKey('held_liability_id',$negativeResult);
+                    $this->assertSame(975,$register->inspect($as('approve'),(int)$negativeAccountId)['provisional_recorded_balance_minor']);
+                    $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$negativeUuid,'leg'=>'treasury','amount_minor'=>-5]);
+                    $this->assertEquals($negativeBefore['liabilities'],$negativeState()['liabilities']);
+                    $this->assertNotNull($negativeState()['ticket']->consumed_at);
+                    $negativeAfter=$negativeState();
+                    $this->assertFalse($adjuster->adjust($as('approve'),...$negativeArgs)['registry_created']);
+                    $this->assertEquals($negativeAfter,$negativeState());
                 } finally {
                     config($incidentPrior);
                     app('auth')->forgetGuards();
