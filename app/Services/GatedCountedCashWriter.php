@@ -100,7 +100,7 @@ final class GatedCountedCashWriter
                         $reviewId, (int) $session->id, null, $context['effective_on'], $reference, null, $evidence);
                     $proof = app(CollectionSettlementSignature::class)->verifyCurrent($document,
                         $authorization['issuer'], $authorization['signature']);
-                    $signed = ['permit' => $authorization['permit'], 'payload' => CollectionSettlementPermitIssuer::payload($proof)];
+                    $signed = ['permit' => $authorization['permit'], 'payload' => CollectionSettlementPermitIssuer::payload($proof), 'decision_evidence' => $evidence];
                 }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
@@ -129,14 +129,13 @@ final class GatedCountedCashWriter
                     $this->checkProof($proof, $row, $leg, $session, (int) $approval->id, $variance, $allocated);
                 }
                 $created = $this->registry->record($context, $uuid, [$leg], $now);
-                $this->need($created === ! $replay, 'gated_counted_operation_conflict');
+                $this->need($created === (! $replay && ! $bound), 'gated_counted_operation_conflict');
                 if (! $replay && $bound) {
-                    app(FinancialCollectionEvidenceRoutine::class)->proveCounted($reviewId, (int) $actor->id);
                     $proof = $this->event('financial.counted_cash_allocated', 'late_receipt_review', $reviewId);
                     $this->checkProof($proof, $row, $leg, $session, (int) $approval->id, $variance, $allocated);
                 }
                 return ['review' => $result, 'transaction_id' => (int) $leg['source_id'],
-                    'allocation' => $snapshot, 'registry_created' => $created];
+                    'allocation' => $snapshot, 'registry_created' => ! $replay];
             });
     }
 
