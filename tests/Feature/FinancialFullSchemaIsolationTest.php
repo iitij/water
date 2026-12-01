@@ -62,6 +62,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $treasuryReceiverToken = $receiver->createToken('qa-treasury-receiver')->plainTextToken;
         $collectorToken = $collector->createToken('qa-custody-collector')->plainTextToken;
         $surplusToken = $surplusCollector->createToken('qa-surplus-collector')->plainTextToken;
+        $heldShortToken = $shortCollector->createToken('qa-held-shortage-collector')->plainTextToken;
         // Prove the independent authorization capability before giving any
         // atomic business routine permission to consume it. No runtime or
         // public route is enabled by this test.
@@ -2902,7 +2903,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         ->assertJsonPath('operation',$operation)->assertJsonPath('operation_uuid',$args['uuid'])->json('permit');
                 });
             };
-            $heldReleaseHttp=function(string $token,string $operation,array $args,string $ticket,string $suffix,array $payload) use ($toId):array {
+            $heldHttp=function(string $token,string $operation,array $args,string $ticket,string $path,array $payload):array {
                 $url='https://qa-held-'.substr(hash('sha256',$ticket),0,24).'.water.test/api/financial-authority/reading-invoice';
                 $prior=['financial_candidate.reading_invoice_authority_url'=>config('financial_candidate.reading_invoice_authority_url'),
                     'database.financial_http_write_worker'=>config('database.financial_http_write_worker')];
@@ -2914,7 +2915,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }]);
                 try {
                     app('auth')->forgetGuards();
-                    $path='/api/treasury/accounts/'.$toId.'/held-release-'.$suffix;
                     $headers=['Authorization'=>'Bearer '.$token];
                     $this->postJson($path,$payload+['permit'=>$ticket],$headers)->assertUnprocessable();
                     app('auth')->forgetGuards();
@@ -2933,6 +2933,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app('auth')->forgetGuards();
                 }
             };
+            $heldReleaseHttp=fn(string $token,string $operation,array $args,string $ticket,string $suffix,array $payload):array =>
+                $heldHttp($token,$operation,$args,$ticket,'/api/treasury/accounts/'.$toId.'/held-release-'.$suffix,$payload);
             $assignmentPermit=$heldEndpointPermit($collector,$collectorToken,'held_assign',[
                 'liability_id'=>$lotId,'subscriber_id'=>(int)$subscriber->id,'minor'=>500,
                 'reference'=>'QA-FULL-HELD-OWNER','evidence'=>'Synthetic independently documented ownership of funds',
@@ -2946,7 +2948,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             }
             $this->assertDatabaseCount('treasury_held_cash_assignments',0);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$assignmentPermit),'consumed_at'=>null]);
-            $assigned = $assign($assignmentPermit);
+            $assigned=$heldHttp($collectorToken,'held_assign',[
+                'liability_id'=>$lotId,'subscriber_id'=>(int)$subscriber->id,'minor'=>500,
+                'reference'=>'QA-FULL-HELD-OWNER','evidence'=>'Synthetic independently documented ownership of funds',
+                'uuid'=>$assignmentUuid,'day'=>$date],$assignmentPermit,'/api/treasury/held-cash-liabilities/'.$lotId.'/assignments',[
+                'subscriber_id'=>(int)$subscriber->id,'amount_minor'=>500,'reference'=>'QA-FULL-HELD-OWNER',
+                'evidence'=>'Synthetic independently documented ownership of funds','operation_uuid'=>$assignmentUuid]);
+            $this->actingAs($collector,'sanctum');
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$assignmentPermit))->sole()->consumed_at);
             $this->assertTrue($assigned['created']);
             $this->assertSame(500, $assigned['identified_minor']);
@@ -3040,8 +3048,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame('held_cash_cancel_independence', $error->getMessage());
             }
             $cancelPermit=$issueIndependentPermit($shortCollector,fn($principal)=>$held->preparePayoutCancellation($principal,$cancelUuid,$cancelEvidence,$date,$postingNow));
-            $this->assertTrue($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
-                $date, $postingNow,$cancelPermit)['created']);
+            $this->assertTrue($heldHttp($heldShortToken,'held_cancel',['uuid'=>$cancelUuid,'evidence'=>$cancelEvidence,'day'=>$date],
+                $cancelPermit,'/api/treasury/held-cash/payout-cancellations',['operation_uuid'=>$cancelUuid,'evidence'=>$cancelEvidence])['created']);
+            $this->actingAs($shortCollector,'sanctum');
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelPermit))->sole()->consumed_at);
             $this->assertFalse($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
                 $date, $postingNow)['created']);
@@ -3071,7 +3080,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $authorizePermit=$issueIndependentPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
                 $principal,$surplusCollector,$assignmentUuid,200,'QA-FULL-HELD-AUTH','Synthetic independent prior cash return authorization',
                 $payoutUuid,$date,$postingNow));
-            $this->assertTrue($authorize($authorizePermit)['created']);
+            $this->assertTrue($heldHttp($heldShortToken,'held_authorize',[
+                'executor_id'=>(int)$surplusCollector->id,'assignment_uuid'=>$assignmentUuid,'minor'=>200,
+                'reference'=>'QA-FULL-HELD-AUTH','evidence'=>'Synthetic independent prior cash return authorization','uuid'=>$payoutUuid,'day'=>$date],
+                $authorizePermit,'/api/treasury/held-cash/payout-authorizations',['executor_id'=>(int)$surplusCollector->id,
+                    'assignment_uuid'=>$assignmentUuid,'amount_minor'=>200,'reference'=>'QA-FULL-HELD-AUTH',
+                    'evidence'=>'Synthetic independent prior cash return authorization','operation_uuid'=>$payoutUuid])['created']);
+            $this->actingAs($shortCollector,'sanctum');
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$authorizePermit))->sole()->consumed_at);
             $this->assertFalse($authorize()['created']);
             try {
@@ -3115,7 +3130,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_held_payout_registry'); }
                 finally { $use('runtime'); }
             }
-            $paid = $pay($payoutPermit);
+            $paid=$heldHttp($surplusToken,'held_payout',['assignment_uuid'=>$assignmentUuid,'minor'=>200,
+                'reference'=>'QA-FULL-HELD-PAID','evidence'=>'Synthetic signed receipt of cash by the owner','uuid'=>$payoutUuid,'day'=>$date],
+                $payoutPermit,'/api/treasury/held-cash/payouts',['assignment_uuid'=>$assignmentUuid,'amount_minor'=>200,
+                    'reference'=>'QA-FULL-HELD-PAID','evidence'=>'Synthetic signed receipt of cash by the owner','operation_uuid'=>$payoutUuid]);
+            $this->actingAs($surplusCollector,'sanctum');
             $this->assertNotNull($payoutState()['permit']->consumed_at);
             $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$payoutUuid,'leg'=>'treasury','amount_minor'=>-200]);
             $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$payoutUuid,'leg'=>'identified_liability','amount_minor'=>-200]);
@@ -3165,7 +3184,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_held_credit_registry'); }
                 finally { $use('runtime'); }
             }
-            $credited = $credit($creditPermit);
+            $credited=$heldHttp($heldShortToken,'held_credit',['assignment_uuid'=>$assignmentUuid,'minor'=>300,
+                'reference'=>'QA-FULL-HELD-CREDIT','evidence'=>'Synthetic owner authorization to settle subscriber account','uuid'=>$creditUuid,'day'=>$date],
+                $creditPermit,'/api/treasury/held-cash/credits',['assignment_uuid'=>$assignmentUuid,'amount_minor'=>300,
+                    'reference'=>'QA-FULL-HELD-CREDIT','evidence'=>'Synthetic owner authorization to settle subscriber account','operation_uuid'=>$creditUuid]);
+            $this->actingAs($shortCollector,'sanctum');
             $this->assertNotNull($creditState()['permit']->consumed_at);
             $this->assertEquals($creditBefore['rows'][2],$creditState()['rows'][2]);
             $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$creditUuid,'leg'=>'subscriber','amount_minor'=>300]);

@@ -233,6 +233,12 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/cash-sessions/{id}/shortage/recovery-approval', [\App\Http\Controllers\Api\CustodyShortageController::class, 'approveRecovery'])->whereNumber('id');
     Route::post('/cash-sessions/{id}/shortage/loss-proposal', [\App\Http\Controllers\Api\CustodyShortageController::class, 'proposeLoss'])->whereNumber('id');
     Route::post('/cash-sessions/{id}/shortage/loss-approval', [\App\Http\Controllers\Api\CustodyShortageController::class, 'approveLoss'])->whereNumber('id');
+    // Held ownership, payout authorization and execution use separate independent permits.
+    Route::post('/treasury/held-cash-liabilities/{id}/assignments', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'assign'])->whereNumber('id');
+    Route::post('/treasury/held-cash/payout-authorizations', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'authorizePayout']);
+    Route::post('/treasury/held-cash/payout-cancellations', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'cancelPayout']);
+    Route::post('/treasury/held-cash/payouts', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'payout']);
+    Route::post('/treasury/held-cash/credits', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'credit']);
     // Prospective release: fixed operations, independent authority and current allocation evidence.
     Route::post('/treasury/accounts/{id}/held-release-proposals', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'propose'])->whereNumber('id');
     Route::post('/treasury/accounts/{id}/held-release-withdrawals', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'withdraw'])->whereNumber('id');

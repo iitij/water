@@ -42,6 +42,9 @@ final class FinancialHttpWriteBoundary
             || in_array($path, ['api/completed-cash-refund-settlements/renew', 'api/completed-cash-refund-settlements/settle'], true)
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/fund-collector\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/held-release-(?:proposals|withdrawals|activations)\z/', $path) === 1
+            || preg_match('/\Aapi\/treasury\/held-cash-liabilities\/[1-9][0-9]*\/assignments\z/', $path) === 1
+            || in_array($path, ['api/treasury/held-cash/payout-authorizations','api/treasury/held-cash/payout-cancellations',
+                'api/treasury/held-cash/payouts','api/treasury/held-cash/credits'],true)
             || preg_match('/\Aapi\/treasury\/transfers\/[1-9][0-9]*\/receive\z/', $path) === 1
             || preg_match('/\Aapi\/cash-sessions\/[1-9][0-9]*\/(?:close|approve|handovers)\z/', $path) === 1
             || preg_match('/\Aapi\/treasury\/accounts\/[1-9][0-9]*\/cash-counts\z/', $path) === 1

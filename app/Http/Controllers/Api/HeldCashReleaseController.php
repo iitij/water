@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api;
 
 use App\Services\HeldCashReleaseProposalService;
+use App\Services\TreasuryHeldCashLiabilityService;
+use App\Models\User;
 use App\Services\ReadingInvoiceAuthorityClient;
 use DomainException;
 use Illuminate\Http\Request;
@@ -29,7 +31,7 @@ final class HeldCashReleaseController extends ApiController
         if (array_diff(array_keys($data),array_keys($rules))!==[])
             throw ValidationException::withMessages(['request'=>'Unexpected fields.']);
         $data=Validator::make($data,$rules)->validate();
-        foreach (['credit_id','amount_minor'] as $key) {
+        foreach (['credit_id','amount_minor','subscriber_id','executor_id'] as $key) {
             if (array_key_exists($key,$data) && !is_int($data[$key]))
                 throw ValidationException::withMessages([$key=>'A positive JSON integer is required.']);
         }
@@ -43,6 +45,54 @@ final class HeldCashReleaseController extends ApiController
         } catch (DomainException $error) {
             throw new ConflictHttpException($error->getMessage(),$error);
         }
+    }
+
+    private function amountFields():array
+    {
+        return ['amount_minor'=>['required','integer','min:1','max:999999999999'],
+            'reference'=>['required','string','min:3','max:150']];
+    }
+
+    public function assign(Request $request,int $id,TreasuryHeldCashLiabilityService $service)
+    {
+        $d=$this->input($request,$this->amountFields()+['subscriber_id'=>['required','integer','min:1']]);
+        $now=now('Asia/Aden');
+        return $this->respond(fn()=>$service->assign($request->user(),$id,$d['subscriber_id'],$d['amount_minor'],
+            $d['reference'],$d['evidence'],$d['operation_uuid'],$now->toDateString(),$now->toDateTimeImmutable()));
+    }
+
+    public function authorizePayout(Request $request,TreasuryHeldCashLiabilityService $service)
+    {
+        $d=$this->input($request,$this->amountFields()+['assignment_uuid'=>['required','string',self::UUID],
+            'executor_id'=>['required','integer','min:1']]);
+        $executor=User::query()->findOrFail($d['executor_id']);
+        $now=now('Asia/Aden');
+        return $this->respond(fn()=>$service->authorizePayout($request->user(),$executor,$d['assignment_uuid'],$d['amount_minor'],
+            $d['reference'],$d['evidence'],$d['operation_uuid'],$now->toDateString(),$now->toDateTimeImmutable()));
+    }
+
+    public function cancelPayout(Request $request,TreasuryHeldCashLiabilityService $service)
+    {
+        $d=$this->input($request,[]);
+        $now=now('Asia/Aden');
+        return $this->respond(fn()=>$service->cancelPayoutAuthorization($request->user(),$d['operation_uuid'],
+            $d['evidence'],$now->toDateString(),$now->toDateTimeImmutable()));
+    }
+
+    public function payout(Request $request,TreasuryHeldCashLiabilityService $service)
+    {
+        $d=$this->input($request,$this->amountFields()+['assignment_uuid'=>['required','string',self::UUID]]);
+        $now=now('Asia/Aden');
+        return $this->respond(fn()=>$service->payout($request->user(),$d['assignment_uuid'],$d['amount_minor'],
+            $d['reference'],$d['evidence'],$d['operation_uuid'],$now->toDateString(),$now->toDateTimeImmutable()));
+    }
+
+    public function credit(Request $request,TreasuryHeldCashLiabilityService $service)
+    {
+        $d=$this->input($request,$this->amountFields()+['assignment_uuid'=>['required','string',self::UUID]]);
+        $now=now('Asia/Aden');
+        return $this->respond(fn()=>$service->credit($request->user(),$d['assignment_uuid'],$d['amount_minor'],
+            $d['reference'],$d['evidence'],$d['operation_uuid'],$now->toDateString(),$now->toDateTimeImmutable()));
     }
 
     public function propose(Request $request,int $id,HeldCashReleaseProposalService $service)
