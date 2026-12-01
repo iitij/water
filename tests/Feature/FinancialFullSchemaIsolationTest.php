@@ -6640,6 +6640,34 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             ->json('permit');
                     });
                 };
+                // Reuse real authority-issued permits in positive HTTP
+                // paths, instead of calling the services directly. Assert the
+                // exact outbound principal/operation/arguments and no fallback.
+                $incidentHttp=function(string $role,string $operation,array $args,string $ticket,string $path,array $payload,?string $subject=null) use ($incidentTokens):array {
+                    $url='https://qa-incident-'.$operation.'.water.test/api/financial-authority/reading-invoice';
+                    $priorUrl=config('financial_candidate.reading_invoice_authority_url');
+                    $calls=0;
+                    $identity=$subject===null?'operation_uuid':'subject';
+                    $expected=$subject??$args['uuid'];
+                    config(['financial_candidate.reading_invoice_authority_url'=>$url]);
+                    \Illuminate\Support\Facades\Http::fake([$url=>function($outbound) use($role,$operation,$args,$ticket,$identity,$expected,$incidentTokens,&$calls) {
+                        $calls++;
+                        $this->assertTrue($outbound->hasHeader('Authorization','Bearer '.$incidentTokens[$role]));
+                        $this->assertEquals(['financial_request'=>['operation'=>$operation,'arguments'=>$args]],$outbound->data());
+                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,$identity=>$expected],200);
+                    }]);
+                    try {
+                        app('auth')->forgetGuards();
+                        $headers=['Authorization'=>'Bearer '.$incidentTokens[$role]];
+                        $result=$this->postJson($path,$payload,$headers)->assertOk()->json();
+                        $this->assertSame(1,$calls);
+                        $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$ticket))->sole()->consumed_at);
+                        return $result;
+                    } finally {
+                        config(['financial_candidate.reading_invoice_authority_url'=>$priorUrl]);
+                        app('auth')->forgetGuards();
+                    }
+                };
                 $incidents=app(\App\Services\CompletedCashRefundRequest::class);
                 $members=['79000000-0000-4000-8000-000000000001'=>'QA-INCIDENT-ATOMIC-ONE',
                     '79000000-0000-4000-8000-000000000002'=>'QA-INCIDENT-ATOMIC-TWO'];
@@ -6665,11 +6693,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         }
                         $this->assertDatabaseMissing('audit_events',['event'=>'financial.completed_cash_refund_requested','entity_id'=>$uuid]);
                         $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$requestTicket),'consumed_at'=>null]);
-                        $this->assertTrue($incidents->submit($as('requester'),$intent,$incidentNow,$requestTicket)['created']);
+                        $requestArgs=['uuid'=>$uuid,'payment_id'=>(int)$creditReceiptId,'account_id'=>(int)$toId,'amount'=>$intent['amount'],
+                            'reference'=>$reference,'day'=>$incidentDate,'reason'=>$intent['reason'],'evidence'=>$intent['evidence']];
+                        $this->assertTrue($incidentHttp('requester','refund_doc_request',$requestArgs,$requestTicket,
+                            '/api/payments/'.$creditReceiptId.'/completed-cash-refund-requests',[
+                                'account_id'=>(int)$toId,'amount'=>$intent['amount'],'reference'=>$reference,'date'=>$incidentDate,
+                                'reason'=>$intent['reason'],'evidence'=>$intent['evidence'],'operation_uuid'=>$uuid,'disbursement_confirmed'=>true])['created']);
                         $this->assertFalse($incidents->submit($as('requester'),$intent,$incidentNow)['created']);
                         $decisionReason='Synthetic independent original decision';
                         $closeTicket=$incidentPermit('decision','refund_doc_close_request',['uuid'=>$uuid,'decision'=>'rejected','reason'=>$decisionReason]);
-                        $this->assertTrue($incidents->close($as('decision'),$uuid,'rejected',$decisionReason,$incidentNow,$closeTicket)['created']);
+                        $this->assertTrue($incidentHttp('decision','refund_doc_close_request',['uuid'=>$uuid,'decision'=>'rejected','reason'=>$decisionReason],
+                            $closeTicket,'/api/completed-cash-refund-requests/'.$uuid.'/close',['decision'=>'rejected','reason'=>$decisionReason])['created']);
+                        app('auth')->forgetGuards();
+                        foreach (['approve','resolution-approve','resolution-post'] as $legacy) {
+                            $this->postJson('/api/completed-cash-refund-requests/'.$uuid.'/'.$legacy,
+                                ['confirmation'=>'Synthetic forbidden legacy approval'],['Authorization'=>'Bearer '.$incidentTokens['decision']])->assertForbidden();
+                        }
                         foreach ([$requestTicket,$closeTicket] as $usedTicket) $this->assertNotNull(DB::table('financial_operation_permits')
                             ->where('ticket_hash',hash('sha256',$usedTicket))->sole()->consumed_at);
                     }
@@ -6683,7 +6722,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $proposalEvidence='Synthetic posting required by the source evidence';
                         $proposalTicket=$incidentPermit('proposal','refund_doc_propose',['uuid'=>$uuid,'count_id'=>$countId,
                             'classification'=>'posting_required','evidence'=>$proposalEvidence,'supersedes_id'=>null]);
-                        $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow,null,$proposalTicket);
+                        $proposal=$incidentHttp('proposal','refund_doc_propose',['uuid'=>$uuid,'count_id'=>$countId,
+                            'classification'=>'posting_required','evidence'=>$proposalEvidence,'supersedes_id'=>null],$proposalTicket,
+                            '/api/completed-cash-refund-requests/'.$uuid.'/resolution-proposal',
+                            ['count_id'=>$countId,'classification'=>'posting_required','evidence'=>$proposalEvidence]);
                         $proposalIds[$uuid]=(int)$proposal['proposal_id'];
                     }
                     $renewedCount=$authorizedCount($as('counter'),(int)$toId,'128.15','QA-INCIDENT-RENEWAL-COUNT',
@@ -6728,7 +6770,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_second_renewal'); }
                         finally { $use('runtime'); }
                     }
-                    $renewed=$incidents->renewResolutionGroup($as('renewal'),(int)$toId,$proposalIds,$renewalCount,$renewalEvidence,$incidentNow,$renewalTicket);
+                    $renewalMembers=[];
+                    foreach ($proposalIds as $uuid=>$proposalId) $renewalMembers[]=['operation_uuid'=>$uuid,'proposal_id'=>$proposalId];
+                    $renewed=$incidentHttp('renewal','refund_doc_revise_group',['account_id'=>(int)$toId,
+                        'predecessors'=>$proposalIds,'count_id'=>$renewalCount,'evidence'=>$renewalEvidence],$renewalTicket,
+                        '/api/completed-cash-refund-settlements/renew',['account_id'=>(int)$toId,'members'=>$renewalMembers,
+                            'count_id'=>$renewalCount,'evidence'=>$renewalEvidence],(string)$renewalCount);
                     $this->assertTrue($renewed['created']);
                     $this->assertCount(2,$renewed['proposal_ids']);
                     $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$renewalTicket))->sole()->consumed_at);
@@ -6740,14 +6787,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $bytes='Synthetic independently retained cash refund document '.$uuid;
                         $docTicket=$incidentPermit('document','refund_doc_record_doc',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
                             'reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes)]);
-                        $doc=$incidents->recordResolutionDocument($as('document'),$uuid,$proposalIds[$uuid],
-                            $reference.'-DOC',$bytes,$incidentNow,$docTicket);
+                        $doc=$incidentHttp('document','refund_doc_record_doc',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
+                            'reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes)],$docTicket,
+                            '/api/completed-cash-refund-requests/'.$uuid.'/resolution-document',
+                            ['proposal_id'=>$proposalIds[$uuid],'document_reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes)]);
                         $documentId=(int)$doc['document_id'];
                         $reviewConfirmation='Synthetic independent byte review confirmation';
                         $reviewTicket=$incidentPermit('bytes','refund_doc_review_doc',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
                             'document_id'=>$documentId,'reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes),'confirmation'=>$reviewConfirmation]);
-                        $incidents->reviewResolutionDocument($as('bytes'),$uuid,$proposalIds[$uuid],$documentId,
-                            $reference.'-DOC',$bytes,$reviewConfirmation,$incidentNow,$reviewTicket);
+                        $incidentHttp('bytes','refund_doc_review_doc',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
+                            'document_id'=>$documentId,'reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes),'confirmation'=>$reviewConfirmation],
+                            $reviewTicket,'/api/completed-cash-refund-requests/'.$uuid.'/resolution-document-review',
+                            ['proposal_id'=>$proposalIds[$uuid],'document_id'=>$documentId,'document_reference'=>$reference.'-DOC',
+                                'document_base64'=>base64_encode($bytes),'confirmation'=>$reviewConfirmation]);
                         foreach ([$proposalTicket,$docTicket,$reviewTicket] as $usedTicket) $this->assertNotNull(DB::table('financial_operation_permits')
                             ->where('ticket_hash',hash('sha256',$usedTicket))->sole()->consumed_at);
                         $sourceReference=$reference.'-SOURCE';
@@ -6758,7 +6810,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $ticket=$incidentPermit('attest','refund_source_attestation',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
                             'document_id'=>$documentId,'issuer'=>$issuer,'source_reference'=>$sourceReference,'signature'=>$signature,
                             'substantive_review'=>$attestationArgs[6]]);
-                        $attested=$incidents->attestResolutionSource($as('attest'),...([...$attestationArgs,$ticket]));
+                        $attested=$incidentHttp('attest','refund_source_attestation',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
+                            'document_id'=>$documentId,'issuer'=>$issuer,'source_reference'=>$sourceReference,'signature'=>$signature,
+                            'substantive_review'=>$attestationArgs[6]],$ticket,'/api/completed-cash-refund-requests/'.$uuid.'/resolution-source-attestation',
+                            ['proposal_id'=>$proposalIds[$uuid],'document_id'=>$documentId,'issuer'=>$issuer,'source_reference'=>$sourceReference,
+                                'signature'=>$signature,'substantive_review'=>$attestationArgs[6]]);
                         $attestationIds[$uuid]=(int)$attested['attestation_id'];
                     }
                     $batchTicket=$incidentPermit('approve','refund_batch_approval',['account_id'=>(int)$toId,
@@ -6798,7 +6854,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_second_incident'); }
                         finally { $use('runtime'); }
                     }
-                    $result=$incidents->postMixedResolution($as('approve'),(int)$toId,$proposalIds,$attestationIds,$confirmation,$incidentNow,$batchTicket);
+                    $signedMembers=[];
+                    foreach ($proposalIds as $uuid=>$proposalId) $signedMembers[]=['operation_uuid'=>$uuid,'proposal_id'=>$proposalId,'attestation_id'=>$attestationIds[$uuid]];
+                    $result=$incidentHttp('approve','refund_batch_approval',['account_id'=>(int)$toId,
+                        'proposal_ids'=>$proposalIds,'attestation_ids'=>$attestationIds,'confirmation'=>$confirmation],$batchTicket,
+                        '/api/completed-cash-refund-settlements/settle',['account_id'=>(int)$toId,'members'=>$signedMembers,'confirmation'=>$confirmation],(string)$toId);
                     $this->assertTrue($result['registry_created']);
                     $this->assertSame(10,$result['batch']['posting_required_minor']);
                     $this->assertSame($before['subscriber']-10,$ledger->accountBalanceMinor($autoSubscriber));
