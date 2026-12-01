@@ -2470,6 +2470,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $priorRequest=app('request');
                         $priorStore=app('session.store');
                         $priorOrigin=config('financial_candidate.admin_action_runtime_origin');
+                        $priorGuardDriver=config('auth.guards.web.driver');
+                        config(['auth.guards.web.driver'=>'financial-read-only-session']);
+                        $identityBefore=(array)DB::table('users')->find($principal->id);
                         $origin='https://qa-session-cash-count.water.test';
                         $target=$origin.'/'.$intent['path'];
                         $manager=new \Illuminate\Session\SessionManager(app());
@@ -2506,7 +2509,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $denySession();
                             $this->assertFalse($guard->attempt(['email'=>$principal->email,'password'=>'wrong-qa-password'],false));
                             $denySession();
-                            $this->assertTrue($guard->attempt(['email'=>$principal->email,'password'=>'password'],false));
+                            $this->assertInstanceOf(\App\Auth\ReadOnlyAdminSessionGuard::class,$guard);
+                            // Even a forged remember=true cannot create a persistent login cookie.
+                            $this->assertTrue($guard->attempt(['email'=>$principal->email,'password'=>'password'],true));
+                            $this->assertFalse(app('cookie')->hasQueued($guard->getRecallerName()));
+                            $this->assertSame($identityBefore,(array)DB::table('users')->find($principal->id));
                             $this->assertNotSame($originalSessionId,$store->getId());
                             $sessionId=$store->getId();
                             $store->save();
@@ -2534,15 +2541,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $proof=$outboundProof;
                             // A proof is produced only once. A session without
                             // its principal cannot produce a new delegation.
-                            $reloaded->forget($guard->getName());
+                            $guard->logout();
+                            $this->assertNull($reloaded->get($guard->getName()));
                             $denySession();
                             $this->assertSame(1,$sent);
+                            $this->assertSame($identityBefore,(array)DB::table('users')->find($principal->id));
                         } finally {
                             $store->getHandler()->destroy($store->getId());
                             app()->instance('session.store',$priorStore);
                             app()->instance('request',$priorRequest);
                             app('auth')->forgetGuards();
-                            config(['financial_candidate.admin_action_runtime_origin'=>$priorOrigin]);
+                            config(['financial_candidate.admin_action_runtime_origin'=>$priorOrigin,'auth.guards.web.driver'=>$priorGuardDriver]);
                         }
                     } else {
                         $proof=\App\Services\FinancialAdminActionProof::sign($principal,$intent);

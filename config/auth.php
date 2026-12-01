@@ -39,7 +39,7 @@ return [
 
     'guards' => [
         'web' => [
-            'driver' => 'session',
+            'driver' => env('FINANCIAL_ADMIN_BRIDGE_WORKER', false) ? 'financial-read-only-session' : 'session',
             'provider' => 'users',
         ],
     ],
