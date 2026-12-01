@@ -93,7 +93,10 @@ final class GatedReceiptVoidWriter
                 }
                 $this->unused($uuid);
                 $before = app(TransactionService::class)->accountBalanceMinor($subscriber);
-                $result = $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this), true);
+                $result = FinancialWriteGate::hasBoundWriter()
+                    ? ['payment' => app(FinancialReceiptLifecycleRoutine::class)->atomicVoid($payment, (int) $actor->id,
+                        $reason, null, 'gated', $uuid, null), 'pending' => false]
+                    : $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this), true);
                 $this->need(! $result['pending'], 'gated_void_expected_immediate');
                 $this->checkBalance($result['payment'], $subscriber, $before);
                 return $this->register($result['payment'], $uuid, $context, $now, false);
@@ -158,7 +161,10 @@ final class GatedReceiptVoidWriter
             if ($approve) $this->unused($uuid);
             else $this->need($uuid === null, 'gated_void_pending_no_posting_uuid');
             $before = app(TransactionService::class)->accountBalanceMinor($subscriber);
-            $result = $this->mutate($payment, fn () => $this->payments->decideVoidRequest($payment, $approve, $actor, $notes, 'gated', $this), $approve);
+            $result = $approve && FinancialWriteGate::hasBoundWriter()
+                ? app(FinancialReceiptLifecycleRoutine::class)->atomicVoid($payment, (int) $actor->id,
+                    (string) $payment->void_request_reason, $notes, 'approval', $uuid, $requestId)
+                : $this->mutate($payment, fn () => $this->payments->decideVoidRequest($payment, $approve, $actor, $notes, 'gated', $this), $approve);
             if (! $approve) {
                 $this->need(! $result->isVoided() && ! $result->hasPendingVoidRequest()
                     && app(TransactionService::class)->accountBalanceMinor($subscriber) === $before, 'gated_void_rejection_effect');
@@ -258,8 +264,8 @@ final class GatedReceiptVoidWriter
             $this->need($op->operation_uuid === $uuid, 'gated_void_operation_conflict');
         }
         $created = $this->registry->record($context, $uuid, [$leg], $now);
-        $this->need($created === ! $replay, 'gated_void_operation_conflict');
-        return ['payment' => $payment, 'pending' => false, 'registry_created' => $created];
+        $this->need($created === (! $replay && ! FinancialWriteGate::hasBoundWriter()), 'gated_void_operation_conflict');
+        return ['payment' => $payment, 'pending' => false, 'registry_created' => ! $replay];
     }
 
     private function validUuid(?string $uuid): void
