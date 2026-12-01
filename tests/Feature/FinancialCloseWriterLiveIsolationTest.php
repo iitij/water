@@ -196,10 +196,27 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
                 $report = $diagnostic->inspectConnectionPrivileges();
                 $this->assertSame($role, $report['observed_role']);
                 $this->assertTrue($report[$role]['accepted'], json_encode($report));
+                foreach (['review', 'close'] as $target) {
+                    $this->artisan('financial:database-preflight', ['--'.$target => true])
+                        ->assertExitCode($role === $target ? 0 : 1);
+                }
                 foreach (array_diff(['close', 'runtime', 'review'], [$role]) as $other) {
                     $this->assertFalse($report[$other]['accepted']);
                     $this->assertSame([$other.'_account_not_observed'], $report[$other]['issues']);
                 }
+            }
+            // A matching configured worker with the wrong actual PDO must fail.
+            config(['database.financial_close_worker' => false, 'database.financial_review_worker' => true]);
+            $db->setDefaultConnection('diagnostic_runtime');
+            $this->artisan('financial:database-preflight', ['--review' => true])->assertExitCode(1);
+            $db->setDefaultConnection('diagnostic_review');
+            $this->artisan('financial:database-preflight', ['--review' => true, '--close' => true])->assertExitCode(1);
+            $previousHttpFlag = config('database.financial_http_write_worker');
+            try {
+                config(['database.financial_http_write_worker' => true]);
+                $this->artisan('financial:database-preflight', ['--review' => true])->assertExitCode(1);
+            } finally {
+                config(['database.financial_http_write_worker' => $previousHttpFlag]);
             }
             config(['database.financial_close_worker' => false, 'database.financial_review_worker' => false]);
             $db->setDefaultConnection('diagnostic_close');

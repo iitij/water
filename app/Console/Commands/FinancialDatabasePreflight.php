@@ -12,6 +12,8 @@ final class FinancialDatabasePreflight extends Command
 {
     protected $signature = 'financial:database-preflight
         {--runtime : Verify grants of the actual runtime write connection}
+        {--review : Verify the actual isolated review worker grants}
+        {--close : Verify the actual isolated close worker grants}
         {--reader : Verify the independent read-only database identity}
         {--close-control : Verify that the operational identity cannot write close control tables}
         {--authority : Verify that the runtime cannot mutate business authority or credentials}
@@ -24,11 +26,37 @@ final class FinancialDatabasePreflight extends Command
 
     public function handle(FinancialWriterCoverageDiagnostic $coverage): int
     {
-        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface'), $this->option('financial-write-surface'), $this->option('runtime-readiness')])) !== 1) {
-            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority, --append-only, --raw-write-surface, --financial-write-surface or --runtime-readiness.');
+        if (count(array_filter([$this->option('runtime'), $this->option('review'), $this->option('close'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface'), $this->option('financial-write-surface'), $this->option('runtime-readiness')])) !== 1) {
+            $this->error('Select exactly one of --runtime, --review, --close, --reader, --guards, --close-control, --authority, --append-only, --raw-write-surface, --financial-write-surface or --runtime-readiness.');
             return self::FAILURE;
         }
         try {
+            if ($this->option('review') || $this->option('close')) {
+                $role = $this->option('review') ? 'review' : 'close';
+                if (! app()->environment(['testing', 'staging'])) {
+                    $this->error($role.'_worker_environment_forbidden');
+                    return self::FAILURE;
+                }
+                foreach (['financial_refund_verifier_worker', 'financial_bank_import_worker',
+                    'financial_front_read_worker', 'financial_http_write_worker',
+                    'financial_admin_bridge_worker'] as $flag) {
+                    if (config('database.'.$flag) === true) {
+                        $this->error($role.'_worker_conflicting_process');
+                        return self::FAILURE;
+                    }
+                }
+                $report = $coverage->inspectConnectionPrivileges();
+                if ($report['observed_role'] !== $role) {
+                    $this->error($role.'_worker_process_required');
+                    return self::FAILURE;
+                }
+                $result = $report[$role];
+                foreach ($result['issues'] as $issue) $this->error($issue);
+                if (($result['accepted'] ?? false) !== true) return self::FAILURE;
+                $this->info(ucfirst($role).' worker grants accepted on the actual default connection.');
+                $this->line('Process routing, business authority and closure are not certified.');
+                return self::SUCCESS;
+            }
             if ($this->option('reader')) {
                 $reader = config('database.financial_reader_identity');
                 if (! is_string($reader) || config('database.financial_close_worker') === true

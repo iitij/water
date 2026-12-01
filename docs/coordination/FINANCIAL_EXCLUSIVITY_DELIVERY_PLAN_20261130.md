@@ -551,3 +551,8 @@ b3b9d3e integration/review passed (46758073714/46758073717); full schema failed 
 ## Deployment-configurable independent evidence trust (2026-12-02)
 
 ec09fab passed all three workflows (46769491534/46769490041/46769491239), completing the eight signed held-cash actions in isolated QA. Do not repeat these cases as new development work. The deployment config still hardcoded refund current/archive trust to empty maps and independent cash receipt / signed collection settlement switches to false. Add validated environment-controlled current public keys and exact fingerprint-indexed archive; archive remains verification-only and cannot authorize a new assertion. Expose the two switches exclusively in testing/staging with explicit true and default false. No keys are generated or trusted automatically, no environment values changed on the actual host, no production activation. Tests cover valid maps, malformed/private keys and archive non-authority; CI pending. Actual target process/route isolation, review and close transport, independently certified close proof, and host preflight remain outstanding.
+
+
+## Review and close worker deployment preflight candidate (2026-12-02)
+
+Expose read-only `financial:database-preflight --review` and `--close` using the existing actual-default-PDO privilege diagnostic, restricted to testing/staging and rejecting other HTTP worker flags. Require exactly one requested role and reject mismatched configuration or account. Extend the existing disposable three-account diagnostic test to exercise the new CLI paths, wrong PDO, conflicting options and conflicting HTTP role. This is deployment preparation, not a review command transport or a certified close proof; no grants, production settings, or data changed. CI pending.
