@@ -181,3 +181,8 @@ ad7db47ed4274e79960f1992cd1219da04bfe134: review isolation passed; SQLite integr
 ## Incident lifecycle MySQL text comparison fix (2026-12-01)
 
 1b14d9d7c8dd71aad5de3248ed7504bc1ad27369: review isolation and final accounting integration succeeded (46601534520, 46601534498). Full-schema run 46601534441 reached 2488 assertions and failed with MySQL 1267 when creating the incident request (CompletedCashRefundRequest::submit). This revision makes the request UUID checks byte-exact and aligns remaining proof joins, amount/date text checks and chronological document checks in the correction procedure. No relaxation of evidence predicates or expected errors. The full positive signed group and injected second-member rollback remain pending; no production activation.
+
+
+## Signed cash count variance arithmetic (2026-12-01)
+
+450ea07fbf834a2f54bbc90ac6ac51aef88bc3ca: integration and review isolation passed (46603376553, 46603376577). Full-schema run 46603376576 advanced to 2493 assertions, through incident request, decision, count and review, then failed with MySQL 1690 at the negative cash count variance calculation during proposal. Use exact signed DECIMAL(65,0) arithmetic before subtraction of unsigned columns; apply the same correction to both reinstatement aggregates. The positive signed group and second-member rollback remain pending; no production activation.

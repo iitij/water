@@ -598,7 +598,7 @@ final class FinancialReceiptCorrectionRoutine
                                 JOIN held_cash_active_releases a ON a.journal_id=r.journal_id
                                 WHERE r.revision_id>batch_start_revision GROUP BY a.treasury_account_id
                                 HAVING NOT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(batch_state,
-                                    CONCAT('$.margins.a',a.treasury_account_id))) AS SIGNED)>=SUM(r.before_minor-r.after_minor)
+                                    CONCAT('$.margins.a',a.treasury_account_id))) AS SIGNED)>=SUM(CAST(r.before_minor AS DECIMAL(65,0))-CAST(r.after_minor AS DECIMAL(65,0)))
                                     +IF(a.treasury_account_id=p_destination,batch_posted,0),0)) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch final liquidity invalid';
                         END IF;
@@ -808,7 +808,7 @@ final class FinancialReceiptCorrectionRoutine
                                 AND NOT EXISTS (SELECT 1 FROM cash_sessions z WHERE z.id=p.cash_session_id
                                     AND z.user_id IN(p_actor,c.counted_by,v.reviewed_by))
                                 AND o.id>d.id AND r.id>o.id
-                                AND c.variance_minor=c.counted_minor-c.recorded_minor
+                                AND CAST(c.variance_minor AS DECIMAL(65,0))=CAST(c.counted_minor AS DECIMAL(65,0))-CAST(c.recorded_minor AS DECIMAL(65,0))
                                 AND BINARY JSON_UNQUOTE(JSON_EXTRACT(o.`after`,'$.ledger_hash'))=BINARY c.ledger_hash
                                 AND JSON_EXTRACT(o.`after`,'$.counted_minor')=c.counted_minor
                                 AND JSON_EXTRACT(o.`after`,'$.recorded_minor')=c.recorded_minor
@@ -1141,7 +1141,7 @@ final class FinancialReceiptCorrectionRoutine
                                     JOIN held_cash_active_releases a ON a.journal_id=r.journal_id
                                     WHERE r.revision_id=transfer_revision_from GROUP BY a.treasury_account_id
                                     HAVING NOT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(cash_margins,
-                                        CONCAT('$.a',a.treasury_account_id))) AS SIGNED)>=SUM(r.before_minor-r.after_minor)
+                                        CONCAT('$.a',a.treasury_account_id))) AS SIGNED)>=SUM(CAST(r.before_minor AS DECIMAL(65,0))-CAST(r.after_minor AS DECIMAL(65,0)))
                                         +IF(a.treasury_account_id=p_destination,p_minor,0),0)) THEN
                                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash refund reinstatement liquidity insufficient';
                                 END IF;
