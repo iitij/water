@@ -3447,12 +3447,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $intent=\App\Services\FinancialAdminActionProof::intent('collection_counted_preview',(int)$submitted['id'],[
                         'evidence_reference'=>$decisionPayload['evidence_reference'],'evidence'=>$decisionPayload['evidence'],
                         'authorization'=>['issuer'=>$countedIssuer]]);
-                    $proof=\App\Services\FinancialAdminActionProof::sign($verifier,$intent);
+                    $countedPreviewProof=\App\Services\FinancialAdminActionProof::sign($verifier,$intent);
                     config(['database.financial_admin_bridge_worker'=>false,'database.financial_refund_verifier_worker'=>true,
                         'financial_candidate.admin_action_secret_key'=>null]);
                     $db->setDefaultConnection('full_refund_verifier');
                     app('auth')->forgetGuards();
-                    $header=[\App\Services\FinancialAdminActionProof::HEADER=>$proof];
+                    $header=[\App\Services\FinancialAdminActionProof::HEADER=>$countedPreviewProof];
                     $changed=$intent['body'];
                     $changed['financial_request']['arguments']['kind']='late_cash';
                     $this->postJson('/'.$intent['path'],$changed,$header)->assertForbidden();

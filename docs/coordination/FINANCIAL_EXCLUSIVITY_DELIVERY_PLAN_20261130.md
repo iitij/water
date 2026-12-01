@@ -501,3 +501,8 @@ cff91fa review and integration passed; direct valid-permit SQL probe failed at 2
 ## Counted evidence export and deployable settlement trust roots (2026-12-02)
 
 78cf416 passed all three workflows (46748911788/46748911872/46748911893). All seven bank and cash settlement administration operations passed in the tested isolated scenario. Complete counted cash export coverage by signing exact verifier-exported bytes, rejecting a changed settlement kind and checking unchanged permit/source/cash-session/registry/audit rows before posting. Add deployment-controlled WATER_SETTLEMENT_SOURCE_PUBLIC_KEYS_JSON for verifier/runtime, default empty; accept only issuer names and canonical base64 32-byte public keys, reject malformed maps and 64-byte private keys. No automatic key generation or trust activation. The independent evidence holder must review actual evidence and sign the exact exported UTF-8 bytes outside the application; provide only detached base64 signatures and deploy only public keys. Key provisioning, real browser/session and target host remain unverified. CI pending. No production or historical writes.
+
+
+## Counted preview fixture correction (2026-12-02)
+
+74608bf integration and review isolation passed (46750842232/46750842200); full schema failed at 1,970 assertions (46750842271) because the counted-preview test reused the outer close proof fixture variable `$proof` for an admin delegation string. The preview itself completed before the close fixture error. Rename only the two references within the counted preview block to `$countedPreviewProof`, preserving the close fixture, all assertions, and production code. Re-run CI. No production or historical changes.
