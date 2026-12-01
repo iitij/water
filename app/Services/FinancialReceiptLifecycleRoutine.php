@@ -520,7 +520,12 @@ final class FinancialReceiptLifecycleRoutine
     public static function decisionPayload(Payment $payment,int $actor,string $action,?string $reason,?string $notes,
         ?int $requestId,?string $intentUuid): string
     {
-        $context=FinancialWriteGate::currentContext();
+        return self::decisionPayloadForContext($payment,$actor,$action,$reason,$notes,$requestId,$intentUuid,FinancialWriteGate::currentContext());
+    }
+
+    public static function decisionPayloadForContext(Payment $payment,int $actor,string $action,?string $reason,?string $notes,
+        ?int $requestId,?string $intentUuid,array $context): string
+    {
         return CashRefundPermitIssuer::payload(['operation'=>'receipt_void_'.$action,'scope'=>'water','currency'=>'YER',
             'actor_id'=>$actor,'receipt_id'=>(int)$payment->id,'effective_on'=>$context['effective_on'],
             'period_id'=>$context['period_id'],'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],

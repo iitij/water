@@ -193,9 +193,26 @@ class PaymentController extends ApiController
             'يجب تأكيد طلب الإلغاء عبر اتصال مباشر ومعرّف عملية صالح.');
         $payment = Payment::findOrFail($id);
         $result = $candidate
-            ? $this->voidCandidateCall(fn () => app(\App\Services\GatedReceiptVoidWriter::class)->request(
-                $request->user(), $id, (string) $data['reason'], now()->toDateTimeImmutable(),
-                isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null, $intent, $data['void_permit'] ?? null))
+            ? $this->voidCandidateCall(function () use ($request,$id,$data,$intent,$payment,$paymentService) {
+                $uuid=isset($data['operation_uuid'])?strtolower($data['operation_uuid']):null;
+                $permit=$data['void_permit']??null;
+                $client=app(\App\Services\ReadingInvoiceAuthorityClient::class);
+                if ($permit===null && $client->available() && !$payment->isVoided() && !$payment->hasPendingVoidRequest()) {
+                    if ($intent!==null && $uuid!==null) throw new \DomainException('gated_void_intent_conflict');
+                    if ($paymentService->requiresVoidApproval($payment)) {
+                        if ($intent===null) throw new \DomainException('gated_void_pending_no_posting_uuid');
+                        $permit=$client->financialOperation($request->user(),'receipt_void_request',[
+                            'id'=>$id,'uuid'=>$intent,'reason'=>$data['reason'],
+                        ]);
+                    } else {
+                        $permit=$client->forNewOperation($request->user(),'receipt_void',[
+                            'id'=>$id,'uuid'=>$intent??$uuid,'reason'=>$data['reason'],'notes'=>null,'request_id'=>null,
+                        ],null);
+                    }
+                }
+                return app(\App\Services\GatedReceiptVoidWriter::class)->request(
+                    $request->user(),$id,(string)$data['reason'],now()->toDateTimeImmutable(),$uuid,$intent,$permit);
+            })
             : $paymentService->requestVoid(
                 $payment, (string) $data['reason'], $request->user()->id,
                 $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api',
@@ -283,11 +300,22 @@ class PaymentController extends ApiController
 
         $payment = Payment::findOrFail($id);
         $payment = $candidate
-            ? $this->voidCandidateCall(fn () => app(\App\Services\GatedReceiptVoidWriter::class)->decide(
-                $request->user(), $id, (bool) $data['approve'], $data['notes'] ?? null,
-                now()->toDateTimeImmutable(),
-                isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null,
-                (int) $data['request_id'], $data['void_permit'] ?? null))['payment']
+            ? $this->voidCandidateCall(function () use ($request,$id,$data,$payment) {
+                $uuid=isset($data['operation_uuid'])?strtolower($data['operation_uuid']):null;
+                $permit=$data['void_permit']??null;
+                $client=app(\App\Services\ReadingInvoiceAuthorityClient::class);
+                if ($permit===null && $client->available() && $payment->hasPendingVoidRequest()) {
+                    $permit=$data['approve']
+                        ? $client->forNewOperation($request->user(),'receipt_void',[
+                            'id'=>$id,'uuid'=>$uuid,'reason'=>(string)$payment->void_request_reason,
+                            'notes'=>$data['notes']??null,'request_id'=>(int)$data['request_id'],
+                        ],null)
+                        : $client->rejection($request->user(),$id,(int)$data['request_id'],$data['notes']??null);
+                }
+                return app(\App\Services\GatedReceiptVoidWriter::class)->decide(
+                    $request->user(),$id,(bool)$data['approve'],$data['notes']??null,now()->toDateTimeImmutable(),
+                    $uuid,(int)$data['request_id'],$permit);
+            })['payment']
             : $paymentService->decideVoidRequest(
                 $payment, (bool) $data['approve'], $request->user(), $data['notes'] ?? null,
                 $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api',

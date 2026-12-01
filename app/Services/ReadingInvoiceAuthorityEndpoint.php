@@ -108,7 +108,7 @@ final class ReadingInvoiceAuthorityEndpoint
     private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
     {
         $input=\Illuminate\Support\Facades\Validator::make($input,[
-            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund'],
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject'],
             'arguments'=>['required','array'],
         ])->validate();
         $operation=$input['operation'];
@@ -124,6 +124,8 @@ final class ReadingInvoiceAuthorityEndpoint
                 'reference'=>['nullable','string','max:150'],'reason'=>['nullable','string','max:1000'],
                 'notes'=>['nullable','string','max:2000'],'deferred'=>['required','boolean']],
             'receipt_void'=>['id'=>$id,'uuid'=>$uuid,'reason'=>$reason,'notes'=>['nullable','string','max:1000'],'request_id'=>$optionalId],
+            'receipt_void_request'=>['id'=>$id,'uuid'=>$uuid,'reason'=>$reason],
+            'receipt_void_reject'=>['id'=>$id,'request_id'=>$id,'notes'=>['nullable','string','max:1000']],
             'invoice_cancel'=>['id'=>$id,'uuid'=>$uuid,'reason'=>$reason],
             'receipt_transfer'=>['id'=>$id,'destination'=>$id,'uuid'=>$uuid,'reason'=>$reason,'evidence'=>$evidence],
             'cash_refund','bank_refund'=>['id'=>$id,'account'=>$id,'minor'=>['required','integer','min:1','max:999999999999'],
@@ -135,6 +137,12 @@ final class ReadingInvoiceAuthorityEndpoint
         }
         $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
         $nullableId=static fn(string $key): ?int => isset($a[$key])?(int)$a[$key]:null;
+        if ($operation==='receipt_void_request' || $operation==='receipt_void_reject') {
+            $request=$operation==='receipt_void_request';
+            $ticket=app(GatedReceiptVoidWriter::class)->prepareDecisionLocked($actor,(int)$a['id'],$request?'request':'reject',
+                $a['reason']??null,$a['notes']??null,$nullableId('request_id'),$a['uuid']??null,$connection);
+            return ['permit'=>$ticket,'operation'=>$operation]+($request?['operation_uuid'=>$a['uuid']]:['request_id'=>(string)$a['request_id']]);
+        }
         [$class,$arguments]=match($operation) {
             'cash_receipt'=>[OrdinaryCashReceiptPermitIssuer::class,[(int)$a['subscriber_id'],$a['amount'],$a['uuid'],$a['day'],
                 $nullableId('session_id'),$nullableId('invoice_id'),$nullableId('meter_id'),$a['reference']??null,$a['reason']??null,$a['notes']??null,(bool)$a['deferred']]],

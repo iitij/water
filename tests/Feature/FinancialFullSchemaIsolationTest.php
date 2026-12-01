@@ -3966,13 +3966,42 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseMissing('audit_events', ['event' => 'payment.void_requested',
                     'entity_id' => (string) $reversalPayment->id]);
                 $this->postJson($voidPath,$intent,$requestHeaders)->assertStatus(409);
-                $voidRequestPermit=$issueIndependentPermit($actor,fn($principal)=>app(\App\Services\GatedReceiptVoidWriter::class)
-                    ->prepareRequest($principal,(int)$reversalPayment->id,$intent['reason'],now()->toDateTimeImmutable(),$intent['intent_uuid']));
+                // Exercise automatic permit transport separately from the
+                // existing raw SQL negative and independently-issued proofs.
+                $withAuthorityReply=function(string $operation,array $arguments,string $ticket,array $headers,callable $action): mixed {
+                    $url='https://'.$operation.'.authority.water.test/api/financial-authority/reading-invoice';
+                    $previous=config('financial_candidate.reading_invoice_authority_url');
+                    $calls=0;
+                    config(['financial_candidate.reading_invoice_authority_url'=>$url]);
+                    \Illuminate\Support\Facades\Http::fake([$url=>function($outbound) use ($operation,$arguments,$ticket,$headers,&$calls) {
+                        $calls++;
+                        $this->assertTrue($outbound->hasHeader('Authorization',$headers['Authorization']));
+                        $this->assertSame(['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],$outbound->data());
+                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,
+                            'operation_uuid'=>$arguments['uuid']],200);
+                    }]);
+                    try {
+                        $result=$action();
+                        $this->assertSame(1,$calls);
+                        return $result;
+                    } finally {
+                        config(['financial_candidate.reading_invoice_authority_url'=>$previous]);
+                        app('auth')->forgetGuards();
+                    }
+                };
+                $requestArguments=['id'=>(int)$reversalPayment->id,'uuid'=>$intent['intent_uuid'],'reason'=>$intent['reason']];
+                $voidRequestPermit=$issueIndependentPermit($actor,fn($principal)=>$this->postJson(
+                    '/api/financial-authority/reading-invoice',['financial_request'=>['operation'=>'receipt_void_request','arguments'=>$requestArguments]],
+                    $requestHeaders)->assertOk()->assertJsonPath('operation','receipt_void_request')->json('permit'));
                 $this->postJson($voidPath,array_replace($intent,['reason'=>'Altered request reason','void_permit'=>$voidRequestPermit]),$requestHeaders)->assertStatus(409);
                 $this->assertEquals($voidBefore,DB::table('payments')->where('id',$reversalPayment->id)->sole());
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$voidRequestPermit),'consumed_at'=>null]);
-                $requestId = $this->postJson($voidPath, $intent+['void_permit'=>$voidRequestPermit], $requestHeaders)->assertStatus(202)
-                    ->assertJsonPath('pending_approval', true)->json('request_id');
+                $requestId=$withAuthorityReply('receipt_void_request',$requestArguments,$voidRequestPermit,$requestHeaders,
+                    function() use ($voidPath,$intent,$requestHeaders) {
+                        $id=$this->postJson($voidPath,$intent,$requestHeaders)->assertStatus(202)->assertJsonPath('pending_approval',true)->json('request_id');
+                        $this->postJson($voidPath,$intent,$requestHeaders)->assertStatus(202)->assertJsonPath('request_id',$id);
+                        return $id;
+                    });
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$voidRequestPermit))->sole()->consumed_at);
                 $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)->assertJsonPath('request_id', $requestId);
                 $intentProof = \App\Models\AuditEvent::query()->where('event','financial.void_intent')
@@ -4014,8 +4043,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 // Prove the authorized evidence-only rejection without changing
                 // the integrated scenario's subsequent approved reversal.
                 $rejectNotes='Independent synthetic rejection proof';
-                $rejectPermit=$issueIndependentPermit($receiver,fn($principal)=>app(\App\Services\GatedReceiptVoidWriter::class)
-                    ->prepareRejection($principal,(int)$reversalPayment->id,$rejectNotes,now()->toDateTimeImmutable(),(int)$requestId));
+                $rejectPermit=$issueIndependentPermit($receiver,fn($principal)=>$this->postJson(
+                    '/api/financial-authority/reading-invoice',['financial_request'=>['operation'=>'receipt_void_reject','arguments'=>[
+                        'id'=>(int)$reversalPayment->id,'request_id'=>(int)$requestId,'notes'=>$rejectNotes]]],
+                    $reviewHeaders)->assertOk()->assertJsonPath('request_id',(string)$requestId)->json('permit'));
                 $rejectPayload=app(FinancialWriteGate::class)->withinOpenPeriod('water','2027-01-31',now()->toDateTimeImmutable(),
                     fn()=>\App\Services\FinancialReceiptLifecycleRoutine::decisionPayload(
                         \App\Models\Payment::query()->lockForUpdate()->findOrFail($reversalPayment->id),(int)$receiver->id,'reject',null,$rejectNotes,(int)$requestId,null));
@@ -4141,7 +4172,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits', [
                     'ticket_hash' => hash('sha256', $authority['permit']), 'consumed_at' => null,
                 ]);
-                $this->postJson($decisionPath, $decision + ['void_permit' => $authority['permit']], $reviewHeaders)->assertOk();
+                $withAuthorityReply('receipt_void',['id'=>(int)$reversalPayment->id,'uuid'=>$decision['operation_uuid'],
+                    'reason'=>$intent['reason'],'notes'=>$decision['notes'],'request_id'=>(int)$requestId],
+                    $authority['permit'],$reviewHeaders,function() use ($decisionPath,$decision,$reviewHeaders) {
+                        $this->postJson($decisionPath,$decision,$reviewHeaders)->assertOk();
+                        $this->postJson($decisionPath,$decision,$reviewHeaders)->assertOk();
+                    });
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $authority['permit']))->sole()->consumed_at);
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
                 $this->assertDatabaseCount('financial_posting_operations', 23);
@@ -4287,29 +4323,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cancelAuthority['permit']),
                     'consumed_at'=>null]);
                 app('auth')->forgetGuards();
-                // Exercise automatic permit transport separately from the
-                // existing raw SQL negative and independently-issued proofs.
-                $withAuthorityReply=function(string $operation,array $arguments,string $ticket,array $headers,callable $action): mixed {
-                    $url='https://'.$operation.'.authority.water.test/api/financial-authority/reading-invoice';
-                    $previous=config('financial_candidate.reading_invoice_authority_url');
-                    $calls=0;
-                    config(['financial_candidate.reading_invoice_authority_url'=>$url]);
-                    \Illuminate\Support\Facades\Http::fake([$url=>function($outbound) use ($operation,$arguments,$ticket,$headers,&$calls) {
-                        $calls++;
-                        $this->assertTrue($outbound->hasHeader('Authorization',$headers['Authorization']));
-                        $this->assertSame(['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],$outbound->data());
-                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,
-                            'operation_uuid'=>$arguments['uuid']],200);
-                    }]);
-                    try {
-                        $result=$action();
-                        $this->assertSame(1,$calls);
-                        return $result;
-                    } finally {
-                        config(['financial_candidate.reading_invoice_authority_url'=>$previous]);
-                        app('auth')->forgetGuards();
-                    }
-                };
                 $withAuthorityReply('invoice_cancel',['id'=>(int)$reversalInvoice->id,'uuid'=>$cancel['operation_uuid'],
                     'reason'=>$cancel['reason']],$cancelAuthority['permit'],$requestHeaders,function() use ($cancelPath,$cancel,$requestHeaders) {
                     $this->postJson($cancelPath,$cancel,$requestHeaders)->assertOk()->assertJsonPath('invoice.status','cancelled');

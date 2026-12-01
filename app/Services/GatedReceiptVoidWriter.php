@@ -50,6 +50,63 @@ final class GatedReceiptVoidWriter
         return $this->requestProcess($actor,$id,$reason,$now,null,$intentUuid,null,$connection)['permit'];
     }
 
+    /** The bearer authority already holds the scope lock and authenticated
+     * actor in its own transaction. Re-derive the exact evidence-only decision
+     * there, without nesting the runtime financial gate or changing a receipt. */
+    public function prepareDecisionLocked(User $actor,int $id,string $action,?string $reason,?string $notes,
+        ?int $requestId,?string $intentUuid,int $connection): string
+    {
+        $issuer=app(RefundSourcePermitIssuer::class);
+        $issuer->assertLocked($connection);
+        $this->need(in_array($action,['request','reject'],true),'receipt_decision_permit_action');
+        $day=now('Asia/Aden')->toDateString();
+        $scope=DB::table('financial_scopes')->where('scope_key','water')->lockForUpdate()->first();
+        $period=DB::table('financial_periods')->where('scope_key','water')->where('start_on','<=',$day)
+            ->where('next_on','>',$day)->lockForUpdate()->first();
+        $calendar=app(\App\Support\FinancialClosePolicy::class)->open('water',substr($day,0,7),'Asia/Aden');
+        $this->need($scope && $scope->mode==='ACTIVE' && $scope->active_freeze_uuid===null
+            && $scope->currency==='YER' && $scope->timezone==='Asia/Aden' && (int)$scope->calendar_version===1
+            && $period && $period->state==='OPEN' && $period->month===substr($day,0,7)
+            && $period->start_on===$calendar['start'] && $period->next_on===$calendar['next']
+            && !DB::table('financial_period_closures')->where('period_id',$period->id)->exists()
+            && !DB::table('financial_close_commands')->where('period_id',$period->id)->where('action','approve')->exists()
+            && DB::table('payment_issuance_locks')->where('id',1)->lockForUpdate()->first()!==null,'receipt_decision_permit_period');
+        $actor=User::query()->lockForUpdate()->findOrFail($actor->id);
+        abort_if($actor->isDisabled(),403);
+        $actor->setRelation('roles',$actor->roles()->lockForUpdate()->get());
+        $candidate=Payment::query()->findOrFail($id);
+        Subscriber::query()->lockForUpdate()->findOrFail($candidate->subscriber_id);
+        $payment=Payment::query()->lockForUpdate()->findOrFail($id);
+        $this->need((int)$payment->subscriber_id===(int)$candidate->subscriber_id
+            && $payment->payment_method==='cash' && !$payment->isVoided(),'receipt_decision_permit_source');
+        $this->registered($this->ledger->leg((int)$this->entry($id,'payment')->id),$payment->payment_date->toDateString());
+        if ($action==='request') {
+            abort_unless($actor->hasAnyRole(['super_admin','admin']) || $actor->can('Void:Payment') || $actor->can('void_payment'),403);
+            $reason=trim($reason??'');
+            $this->validUuid($intentUuid);
+            $this->need($requestId===null && $notes===null && mb_strlen($reason)>=10 && mb_strlen($reason)<=1000
+                && !$payment->hasPendingVoidRequest() && $this->payments->requiresVoidApproval($payment)
+                && !AuditEvent::query()->where('event','financial.void_intent')->where('entity_id',$intentUuid)->exists()
+                && !DB::table('financial_posting_operations')->where('operation_uuid',$intentUuid)->exists(),
+                'receipt_decision_permit_source');
+        } else {
+            abort_unless($actor->hasAnyRole(['super_admin','admin']) || $actor->can('payments.void.approve')
+                || $actor->can('Approve:Payment') || $actor->can('approve_payment'),403);
+            $notes=$notes===null?null:trim($notes);
+            $this->need($reason===null && $intentUuid===null && $requestId!==null && $requestId>0
+                && $payment->hasPendingVoidRequest() && ($notes===null || mb_strlen($notes)<=1000),'receipt_decision_permit_source');
+            abort_if((int)$payment->void_requested_by===(int)$actor->id,403);
+            $latest=AuditEvent::query()->where('entity_type',Payment::class)->where('entity_id',(string)$id)
+                ->whereIn('event',['financial.void_request_gated','payment.void_requested','payment.void_rejected','payment.void_approved'])
+                ->orderByDesc('id')->lockForUpdate()->first();
+            $this->need($this->requestProof($payment)===$requestId && $latest?->event==='financial.void_request_gated'
+                && (int)$latest->id===$requestId,'receipt_decision_permit_source');
+        }
+        $payload=FinancialReceiptLifecycleRoutine::decisionPayloadForContext($payment,(int)$actor->id,$action,$reason,$notes,
+            $requestId,$intentUuid,['effective_on'=>$day,'period_id'=>(int)$period->id,'version'=>(int)$period->version,'epoch'=>(int)$scope->fence_epoch]);
+        return $issuer->issueLocked($connection,(int)$actor->id,(int)$period->id,$payload,'receipt_void_'.$action);
+    }
+
     private function requestProcess(User $actor,int $id,string $reason,DateTimeImmutable $now,?string $uuid,
         ?string $intentUuid,?string $permit,?int $verifier): array
     {

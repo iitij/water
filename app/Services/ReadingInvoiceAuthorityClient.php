@@ -43,6 +43,20 @@ final class ReadingInvoiceAuthorityClient
         return $this->financialOperation($actor,$operation,$arguments);
     }
 
+    public function available(): bool
+    {
+        return config('database.financial_http_write_worker')===true
+            && is_string(config('financial_candidate.reading_invoice_authority_url'))
+            && config('financial_candidate.reading_invoice_authority_url')!=='';
+    }
+
+    public function rejection(User $actor,int $id,int $requestId,?string $notes): string
+    {
+        return $this->requestPermit($actor,['financial_request'=>['operation'=>'receipt_void_reject',
+            'arguments'=>['id'=>$id,'request_id'=>$requestId,'notes'=>$notes]]],
+            'request_id',(string)$requestId,'receipt_void_reject');
+    }
+
     public function financialOperation(User $actor,string $operation,array $arguments): string
     {
         return $this->requestPermit($actor,['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],
