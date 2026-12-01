@@ -6644,23 +6644,30 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 // paths, instead of calling the services directly. Assert the
                 // exact outbound principal/operation/arguments and no fallback.
                 $incidentHttp=function(string $role,string $operation,array $args,string $ticket,string $path,array $payload,?string $subject=null) use ($incidentTokens):array {
-                    $url='https://qa-incident-'.$operation.'.water.test/api/financial-authority/reading-invoice';
+                    // Laravel accumulates HTTP fake callbacks. Give each
+                    // synthetic ticket a distinct exact endpoint so two
+                    // members of the same operation never reuse a stub.
+                    $url='https://qa-incident-'.substr(hash('sha256',$ticket),0,24).'.water.test/api/financial-authority/reading-invoice';
                     $priorUrl=config('financial_candidate.reading_invoice_authority_url');
-                    $calls=0;
+                    $calls=[];
                     $identity=$subject===null?'operation_uuid':'subject';
                     $expected=$subject??$args['uuid'];
                     config(['financial_candidate.reading_invoice_authority_url'=>$url]);
-                    \Illuminate\Support\Facades\Http::fake([$url=>function($outbound) use($role,$operation,$args,$ticket,$identity,$expected,$incidentTokens,&$calls) {
-                        $calls++;
-                        $this->assertTrue($outbound->hasHeader('Authorization','Bearer '.$incidentTokens[$role]));
-                        $this->assertEquals(['financial_request'=>['operation'=>$operation,'arguments'=>$args]],$outbound->data());
+                    \Illuminate\Support\Facades\Http::fake([$url=>function($outbound) use($operation,$ticket,$identity,$expected,&$calls) {
+                        $calls[]=$outbound;
                         return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,$identity=>$expected],200);
                     }]);
                     try {
                         app('auth')->forgetGuards();
                         $headers=['Authorization'=>'Bearer '.$incidentTokens[$role]];
-                        $result=$this->postJson($path,$payload,$headers)->assertOk()->json();
-                        $this->assertSame(1,$calls);
+                        $response=$this->postJson($path,$payload,$headers);
+                        // Assert outside the client's Throwable redaction so
+                        // a failed transport assertion cannot appear as 409.
+                        $this->assertCount(1,$calls,$operation.' HTTP '. $response->getStatusCode().' '.(string)$response->json('message'));
+                        $this->assertTrue($calls[0]->hasHeader('Authorization','Bearer '.$incidentTokens[$role]));
+                        $this->assertEquals(['financial_request'=>['operation'=>$operation,'arguments'=>$args]],$calls[0]->data());
+                        $this->assertSame(200,$response->getStatusCode(),$operation.': '.(string)$response->json('message'));
+                        $result=$response->json();
                         $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$ticket))->sole()->consumed_at);
                         return $result;
                     } finally {
