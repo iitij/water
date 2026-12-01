@@ -519,6 +519,7 @@ class InvoiceController extends ApiController
             'sync_uuid' => ['nullable', 'uuid'],
             'cash_session_id' => ['nullable', 'integer', 'min:1'],
             'deferred_sync' => ['sometimes', 'boolean'],
+            'cash_permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
         try {
             $entry = app(\App\Services\ProspectiveCashReceiptEntry::class);
