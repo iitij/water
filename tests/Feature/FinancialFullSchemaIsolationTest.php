@@ -4057,7 +4057,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->fail('Unsigned incident posting accepted.');
                 } catch (QueryException $error) {
                     $this->assertSame(1644,(int)$error->errorInfo[1]);
-                    $this->assertStringContainsString('Signed incident posting permit invalid',$error->getMessage());
+                    $this->assertSame('Incident refund requires atomic batch',$error->errorInfo[2]);
                 }
                 $this->assertSame($cashSourceState,$bankRefundState());
                 try {
@@ -5092,6 +5092,158 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($originalTill, DB::table('cash_sessions')->where('id', $newSessionId)->sole());
                 $this->assertDatabaseCount('financial_period_closures', 2);
                 $this->assertSame(0, DB::transactionLevel());
+
+                // A real signed group on the restricted schema, after all
+                // adjacent-close assertions. Distinct principals own each
+                // business decision, the verifier and the execution grant.
+                $this->travelTo(\Carbon\Carbon::parse('2027-01-31T19:00:00Z'));
+                $incidentNow=now()->toDateTimeImmutable();
+                $incidentDate='2027-01-31';
+                $incidentConfig=[
+                    'financial_candidate.completed_cash_refund'=>true,
+                    'financial_candidate.active_held_release'=>true,
+                    'financial_candidate.refund_source_public_keys'=>[],
+                ];
+                $incidentPrior=[];
+                foreach ($incidentConfig as $key=>$value) $incidentPrior[$key]=config($key);
+                $keys=sodium_crypto_sign_keypair();
+                $issuer='qa-incident-group';
+                $incidentConfig['financial_candidate.refund_source_public_keys']=[$issuer=>base64_encode(sodium_crypto_sign_publickey($keys))];
+                config($incidentConfig);
+                $db->setDefaultConnection($admin);
+                try {
+                    $principals=[];
+                    foreach (['requester','decision','counter','count_reviewer','proposal','document','bytes','attest','approve'] as $role) {
+                        $principal=\App\Models\User::factory()->create(['role'=>'admin']);
+                        $principal->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin','web'));
+                        $principals[$role]=$principal;
+                    }
+                } finally {
+                    $use('runtime');
+                }
+                $as=function(string $role) use ($principals) {
+                    app('auth')->forgetGuards();
+                    $user=\App\Models\User::findOrFail($principals[$role]->id);
+                    $this->actingAs($user,'sanctum');
+                    return $user;
+                };
+                $withVerifier=function(callable $action) use ($db,$use,$verifierSettings) {
+                    $settings=array_replace($verifierSettings,[
+                        'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                        'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                        'database.financial_front_read_worker'=>false,
+                    ]);
+                    $prior=[];
+                    foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                    try {
+                        $db->setDefaultConnection('full_refund_verifier');
+                        config($settings);
+                        return $action();
+                    } finally {
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        config($prior);
+                        app('auth')->forgetGuards();
+                    }
+                };
+                $incidents=app(\App\Services\CompletedCashRefundRequest::class);
+                $members=['79000000-0000-4000-8000-000000000001'=>'QA-INCIDENT-ATOMIC-ONE',
+                    '79000000-0000-4000-8000-000000000002'=>'QA-INCIDENT-ATOMIC-TWO'];
+                $confirmation='Synthetic independent signed batch confirmation';
+                try {
+                    $this->assertTrue(app(\App\Services\ActiveHeldCashRelease::class)->hasAccount((int)$toId));
+                    $this->assertSame(12825,$register->inspect($as('requester'),(int)$toId)['provisional_recorded_balance_minor']);
+                    foreach ($members as $uuid=>$reference) {
+                        $requester=$as('requester');
+                        $intent=$incidents::intent((int)$creditReceiptId,(int)$toId,'0.05',$reference,$incidentDate,
+                            'Synthetic completed cash incident','Synthetic physical disbursement source evidence',$uuid,(int)$requester->id);
+                        $this->assertTrue($incidents->submit($requester,$intent,$incidentNow)['created']);
+                        $this->assertTrue($incidents->close($as('decision'),$uuid,'rejected',
+                            'Synthetic independent original decision',$incidentNow)['created']);
+                    }
+                    $observation=$counts->record($as('counter'),(int)$toId,'128.15','QA-INCIDENT-ATOMIC-COUNT',
+                        'Synthetic independent cash count after both incidents');
+                    $countId=(int)$observation['count']['id'];
+                    $this->assertSame(-10,(int)$observation['count']['variance_minor']);
+                    $counts->review($as('count_reviewer'),$countId,true,'Synthetic independent review of the observed cash count');
+                    $proposalIds=$attestationIds=[];
+                    foreach ($members as $uuid=>$reference) {
+                        $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',
+                            'Synthetic posting required by the source evidence',$incidentNow);
+                        $proposalIds[$uuid]=(int)$proposal['proposal_id'];
+                        $bytes='Synthetic independently retained cash refund document '.$uuid;
+                        $doc=$incidents->recordResolutionDocument($as('document'),$uuid,$proposalIds[$uuid],
+                            $reference.'-DOC',$bytes,$incidentNow);
+                        $documentId=(int)$doc['document_id'];
+                        $incidents->reviewResolutionDocument($as('bytes'),$uuid,$proposalIds[$uuid],$documentId,
+                            $reference.'-DOC',$bytes,'Synthetic independent byte review confirmation',$incidentNow);
+                        $sourceReference=$reference.'-SOURCE';
+                        $signature=base64_encode(sodium_crypto_sign_detached($incidents::sourceStatement($doc['document'],$issuer,$sourceReference),
+                            sodium_crypto_sign_secretkey($keys)));
+                        $attestationArgs=[$uuid,$proposalIds[$uuid],$documentId,$issuer,$sourceReference,$signature,
+                            'Synthetic independent signature and source review',$incidentNow];
+                        $ticket=$withVerifier(fn()=>$incidents->prepareResolutionSourcePermit($as('attest'),...$attestationArgs));
+                        $attested=$incidents->attestResolutionSource($as('attest'),...([...$attestationArgs,$ticket]));
+                        $attestationIds[$uuid]=(int)$attested['attestation_id'];
+                    }
+                    $batchTicket=$withVerifier(fn()=>$incidents->prepareMixedResolutionPermit($as('approve'),(int)$toId,
+                        $proposalIds,$attestationIds,$confirmation,$incidentNow));
+                    $snapshot=function() use ($ledger,$autoSubscriber,$toId,$register,$principals,$batchTicket) {
+                        return ['rows'=>array_map(fn($table)=>DB::table($table)->orderBy('id')->get()->all(),[
+                            'payment_refunds','transactions','treasury_postings','payment_allocation_revisions','payment_allocations','financial_posting_events','audit_events']),
+                            'operations'=>DB::table('financial_posting_operations')->orderBy('operation_uuid')->get()->all(),
+                            'subscriber'=>$ledger->accountBalanceMinor($autoSubscriber),
+                            'cash'=>$register->inspect($principals['approve'],(int)$toId)['provisional_recorded_balance_minor'],
+                            'ticket'=>DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$batchTicket))->sole()];
+                    };
+                    $before=$snapshot();
+                    $db->setDefaultConnection($admin);
+                    try {
+                        DB::unprepared("CREATE TRIGGER qa_fail_second_incident BEFORE INSERT ON payment_refunds FOR EACH ROW BEGIN
+                            IF NEW.disbursement_reference='QA-INCIDENT-ATOMIC-TWO' THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA second incident failure';
+                            END IF; END");
+                    } finally {
+                        $use('runtime');
+                    }
+                    try {
+                        try {
+                            $incidents->postMixedResolution($as('approve'),(int)$toId,$proposalIds,$attestationIds,$confirmation,$incidentNow,$batchTicket);
+                            $this->fail('Partial incident group committed.');
+                        } catch (\DomainException $error) {
+                            $this->assertSame('completed_refund_batch_permit_rejected',$error->getMessage());
+                            $cause=$error;
+                            while ($cause->getPrevious()!==null) $cause=$cause->getPrevious();
+                            $this->assertStringContainsString('QA second incident failure',$cause->getMessage());
+                        }
+                        $this->assertEquals($before,$snapshot());
+                        $this->assertSame(0,DB::transactionLevel());
+                    } finally {
+                        $db->setDefaultConnection($admin);
+                        try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_second_incident'); }
+                        finally { $use('runtime'); }
+                    }
+                    $result=$incidents->postMixedResolution($as('approve'),(int)$toId,$proposalIds,$attestationIds,$confirmation,$incidentNow,$batchTicket);
+                    $this->assertTrue($result['registry_created']);
+                    $this->assertSame(10,$result['batch']['posting_required_minor']);
+                    $this->assertSame($before['subscriber']-10,$ledger->accountBalanceMinor($autoSubscriber));
+                    $this->assertSame($before['cash']-10,$register->inspect($as('approve'),(int)$toId)['provisional_recorded_balance_minor']);
+                    foreach ($members as $uuid=>$reference) {
+                        $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$uuid)->count());
+                        $refund=DB::table('payment_refunds')->where('disbursement_reference',$reference)->sole();
+                        $this->assertDatabaseHas('audit_events',['event'=>'financial.completed_cash_refund','entity_id'=>(string)$refund->id,
+                            'actor_user_id'=>$principals['approve']->id]);
+                        $this->assertDatabaseHas('treasury_postings',['payment_refund_id'=>$refund->id,'amount_minor'=>-5,'treasury_account_id'=>$toId]);
+                    }
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$batchTicket))->sole()->consumed_at);
+                    $after=$snapshot();
+                    $this->assertFalse($incidents->postMixedResolution($as('approve'),(int)$toId,$proposalIds,$attestationIds,
+                        $confirmation,$incidentNow)['registry_created']);
+                    $this->assertEquals($after,$snapshot());
+                } finally {
+                    config($incidentPrior);
+                    app('auth')->forgetGuards();
+                }
             } finally {
                 config(['database.financial_http_write_worker' => false]);
                 app('auth')->forgetGuards();
