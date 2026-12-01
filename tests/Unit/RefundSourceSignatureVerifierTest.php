@@ -71,6 +71,50 @@ final class RefundSourceSignatureVerifierTest extends TestCase
         }
     }
 
+    public function test_deployment_trust_configuration_requires_public_keys_and_exact_archive_fingerprints():void
+    {
+        $pair=sodium_crypto_sign_keypair();
+        $key=sodium_crypto_sign_publickey($pair);
+        $public=base64_encode($key);
+        $private=base64_encode(sodium_crypto_sign_secretkey($pair));
+        $fingerprint=hash('sha256',$key);
+        $issuer='refund-issuer';
+        $current=[$issuer=>$public];
+        $archive=[$issuer=>[$fingerprint=>$public]];
+        $this->assertSame([],RefundSourceSignatureVerifier::configuredPublicKeys('{}'));
+        $this->assertSame([],RefundSourceSignatureVerifier::configuredArchivedKeys('{}'));
+        $this->assertSame($current,RefundSourceSignatureVerifier::configuredPublicKeys(json_encode($current,JSON_THROW_ON_ERROR)));
+        $this->assertSame($archive,RefundSourceSignatureVerifier::configuredArchivedKeys(json_encode($archive,JSON_THROW_ON_ERROR)));
+        foreach ([
+            [false,'[]'],[false,'bad'],[false,json_encode([$issuer=>$private])],
+            [false,json_encode(['BAD'=>$public])],[false,json_encode([$issuer=>rtrim($public,'=')])],
+            [true,'[]'],[true,'bad'],[true,json_encode([$issuer=>$public])],
+            [true,json_encode([$issuer=>[$fingerprint=>$private]])],
+            [true,json_encode([$issuer=>[str_repeat('a',64)=>$public]])],
+            [true,json_encode(['BAD'=>[$fingerprint=>$public]])],
+            [true,json_encode([$issuer=>[$fingerprint=>rtrim($public,'=')]])],
+        ] as [$archived,$invalid]) {
+            try {
+                $archived?RefundSourceSignatureVerifier::configuredArchivedKeys($invalid)
+                    :RefundSourceSignatureVerifier::configuredPublicKeys($invalid);
+                $this->fail('Invalid refund trust material accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('refund_key_configuration',$error->getMessage());
+            }
+        }
+        // Archive remains incapable of authorizing a new source assertion.
+        config(['financial_candidate.refund_source_public_keys'=>[],
+            'financial_candidate.refund_source_archived_public_keys'=>RefundSourceSignatureVerifier::configuredArchivedKeys(
+                json_encode($archive,JSON_THROW_ON_ERROR))]);
+        $document=['sha256'=>str_repeat('a',64)];
+        $signature=base64_encode(sodium_crypto_sign_detached(CompletedCashRefundRequest::sourceStatement($document,$issuer,'REF-1'),
+            sodium_crypto_sign_secretkey($pair)));
+        $verifier=app(RefundSourceSignatureVerifier::class);
+        $this->assertSame($fingerprint,$verifier->verifyHistorical($document,$issuer,'REF-1',$signature,$fingerprint)['fingerprint']);
+        $this->expectExceptionMessage('completed_refund_source_untrusted');
+        $verifier->verifyCurrent($document,$issuer,'REF-1',$signature);
+    }
+
     public function test_archive_is_historical_only_and_revocation_blocks_live_verification(): void
     {
         $pair = sodium_crypto_sign_seed_keypair(str_repeat('C', SODIUM_CRYPTO_SIGN_SEEDBYTES));

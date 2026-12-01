@@ -11,6 +11,43 @@ use DomainException;
  * context. Live verification never accepts caller-supplied or archived keys. */
 final class RefundSourceSignatureVerifier
 {
+    /** Deployment only. Reuse the same strict public-key shape, never a caller key. */
+    public static function configuredPublicKeys(mixed $json): array
+    {
+        try {
+            return CollectionSettlementSignature::configuredPublicKeys($json);
+        } catch (DomainException) {
+            throw new DomainException('refund_key_configuration');
+        }
+    }
+
+    /** Archive is indexed by issuer and verified SHA-256 of the raw public key. */
+    public static function configuredArchivedKeys(mixed $json):array
+    {
+        if (!is_string($json) || strlen($json)>131072) throw new DomainException('refund_key_configuration');
+        try {
+            $map=json_decode($json,false,8,JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw new DomainException('refund_key_configuration');
+        }
+        if (!$map instanceof \stdClass) throw new DomainException('refund_key_configuration');
+        $result=[];
+        foreach ((array)$map as $issuer=>$entries) {
+            if (!is_string($issuer) || !preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/',$issuer)
+                || !$entries instanceof \stdClass) throw new DomainException('refund_key_configuration');
+            $result[$issuer]=[];
+            foreach ((array)$entries as $fingerprint=>$encoded) {
+                $raw=is_string($encoded)?base64_decode($encoded,true):false;
+                if (!is_string($fingerprint) || !preg_match('/\A[0-9a-f]{64}\z/',$fingerprint)
+                    || $raw===false || strlen($raw)!==32 || base64_encode($raw)!==$encoded
+                    || !hash_equals($fingerprint,hash('sha256',$raw)))
+                    throw new DomainException('refund_key_configuration');
+                $result[$issuer][$fingerprint]=$encoded;
+            }
+        }
+        return $result;
+    }
+
     public function verifyCurrent(array $document, string $issuer, string $sourceReference,
         string $signature): array
     {

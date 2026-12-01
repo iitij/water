@@ -5,17 +5,21 @@
 return [
     'completed_cash_refund' => env('WATER_CANDIDATE_COMPLETED_CASH_REFUND', false),
     // Empty by default. Reviewed deployment must provision external Ed25519 public keys only.
-    'refund_source_public_keys' => [],
+    'refund_source_public_keys' => \App\Services\RefundSourceSignatureVerifier::configuredPublicKeys(
+        env('WATER_REFUND_SOURCE_PUBLIC_KEYS_JSON', '{}')),
     // Separate current trust roots for collection settlement evidence; no refund key fallback.
     'settlement_source_public_keys' => \App\Services\CollectionSettlementSignature::configuredPublicKeys(
         env('WATER_SETTLEMENT_SOURCE_PUBLIC_KEYS_JSON', '{}')),
     // Enable only with a provisioned isolated issuer and signed settlement transport.
-    'signed_collection_settlements' => false,
+    'signed_collection_settlements' => in_array(env('APP_ENV'), ['testing','staging'], true)
+        && env('WATER_CANDIDATE_SIGNED_COLLECTION_SETTLEMENTS', false) === true,
     // Pilot until every ordinary cash entry and atomic execution boundary is migrated.
-    'independent_cash_receipts' => false,
+    'independent_cash_receipts' => in_array(env('APP_ENV'), ['testing','staging'], true)
+        && env('WATER_CANDIDATE_INDEPENDENT_CASH_RECEIPTS', false) === true,
     // Read-only archive: issuer => SHA-256 of raw public key => canonical base64 public key.
     // Deployment-controlled; never sufficient to establish current trust or authorize a posting.
-    'refund_source_archived_public_keys' => [],
+    'refund_source_archived_public_keys' => \App\Services\RefundSourceSignatureVerifier::configuredArchivedKeys(
+        env('WATER_REFUND_SOURCE_ARCHIVED_PUBLIC_KEYS_JSON', '{}')),
     'active_held_release' => env('WATER_CANDIDATE_ACTIVE_HELD_RELEASE', false),
     'invoices' => env('WATER_CANDIDATE_INVOICES', false),
     // Fixed HTTPS endpoint on separately deployed source verifier; never a caller-supplied URL.
