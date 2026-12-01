@@ -18,13 +18,14 @@ final class FinancialDatabasePreflight extends Command
         {--append-only : Verify that the runtime cannot mutate append-only financial evidence}
         {--guards : Verify database protection directly or through the configured read-only metadata routine}
         {--raw-write-surface : Fail if the observed runtime retains any direct DML grants}
-        {--financial-write-surface : Verify zero direct financial DML; allow only reviewed activity columns}';
+        {--financial-write-surface : Verify zero direct financial DML; allow only reviewed activity columns}
+        {--runtime-readiness : Verify required routine grants and trusted wall clock on the actual runtime connection}';
     protected $description = 'Read-only prospective financial database deployment checks';
 
     public function handle(FinancialWriterCoverageDiagnostic $coverage): int
     {
-        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface'), $this->option('financial-write-surface')])) !== 1) {
-            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority, --append-only, --raw-write-surface or --financial-write-surface.');
+        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface'), $this->option('financial-write-surface'), $this->option('runtime-readiness')])) !== 1) {
+            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority, --append-only, --raw-write-surface, --financial-write-surface or --runtime-readiness.');
             return self::FAILURE;
         }
         try {
@@ -45,13 +46,34 @@ final class FinancialDatabasePreflight extends Command
                 $this->info('Independent read-only grants accepted. Process and request routing isolation are not certified.');
                 return self::SUCCESS;
             }
-            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control') || $this->option('authority') || $this->option('raw-write-surface') || $this->option('financial-write-surface')) {
+            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control') || $this->option('authority') || $this->option('raw-write-surface') || $this->option('financial-write-surface') || $this->option('runtime-readiness')) {
                 $report = $coverage->inspectConnectionPrivileges();
                 if ($report['observed_role'] !== 'runtime') {
                     $this->error('runtime_identity_unverified');
                     return self::FAILURE;
                 }
                 $result = $report['runtime'];
+            }
+            if ($this->option('runtime-readiness')) {
+                $surface=FinancialPostingSurface::classify($result['direct_dml_surface']??[]);
+                if (($result['accepted']??false)!==true || !$surface['no_direct_financial_dml']) {
+                    $this->error('runtime_financial_surface_unverified');
+                    return self::FAILURE;
+                }
+                $routines=$result['required_routines']??[];
+                if (($routines['complete']??false)!==true) {
+                    foreach ($routines['missing']??[] as $name) $this->error('missing_runtime_execute:'.$name);
+                    $this->error('runtime_required_routines_incomplete');
+                    return self::FAILURE;
+                }
+                if (!app(\App\Services\RuntimeDatabasePrivileges::class)->trustedClock()) {
+                    $this->error('runtime_trusted_clock_unverified');
+                    return self::FAILURE;
+                }
+                $this->info('Required runtime routine grants: '.$routines['present'].'/'.$routines['expected']);
+                $this->info('Trusted UTC wall clock accepted.');
+                $this->line('Actual workflow execution and closure are not certified.');
+                return self::SUCCESS;
             }
             if ($this->option('financial-write-surface')) {
                 $surface = FinancialPostingSurface::classify($result['direct_dml_surface'] ?? []);

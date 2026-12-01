@@ -102,18 +102,18 @@ final class FinancialWriterCoverageDiagnostic
             'runtime_posting_manifest_accepted' => ($grantReport['posting_manifest_accepted'] ?? false) === true,
             'runtime_posting_manifest_issues' => $grantReport['posting_manifest_issues'] ?? ['runtime_manifest_unobserved'],
             'runtime_direct_dml_surface' => $surface,
+            'runtime_required_routine_grants' => $grantReport['required_routines'] ?? ['complete'=>false],
             // Absence of direct financial DML is not proof of exclusive
             // routine execution or that every supported workflow can complete.
             'known_operational_gaps' => [
                 'held_cash_release' => [
-                    'status' => 'restricted_writer_not_implemented',
+                    'status' => 'target_restricted_execution_unverified',
                     'services' => ['HeldCashReleaseProposalService', 'HeldCashShadowReinstatement'],
-                    'direct_write_tables' => ['held_cash_release_proposals', 'held_cash_release_withdrawals',
-                        'held_cash_release_journal', 'held_cash_active_releases', 'held_cash_shadow_reinstatements', 'audit_events'],
+                    'requires' => ['independent_verifier_transport', 'restricted_release_and_reinstatement_execution'],
                     'blocks' => ['active_held_release', 'completed_cash_refund'],
                 ],
                 'signed_cash_refund' => [
-                    'status' => 'successful_restricted_end_to_end_execution_unverified',
+                    'status' => 'target_restricted_execution_unverified',
                     'requires' => ['active_held_release', 'independent_verifier_transport', 'signed_source_and_batch_success'],
                 ],
             ],

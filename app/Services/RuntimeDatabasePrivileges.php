@@ -9,6 +9,59 @@ use Illuminate\Support\Facades\DB;
 /** Conservative grant allowlist, not a proof that raw DML is authorized. */
 final class RuntimeDatabasePrivileges
 {
+    private const REQUIRED_ROUTINES = [
+        'financial_issue_receipt_document',
+        'financial_transition_receipt',
+        'financial_void_receipt_atomic',
+        'financial_issue_invoice_document',
+        'financial_transition_invoice',
+        'financial_cancel_invoice_atomic',
+        'financial_record_observation',
+        'financial_record_receipt_correction',
+        'financial_transition_cash_session',
+        'financial_record_treasury_custody',
+        'financial_record_cash_control',
+        'financial_record_held_cash',
+        'financial_record_collection_evidence',
+        'financial_create_subscriber',
+        'financial_read_trigger_metadata',
+    ];
+
+    /** Separate completeness from the maximum grant allowlist. Missing
+     * procedures block deployment, even though they do not expand privileges. */
+    public function requiredRoutineGrants(string $database,array $grants): array
+    {
+        $observed=[];
+        $prefix='GRANT EXECUTE ON PROCEDURE '.chr(96).$database.chr(96).'.'.chr(96);
+        foreach ($grants as $grant) {
+            if (!is_string($grant) || !str_starts_with(trim($grant),$prefix)) continue;
+            $suffix=substr(trim($grant),strlen($prefix));
+            $end=strpos($suffix,chr(96).' TO ');
+            if ($end!==false) $observed[]=substr($suffix,0,$end);
+        }
+        $missing=array_values(array_diff(self::REQUIRED_ROUTINES,$observed));
+        return ['expected'=>count(self::REQUIRED_ROUTINES),'present'=>count(self::REQUIRED_ROUTINES)-count($missing),
+            'missing'=>$missing,'complete'=>$missing===[]];
+    }
+
+    /** Deployment-only session probe: never run inside a financial transaction.
+     * The caller uses a dedicated CLI process; reset the timestamp on exit. */
+    public function trustedClock(): bool
+    {
+        if (DB::getDriverName()!=='mysql' || DB::transactionLevel()!==0) return false;
+        $pdo=DB::connection()->getPdo();
+        if ($pdo->query('SELECT @@SESSION.time_zone')->fetchColumn()!=='+00:00') return false;
+        try {
+            $pdo->exec('SET SESSION timestamp = 946684800');
+            $clock=$pdo->query('SELECT NOW() AS simulated, SYSDATE() AS wall')->fetch(\PDO::FETCH_ASSOC);
+            if (!is_array($clock) || ($clock['simulated']??null)!=='2000-01-01 00:00:00') return false;
+            $wall=strtotime(($clock['wall']??'').' UTC');
+            return $wall!==false && abs(time()-$wall)<=60;
+        } finally {
+            $pdo->exec('SET SESSION timestamp = 0');
+        }
+    }
+
     public function inspect(): array
     {
         if (! in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
@@ -20,6 +73,7 @@ final class RuntimeDatabasePrivileges
         $database = $pdo->query('SELECT DATABASE()')->fetchColumn();
         $grants = $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(\PDO::FETCH_COLUMN);
         $result = $this->evaluate((string) $database, $grants, true);
+        $result['required_routines']=$this->requiredRoutineGrants((string)$database,$grants);
         // SHOW GRANTS alone is insufficient where server-mandatory roles
         // or session roles add effective rights to the runtime identity.
         $roles = $pdo->query('SELECT CURRENT_ROLE()')->fetchColumn();

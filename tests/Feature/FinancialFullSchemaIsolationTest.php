@@ -1097,9 +1097,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame('routine_and_entrypoint_exclusivity_unverified', $writerInventory['raw_sql_exclusivity_blocker']);
             $this->assertTrue($writerInventory['operation_write_surface']['no_direct_financial_dml']);
             $this->assertSame(0, $writerInventory['operation_write_surface']['financial_direct_rights']);
-            $this->assertSame('restricted_writer_not_implemented', $writerInventory['known_operational_gaps']['held_cash_release']['status']);
+            $this->assertSame('target_restricted_execution_unverified', $writerInventory['known_operational_gaps']['held_cash_release']['status']);
             $this->assertContains('completed_cash_refund', $writerInventory['known_operational_gaps']['held_cash_release']['blocks']);
-            $this->assertSame('successful_restricted_end_to_end_execution_unverified',
+            $this->assertSame('target_restricted_execution_unverified',
                 $writerInventory['known_operational_gaps']['signed_cash_refund']['status']);
             $this->assertSame([], $writerInventory['operation_write_surface']['unclassified']);
             $surface = $writerInventory['runtime_direct_dml_surface'];
@@ -1119,6 +1119,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ->expectsOutput('Reviewed activity-only rights: 2')
                 ->expectsOutput('Routine and entrypoint exclusivity are not certified.')
                 ->assertExitCode(0);
+            $this->assertTrue($writerInventory['runtime_required_routine_grants']['complete']);
+            $this->artisan('financial:database-preflight',['--runtime-readiness'=>true])
+                ->expectsOutput('Required runtime routine grants: 15/15')
+                ->expectsOutput('Trusted UTC wall clock accepted.')
+                ->assertExitCode(0);
+            $privileges=app(\App\Services\RuntimeDatabasePrivileges::class);
+            $routineGrants=DB::connection()->getPdo()->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(\PDO::FETCH_COLUMN);
+            $missingGrant=array_values(array_filter($routineGrants,fn($grant)=>!str_contains($grant,chr(96).'financial_transition_invoice'.chr(96))));
+            $missingRoutineReport=$privileges->requiredRoutineGrants(DB::getDatabaseName(),$missingGrant);
+            $this->assertFalse($missingRoutineReport['complete']);
+            $this->assertSame(['financial_transition_invoice'],$missingRoutineReport['missing']);
+            $this->assertSame(0,DB::transactionLevel());
             // Test the actual correction procedure, not merely the permit
             // primitive. A valid ticket cannot be applied to altered bytes,
             // and a subsequent source failure must roll back consumption.
