@@ -9,8 +9,8 @@ use Illuminate\Support\Facades\DB;
 /** Treasury effects derived from an already linked collection decision.
  * The existing PHP writer owns the outer transaction, subscriber posting,
  * required audits, allocation and registry verification. This procedure
- * removes direct document INSERT, not the need for independent authorization
- * of the entire parent operation. */
+ * removes direct document INSERT and requires an independently issued permit
+ * for each new treasury movement. The parent operation still owns all effects. */
 final class FinancialCollectionTreasuryRoutine
 {
     public const NAME = 'financial_append_collection_treasury';
@@ -88,8 +88,8 @@ final class FinancialCollectionTreasuryRoutine
                             AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection treasury destination invalid';
                     END IF;
-                    IF (p_permit IS NULL) <> (p_payload IS NULL) THEN
-                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Settlement permit binding missing';
+                    IF p_permit IS NULL OR p_payload IS NULL THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Settlement independent permit required';
                     END IF;
                     IF p_permit IS NOT NULL THEN
                         IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
@@ -309,7 +309,7 @@ final class FinancialCollectionTreasuryRoutine
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
         if ($context['effective_on'] !== $date) throw new \DomainException('collection_treasury_date_mismatch');
-        if (config('financial_candidate.signed_collection_settlements') === true && $authorization === null) {
+        if ($authorization === null) {
             throw new \DomainException('settlement_independent_permit_required');
         }
         $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
