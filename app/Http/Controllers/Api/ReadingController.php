@@ -253,10 +253,12 @@ class ReadingController extends ApiController
             'ids.*' => ['integer', 'distinct', 'exists:readings,id'],
             'notes' => ['nullable', 'string'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'invoice_permits' => ['sometimes', 'array'],
+            'invoice_permits.*' => ['required','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         if (app(\App\Services\ProspectiveInvoiceEntry::class)->enabled() || isset($data['operation_uuid'])) {
             $result = app(\App\Services\ProspectiveReadingBatchInvoices::class)->issue(
-                $request->user(), $data['ids'], $data['notes'] ?? null, $data['operation_uuid'] ?? null);
+                $request->user(), $data['ids'], $data['notes'] ?? null, $data['operation_uuid'] ?? null, $data['invoice_permits'] ?? []);
             return response()->json($result, $result['invoices_issued'] > 0 ? 201 : 422);
         }
         $readings = Reading::with('meter.subscriber')->whereIn('id', $data['ids'])->where('is_invoiced', false)->get();
