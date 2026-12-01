@@ -899,7 +899,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $use('front');
                 $this->postJson('/api/payments', $payload, $headers)->assertStatus(503);
                 $use('runtime');
-                $issueCashPermit = function (\App\Models\User $payer, array $requestData) use ($db, $use, $verifierSettings): array {
+                $issueCashPermit = function (\App\Models\User $payer, array $requestData) use ($db, $use, $verifierSettings,$actor,$issued,$device): array {
                     $settings = array_replace($verifierSettings, [
                         'database.financial_http_write_worker' => false,
                         'database.financial_close_worker' => false,
@@ -925,8 +925,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $requestData['notes'] ?? null, (bool) ($requestData['deferred_sync'] ?? false)];
                         $connection = app(\App\Services\RefundSourcePermitIssuer::class)->enter();
                         $document = DB::transaction(fn () => $issuer->locked(...[...$arguments, $connection]));
-                        return ['permit' => $issuer->prepare(...$arguments),
-                            'payload' => \App\Services\OrdinaryCashReceiptPermitIssuer::payload($document)];
+                        // The ordinary application actor has an existing
+                        // bearer token. Exercise the real isolated HTTP issuer
+                        // for this actor, without substituting a forged actor ID.
+                        if ((int)$payer->id===(int)$actor->id) {
+                            $authorityHeaders=['Authorization'=>'Bearer '.$issued->plainTextToken,'X-Device-Id'=>$device->device_uuid];
+                            $authorityRequest=['financial_request'=>['operation'=>'cash_receipt','arguments'=>[
+                                'subscriber_id'=>$arguments[1],'amount'=>$arguments[2],'uuid'=>$arguments[3],'day'=>$arguments[4],
+                                'session_id'=>$arguments[5],'invoice_id'=>$arguments[6],'meter_id'=>$arguments[7],
+                                'reference'=>$arguments[8],'reason'=>$arguments[9],'notes'=>$arguments[10],'deferred'=>$arguments[11],
+                            ]]];
+                            $endpoint='/api/financial-authority/reading-invoice';
+                            $this->postJson($endpoint,$authorityRequest,['Authorization'=>'Bearer 1|invalid'])->assertUnauthorized();
+                            $bad=$authorityRequest;
+                            $bad['financial_request']['arguments']['actor_id']=$payer->id;
+                            $this->postJson($endpoint,$bad,$authorityHeaders)->assertStatus(409);
+                            $reply=$this->postJson($endpoint,$authorityRequest,$authorityHeaders)->assertOk()
+                                ->assertJsonPath('operation','cash_receipt')->assertJsonPath('operation_uuid',$arguments[3])->json();
+                            $ticket=$reply['permit'];
+                        } else {
+                            $ticket=$issuer->prepare(...$arguments);
+                        }
+                        return ['permit'=>$ticket,'payload'=>\App\Services\OrdinaryCashReceiptPermitIssuer::payload($document)];
                     } finally {
                         $use('runtime');
                         $db->purge('full_refund_verifier');

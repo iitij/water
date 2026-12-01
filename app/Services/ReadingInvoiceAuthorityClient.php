@@ -30,7 +30,13 @@ final class ReadingInvoiceAuthorityClient
         return $this->requestPermit($actor,['subscriber'=>$document],'operation',SubscriberBirthPermitIssuer::OPERATION);
     }
 
-    private function requestPermit(User $actor,array $body,string $identityKey,string $uuid): string
+    public function financialOperation(User $actor,string $operation,array $arguments): string
+    {
+        return $this->requestPermit($actor,['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],
+            'operation_uuid',$arguments['uuid'],$operation);
+    }
+
+    private function requestPermit(User $actor,array $body,string $identityKey,string $uuid,?string $operation=null): string
     {
         if (DB::transactionLevel()!==0 || config('database.financial_http_write_worker')!==true
             || config('database.financial_refund_verifier_worker')===true) {
@@ -55,6 +61,7 @@ final class ReadingInvoiceAuthorityClient
             $response=$client->post($url,$body);
             $ticket=$response->json('permit');
             if ($response->status()!==200 || $response->json($identityKey)!==$uuid
+                || ($operation!==null && $response->json('operation')!==$operation)
                 || ! is_string($ticket) || ! preg_match('/\A[0-9a-f]{64}\z/',$ticket)) {
                 throw new DomainException('invoice_authority_response_invalid');
             }

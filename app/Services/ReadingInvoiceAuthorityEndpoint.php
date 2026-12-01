@@ -33,9 +33,10 @@ final class ReadingInvoiceAuthorityEndpoint
             abort(503,'Invoice authority identity not verified.');
         }
         $data=$request->validate([
-            'reading_id'=>['required_without_all:observation,subscriber','prohibits:observation,subscriber','integer','min:1'],
-            'observation'=>['required_without_all:reading_id,subscriber','prohibits:reading_id,subscriber','array:meter_id,reading_date,actual_reading_date,current_reading,submitted_period_start,submitted_period_end,sync_uuid,notes,image_path'],
-            'subscriber'=>['required_without_all:reading_id,observation','prohibits:reading_id,observation','array:square_id,name,phone,address,status,subscription_start_date'],
+            'reading_id'=>['required_without_all:observation,subscriber,financial_request','prohibits:observation,subscriber,financial_request','integer','min:1'],
+            'observation'=>['required_without_all:reading_id,subscriber,financial_request','prohibits:reading_id,subscriber,financial_request','array:meter_id,reading_date,actual_reading_date,current_reading,submitted_period_start,submitted_period_end,sync_uuid,notes,image_path'],
+            'subscriber'=>['required_without_all:reading_id,observation,financial_request','prohibits:reading_id,observation,financial_request','array:square_id,name,phone,address,status,subscription_start_date'],
+            'financial_request'=>['required_without_all:reading_id,observation,subscriber','prohibits:reading_id,observation,subscriber','array:operation,arguments'],
         ]);
         $bearer=$request->bearerToken();
         abort_unless(is_string($bearer) && strlen($bearer)<=512 && str_contains($bearer,'|'),401);
@@ -61,6 +62,9 @@ final class ReadingInvoiceAuthorityEndpoint
                 if (is_string($device) && $device!=='') {
                     $row=Device::query()->where('device_uuid',substr($device,0,80))->lockForUpdate()->first();
                     abort_if($row && ($row->isRevoked() || (int) $row->user_id!==(int) $actor->id),401);
+                }
+                if (isset($data['financial_request'])) {
+                    return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
                 }
                 if (isset($data['subscriber'])) {
                     $doc=app(SubscriberBirthPermitIssuer::class)->locked($actor,$data['subscriber'],$connection);
@@ -97,5 +101,55 @@ final class ReadingInvoiceAuthorityEndpoint
             abort(409,'Reading invoice authorization rejected.');
         }
         return response()->json($result,200,['Cache-Control'=>'no-store','Pragma'=>'no-cache']);
+    }
+
+    /** Fixed typed dispatch, not arbitrary method invocation. Each issuer
+     * re-derives locked source facts and permissions on the isolated account. */
+    private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
+    {
+        $input=\Illuminate\Support\Facades\Validator::make($input,[
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund'],
+            'arguments'=>['required','array'],
+        ])->validate();
+        $operation=$input['operation'];
+        $id=['required','integer','min:1'];
+        $optionalId=['nullable','integer','min:1'];
+        $uuid=['required','string','regex:/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/'];
+        $reason=['required','string','min:10','max:1000'];
+        $evidence=['required','string','min:10','max:2000'];
+        $date=['required','date_format:Y-m-d'];
+        $rules=match($operation) {
+            'cash_receipt'=>['subscriber_id'=>$id,'amount'=>['required','string','regex:/\A\d{1,10}(?:\.\d{1,2})?\z/'],
+                'uuid'=>$uuid,'day'=>$date,'session_id'=>$optionalId,'invoice_id'=>$optionalId,'meter_id'=>$optionalId,
+                'reference'=>['nullable','string','max:150'],'reason'=>['nullable','string','max:1000'],
+                'notes'=>['nullable','string','max:2000'],'deferred'=>['required','boolean']],
+            'receipt_void'=>['id'=>$id,'uuid'=>$uuid,'reason'=>$reason,'notes'=>['nullable','string','max:1000'],'request_id'=>$optionalId],
+            'invoice_cancel'=>['id'=>$id,'uuid'=>$uuid,'reason'=>$reason],
+            'receipt_transfer'=>['id'=>$id,'destination'=>$id,'uuid'=>$uuid,'reason'=>$reason,'evidence'=>$evidence],
+            'cash_refund','bank_refund'=>['id'=>$id,'account'=>$id,'minor'=>['required','integer','min:1','max:999999999999'],
+                'reference'=>['required','string','min:3','max:150'],'day'=>$date,'uuid'=>$uuid,'reason'=>$reason,'evidence'=>$evidence],
+        };
+        $args=$input['arguments'];
+        if (array_diff(array_keys($args),array_keys($rules))!==[]) {
+            throw new DomainException('financial_authority_arguments_invalid');
+        }
+        $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
+        $nullableId=static fn(string $key): ?int => isset($a[$key])?(int)$a[$key]:null;
+        [$class,$arguments]=match($operation) {
+            'cash_receipt'=>[OrdinaryCashReceiptPermitIssuer::class,[(int)$a['subscriber_id'],$a['amount'],$a['uuid'],$a['day'],
+                $nullableId('session_id'),$nullableId('invoice_id'),$nullableId('meter_id'),$a['reference']??null,$a['reason']??null,$a['notes']??null,(bool)$a['deferred']]],
+            'receipt_void'=>[ReceiptVoidPermitIssuer::class,[(int)$a['id'],$a['uuid'],$a['reason'],$a['notes']??null,$nullableId('request_id')]],
+            'invoice_cancel'=>[InvoiceCancellationPermitIssuer::class,[(int)$a['id'],$a['uuid'],$a['reason']]],
+            'receipt_transfer'=>[ReceiptTransferPermitIssuer::class,[(int)$a['id'],(int)$a['destination'],$a['uuid'],$a['reason'],$a['evidence']]],
+            'cash_refund','bank_refund'=>[$operation==='cash_refund'?CashRefundPermitIssuer::class:BankRefundPermitIssuer::class,
+                [(int)$a['id'],(int)$a['account'],(int)$a['minor'],$a['reference'],$a['day'],$a['uuid'],$a['reason'],$a['evidence']]],
+        };
+        $document=app($class)->locked($actor,...[...$arguments,$connection]);
+        if ($document['operation']!==$operation || $document['actor_id']!==(int)$actor->id
+            || ($document['operation_uuid']??$document['source_uuid']??null)!==$a['uuid']) {
+            throw new DomainException('financial_authority_document_mismatch');
+        }
+        $ticket=$issuer->issueLocked($connection,$document['actor_id'],$document['period_id'],$class::payload($document),$operation);
+        return ['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$a['uuid']];
     }
 }

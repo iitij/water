@@ -48,6 +48,24 @@ final class ProspectiveCashReceiptEntry
         }
         $minor = FinancialAmount::validated($data['amount']);
         try {
+            $permit=$data['cash_permit']??null;
+            $uuid=strtolower($data['sync_uuid']);
+            // The external verifier must run before acquiring financial locks.
+            // An already persisted receipt remains eligible for ordinary replay.
+            if ($permit===null && config('database.financial_http_write_worker')===true
+                && is_string(config('financial_candidate.reading_invoice_authority_url'))
+                && config('financial_candidate.reading_invoice_authority_url')!==''
+                && !Payment::withTrashed()->where('sync_uuid',$uuid)->exists()) {
+                $permit=app(ReadingInvoiceAuthorityClient::class)->financialOperation($actor,'cash_receipt',[
+                    'subscriber_id'=>(int)$subscriber->id,'amount'=>$minor->decimal(),'uuid'=>$uuid,
+                    'day'=>$date??now('Asia/Aden')->toDateString(),
+                    'session_id'=>isset($data['cash_session_id'])?(int)$data['cash_session_id']:null,
+                    'invoice_id'=>$invoiceId??(isset($data['invoice_id'])?(int)$data['invoice_id']:null),
+                    'meter_id'=>isset($data['meter_id'])?(int)$data['meter_id']:null,
+                    'reference'=>$data['reference_number']??null,'reason'=>$data['reason']??null,
+                    'notes'=>$data['notes']??null,'deferred'=>(bool)($data['deferred_sync']??false),
+                ]);
+            }
             return app(GatedCashReceiptWriter::class)->collect(
                 $actor, (int) $subscriber->id, $minor->decimal(), strtolower($data['sync_uuid']),
                 now()->toDateTimeImmutable(),
@@ -55,7 +73,7 @@ final class ProspectiveCashReceiptEntry
                 $invoiceId ?? (isset($data['invoice_id']) ? (int) $data['invoice_id'] : null),
                 isset($data['meter_id']) ? (int) $data['meter_id'] : null,
                 $data['reference_number'] ?? null, $data['reason'] ?? null, $data['notes'] ?? null,
-                $date, (bool) ($data['deferred_sync'] ?? false), $data['cash_permit'] ?? null,
+                $date, (bool) ($data['deferred_sync'] ?? false), $permit,
             )['payment'];
         } catch (DomainException $error) {
             throw new ConflictHttpException('تعذر ترحيل سند القبض: '.$error->getMessage(), $error);
