@@ -837,10 +837,10 @@ final class FinancialReceiptCorrectionRoutine
                                 AND opening_on<=p_day FOR UPDATE;
                             IF NOT COALESCE(BINARY refund_channel=BINARY 'bank',0)
                                 OR NOT EXISTS (SELECT 1 FROM financial_posting_events e
-                                    JOIN financial_posting_operations o ON o.operation_uuid=e.operation_uuid AND o.scope_key='water'
+                                    JOIN financial_posting_operations o ON BINARY o.operation_uuid=BINARY e.operation_uuid AND o.scope_key='water'
                                     WHERE e.scope_key='water' AND e.source_type='treasury_opening' AND e.leg='opening'
                                     AND BINARY e.source_id=BINARY CAST(p_destination AS CHAR) FOR UPDATE)
-                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE operation_uuid=refund_uuid FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY refund_uuid FOR UPDATE)
                                 OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference=BINARY p_reference FOR UPDATE)
                                 OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference=BINARY p_reference FOR UPDATE)
                                 OR EXISTS (SELECT 1 FROM audit_events WHERE event='financial.completed_cash_refund_requested'
@@ -848,10 +848,10 @@ final class FinancialReceiptCorrectionRoutine
                                         BINARY JSON_UNQUOTE(JSON_EXTRACT(`after`,'$.reference'))=BINARY p_reference) FOR UPDATE)
                                 OR EXISTS (SELECT 1 FROM payment_refunds r WHERE r.payment_id=p_payment AND NOT EXISTS (
                                     SELECT 1 FROM transactions t JOIN financial_posting_events e ON e.source_type='ledger_transaction'
-                                        AND e.leg='subscriber' AND e.scope_key='water' AND e.source_id=CAST(t.id AS CHAR)
+                                        AND e.leg='subscriber' AND e.scope_key='water' AND BINARY e.source_id=BINARY CAST(t.id AS CHAR)
                                     JOIN treasury_postings b ON b.payment_refund_id=r.id AND b.kind='payment_refund'
                                     JOIN financial_posting_events f ON f.source_type='treasury_posting' AND f.leg='treasury'
-                                        AND f.scope_key='water' AND f.source_id=CAST(b.id AS CHAR) AND f.operation_uuid=e.operation_uuid
+                                        AND f.scope_key='water' AND BINARY f.source_id=BINARY CAST(b.id AS CHAR) AND BINARY f.operation_uuid=BINARY e.operation_uuid
                                     WHERE t.reference_id=r.id AND HEX(t.reference_type)='__REFUND_TYPE__' AND t.type='payment_refund'
                                         AND t.deleted_at IS NULL AND t.subscriber_id=r.subscriber_id AND t.amount=-r.amount
                                         AND b.amount_minor=-r.amount*100 AND e.amount_minor=b.amount_minor AND f.amount_minor=b.amount_minor) FOR UPDATE) THEN

@@ -136,3 +136,8 @@ The next candidate makes receipt account transfer a single savepoint in the exis
 ## Transfer permit acceptance and atomic bank refund (2026-12-01)
 
 e546c1f03faa0edfb842685fc7be4ab0ac232059 passed all three workflows (46587872790, 46587872734, 46587872838). The new candidate moves ordinary bank refunds into one SQL savepoint with source document, ledger reversal of credit, canonical allocation, invoice status, subscriber balance, treasury posting, audit and two-leg registry. Old document-only calls and separate bank refund ledger/treasury calls are rejected. Existing cash refund / independently evidenced completed-cash refund paths remain unchanged because the held-reserve and incident rules must not be bypassed. Independent bank refund authority and cash refund atomic exclusivity remain open; CI pending; no production activation.
+
+
+### Bank refund CI correction
+
+714e0d5ebb000ffd605df17483ad48bc6773072a: integration (46589660465, both engines) and review isolation (46589660485) passed. Full schema (46589660464) reached 1943 assertions before MySQL 1267 (utf8mb4_unicode_ci vs utf8mb4_0900_ai_ci) on the new bank refund procedure. Use binary comparisons for operation UUID joins, UUID parameter and event source IDs in this branch; preserve exact identity, no changes to accounting logic or existing tests. Acceptance pending at corrected revision.
