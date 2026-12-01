@@ -2045,7 +2045,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', 7);
             $this->assertSame(0, DB::transactionLevel());
             $sessions = app(\App\Services\CashSessionService::class);
-            $issueIndependentPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string {
+            $issueIndependentPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string|array {
                 $settings=array_replace($verifierSettings,[
                     'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
                     'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
