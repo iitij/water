@@ -25,6 +25,7 @@ final class GatedRefundWriter
     private ?array $mutationIdentity = null;
     private ?int $completedCashReviewer = null;
     private ?array $batchCompletion = null;
+    private ?string $batchPermit = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -101,6 +102,7 @@ final class GatedRefundWriter
                 }
                 $this->need($this->batchCompletion === null, 'completed_refund_batch_conflict');
                 $this->batchCompletion = [$plan, (int) $reviewer->id, $confirmation];
+                $this->batchPermit = $permit;
                 try {
                     foreach ($plan['items'] as $item) {
                         if ($attestationIds !== null && $item['classification'] !== 'posting_required') continue;
@@ -117,6 +119,7 @@ final class GatedRefundWriter
                         'current_active_release_liquidity' => app(ActiveHeldCashRelease::class)->currentLiquidity($accountId)];
                 } finally {
                     $this->batchCompletion = null;
+                    $this->batchPermit = null;
                 }
             });
     }
@@ -300,6 +303,25 @@ final class GatedRefundWriter
     {
         return $this->completedCashReviewer !== null && $this->completedCashReviewer !== $actorId
             && $refund->method === 'treasury_cash' && $this->allowsPosting($refund, $accountId, $actorId);
+    }
+
+    /** Only the exact signed group currently being posted may create a split incident source. */
+    public function signedIncidentEnvelope(PaymentRefund $refund, int $accountId, string $uuid): string
+    {
+        $this->need($this->allowsCompletedCashPosting($refund,$accountId,(int)$refund->recorded_by)
+            && $this->batchCompletion!==null && is_string($this->batchPermit)
+            && preg_match('/\A[0-9a-f]{64}\z/',$this->batchPermit)===1,
+            'completed_refund_independent_verification_required');
+        [$plan,$reviewer,$confirmation]=$this->batchCompletion;
+        $item=collect($plan['items'])->firstWhere('operation_uuid',$uuid);
+        $this->need(isset($plan['source_binding']) && $item!==null && $item['classification']==='posting_required'
+            && $plan['account_id']===$accountId && $item['claimed_minor']===\App\Support\FinancialAmount::parse($refund->amount)->minor,
+            'completed_refund_batch_conflict');
+        $ids=[];
+        foreach ($plan['items'] as $member) $ids[$member['operation_uuid']]=$member['proposal_id'];
+        $payload=FinancialReceiptCorrectionRoutine::signedBatchPayload($accountId,$plan['count_id'],
+            $ids,$plan['source_binding'],$confirmation,$refund->disbursed_on->toDateString());
+        return json_encode(['permit'=>$this->batchPermit,'payload'=>$payload,'uuid'=>$uuid,'reason'=>$refund->reason],JSON_THROW_ON_ERROR);
     }
 
     private function completedProof(PaymentRefund $refund, int $postingId, int $accountId, string $uuid, string $confirmation): array

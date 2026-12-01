@@ -88,6 +88,13 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE cash_margins JSON;
                 DECLARE cash_watermark JSON;
                 DECLARE refund_operation VARCHAR(32);
+                DECLARE incident_binding JSON DEFAULT NULL;
+                DECLARE incident_member JSON DEFAULT NULL;
+                DECLARE incident_index INT DEFAULT 0;
+                DECLARE incident_reviewer BIGINT UNSIGNED;
+                DECLARE incident_account BIGINT UNSIGNED;
+                DECLARE incident_proposal BIGINT UNSIGNED;
+                DECLARE incident_attestation BIGINT UNSIGNED;
                 DECLARE refund_uuid VARCHAR(36);
                 DECLARE refund_posting BIGINT UNSIGNED;
                 DECLARE refund_channel VARCHAR(16);
@@ -188,6 +195,48 @@ final class FinancialReceiptCorrectionRoutine
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(refund_audit,'$.reason'));
                         IF NOT COALESCE(REGEXP_LIKE(refund_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund independent permit mismatch';
+                        END IF;
+                    END IF;
+                    IF BINARY p_kind=BINARY 'refund' AND BINARY p_method=BINARY 'treasury_cash' AND p_destination IS NULL THEN
+                        IF NOT COALESCE(JSON_VALID(p_reason),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Ordinary cash refund requires atomic operation';
+                        END IF;
+                        SET source_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.permit'));
+                        SET source_payload=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.payload'));
+                        SET refund_uuid=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.uuid'));
+                        IF NOT COALESCE(JSON_LENGTH(p_reason)=4 AND REGEXP_LIKE(source_ticket,'^[0-9a-f]{64}$','c')
+                            AND JSON_VALID(source_payload) AND REGEXP_LIKE(refund_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Signed incident posting permit required';
+                        END IF;
+                        SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.reason'));
+                        IF NOT COALESCE(JSON_TYPE(source_payload)='ARRAY' AND JSON_LENGTH(source_payload)=5
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[2]'))=BINARY CAST(p_day AS CHAR)
+                            AND JSON_VALID(JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[3]'))),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Signed incident posting permit required';
+                        END IF;
+                        SET incident_binding=JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[3]'));
+                        SET incident_binding=JSON_UNQUOTE(JSON_EXTRACT(incident_binding,'$.binding'));
+                        SET incident_reviewer=JSON_EXTRACT(incident_binding,'$.reviewer_id');
+                        SET incident_account=JSON_EXTRACT(incident_binding,'$.account_id');
+                        IF NOT COALESCE(JSON_TYPE(JSON_EXTRACT(incident_binding,'$.sources'))='ARRAY'
+                            AND JSON_LENGTH(JSON_EXTRACT(incident_binding,'$.sources')) BETWEEN 1 AND 50
+                            AND incident_account=JSON_EXTRACT(source_payload,'$[0]')
+                            AND JSON_EXTRACT(incident_binding,'$.count_id')=JSON_EXTRACT(source_payload,'$[1]')
+                            AND incident_reviewer<>p_actor,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Signed incident posting permit required';
+                        END IF;
+                        WHILE incident_index<JSON_LENGTH(JSON_EXTRACT(incident_binding,'$.sources')) DO
+                            SET incident_member=JSON_EXTRACT(incident_binding,CONCAT('$.sources[',incident_index,']'));
+                            IF BINARY JSON_UNQUOTE(JSON_EXTRACT(incident_member,'$.operation_uuid'))=BINARY refund_uuid
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(incident_member,'$.classification'))=BINARY 'posting_required'
+                                AND JSON_EXTRACT(incident_member,'$.claimed_minor')=p_minor THEN
+                                SET incident_proposal=JSON_EXTRACT(incident_member,'$.proposal_id');
+                                SET incident_attestation=JSON_EXTRACT(incident_member,'$.attestation_id');
+                            END IF;
+                            SET incident_index=incident_index+1;
+                        END WHILE;
+                        IF incident_proposal IS NULL OR incident_attestation IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Signed incident posting member invalid';
                         END IF;
                     END IF;
                     IF BINARY p_kind=BINARY 'transfer' THEN
@@ -976,12 +1025,36 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT doc_value AS atomic_refund_id,transfer_revision_from AS allocation_revision;
                             LEAVE main;
                         END IF;
+                        IF NOT EXISTS (SELECT 1 FROM financial_operation_permits k
+                            JOIN financial_scopes s ON s.scope_key='water' AND s.fence_epoch=k.fence_epoch
+                            JOIN financial_periods f ON f.id=k.period_id AND f.version=k.period_version
+                            WHERE BINARY k.ticket_hash=BINARY SHA2(source_ticket,256)
+                            AND k.operation_type='refund_batch_approval' AND k.actor_id=incident_reviewer
+                            AND k.period_id=p_period AND BINARY k.payload_hash=BINARY SHA2(source_payload,256)
+                            AND k.consumed_at IS NULL AND k.expires_at>=UTC_TIMESTAMP(6) FOR UPDATE)
+                            OR NOT EXISTS (SELECT 1 FROM audit_events z
+                                JOIN audit_events t ON t.id=incident_attestation AND t.event='financial.completed_cash_refund_source_attested'
+                                    AND JSON_EXTRACT(t.`after`,'$.proposal_id')=z.id
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.`after`,'$.operation_uuid'))=BINARY refund_uuid
+                                JOIN audit_events q ON q.id=JSON_EXTRACT(z.`after`,'$.request_id')
+                                    AND q.event='financial.completed_cash_refund_requested' AND BINARY q.entity_id=BINARY refund_uuid
+                                WHERE z.id=incident_proposal
+                                AND z.event IN ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_revised')
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(z.`after`,'$.classification'))=BINARY 'posting_required'
+                                AND JSON_EXTRACT(q.`after`,'$.account_id')=incident_account
+                                AND q.actor_user_id=p_actor AND JSON_EXTRACT(q.`after`,'$.payment_id')=p_payment
+                                AND JSON_EXTRACT(t.`after`,'$.trusted_signature_verified')=JSON_EXTRACT('true','$')
+                                AND NOT EXISTS (SELECT 1 FROM audit_events h WHERE h.event IN
+                                    ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_revised')
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(h.`after`,'$.operation_uuid'))=BINARY refund_uuid AND h.id>z.id) FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Signed incident posting permit invalid';
+                        END IF;
                         -- The legacy split source is only for an explicitly recorded
                         -- completed-cash incident. Ordinary cash needs the atomic permit.
                         IF NOT EXISTS (SELECT 1 FROM audit_events q
                             WHERE q.event='financial.completed_cash_refund_requested'
                             AND q.entity_type='completed_cash_refund_request' AND q.source='internal'
-                            AND q.actor_user_id=p_actor
+                            AND q.actor_user_id=p_actor AND BINARY q.entity_id=BINARY refund_uuid
                             AND JSON_EXTRACT(q.`after`,'$.payment_id')=p_payment
                             AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount')) AS DECIMAL(12,2))*100=p_minor
                             AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference'))=BINARY p_reference
@@ -1344,7 +1417,7 @@ final class FinancialReceiptCorrectionRoutine
                 $context['period_id'],'refund',$expected->payment_id,$expected->recorded_by,null,
                 \App\Support\FinancialAmount::parse($expected->amount)->minor,
                 $expected->disbursement_reference,$expected->method,$expected->disbursed_on->toDateString(),
-                $expected->reason,$expected->evidence,now()->utc()->format('Y-m-d H:i:s'),
+                $writer->signedIncidentEnvelope($expected,(int)$accountId,(string)$uuid),$expected->evidence,now()->utc()->format('Y-m-d H:i:s'),
             ]);
             do {
                 if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {

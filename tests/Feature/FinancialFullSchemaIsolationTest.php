@@ -4005,6 +4005,26 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertStringContainsString('Ordinary cash refund requires atomic operation',$error->getMessage());
                 }
                 $this->assertSame($cashSourceState,$bankRefundState());
+                // A claimed incident cannot bypass ordinary cash authority.
+                // A syntactically valid member and batch are not a signed permit.
+                $incidentUuid=$cashPayload['operation_uuid'];
+                $incidentBinding=['reviewer_id'=>(int)$actor->id,'account_id'=>(int)$fromId,
+                    'count_id'=>900000004,'sources'=>[['operation_uuid'=>$incidentUuid,
+                        'classification'=>'posting_required','claimed_minor'=>5,'proposal_id'=>900000005,'attestation_id'=>900000006]]];
+                $incidentPayload=\App\Services\FinancialReceiptCorrectionRoutine::signedBatchPayload(
+                    (int)$fromId,900000004,[$incidentUuid=>900000005],$incidentBinding,
+                    'Synthetic forged batch member confirmation',$cashPayload['disbursed_on']);
+                $incidentArgs=$cashArgs;
+                $incidentArgs[9]=json_encode(['permit'=>str_repeat('a',64),'payload'=>$incidentPayload,
+                    'uuid'=>$incidentUuid,'reason'=>$cashPayload['reason']],JSON_THROW_ON_ERROR);
+                try {
+                    DB::transaction(fn()=>DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',$incidentArgs));
+                    $this->fail('Unsigned incident posting accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertStringContainsString('Signed incident posting permit invalid',$error->getMessage());
+                }
+                $this->assertSame($cashSourceState,$bankRefundState());
                 try {
                     $db->setDefaultConnection('full_refund_verifier');
                     config($settings);
