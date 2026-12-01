@@ -124,7 +124,42 @@ final class FinancialReceiptDocumentRoutine
                     -- Noncash receipts must already have independent authority.
                     -- Cash late reviews require a distinct signed operation for
                     -- either new cash movement or already-counted allocation.
-                    IF (BINARY p_mode = BINARY 'claim'
+                    IF BINARY p_mode=BINARY 'cash' AND (p_permit IS NOT NULL OR p_payload IS NOT NULL) THEN
+                        IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
+                            AND BINARY LEFT(p_payload,CHAR_LENGTH(CONCAT('water.cash-receipt.v1',CHAR(10))))
+                                =BINARY CONCAT('water.cash-receipt.v1',CHAR(10)),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash receipt independent permit mismatch';
+                        END IF;
+                        SET signed_statement=SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.cash-receipt.v1',CHAR(10)))+1);
+                        IF NOT COALESCE(JSON_VALID(signed_statement),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash receipt independent permit mismatch';
+                        END IF;
+                        SET signed_document=CAST(signed_statement AS JSON);
+                        IF NOT COALESCE(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='cash_receipt'
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.scope'))='water'
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.currency'))='YER'
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id'))=CAST(p_payer AS CHAR)
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.subscriber_id'))=CAST(p_subscriber AS CHAR)
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.amount_minor'))=CAST(p_minor AS CHAR)
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.source_uuid'))=BINARY p_uuid
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.effective_on'))=CAST(p_date AS CHAR)
+                            AND p_date=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR))
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.period_id'))=CAST(p_period AS CHAR)
+                            AND JSON_CONTAINS(signed_document,JSON_OBJECT('cash_session_id',p_session,'invoice_id',p_invoice,
+                                'meter_id',p_meter,'reference',p_reference,'reason',p_reason,'notes',p_notes))
+                            AND EXISTS (SELECT 1 FROM financial_operation_permits t
+                                JOIN financial_scopes s ON s.scope_key='water'
+                                JOIN financial_periods p ON p.id=t.period_id AND p.scope_key=s.scope_key
+                                WHERE t.ticket_hash=SHA2(p_permit,256) AND t.operation_type='cash_receipt'
+                                AND t.actor_id=p_payer AND t.period_id=p_period
+                                AND t.payload_hash=SHA2(p_payload,256) AND t.consumed_at IS NULL
+                                AND t.settlement_receipt_id IS NULL AND t.expires_at>=UTC_TIMESTAMP(6)
+                                AND t.fence_epoch=s.fence_epoch AND t.period_version=p.version
+                                AND CAST(t.fence_epoch AS CHAR)=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.fence_epoch'))
+                                AND CAST(t.period_version AS CHAR)=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.period_version')) FOR UPDATE),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash receipt independent permit mismatch';
+                        END IF;
+                    ELSEIF (BINARY p_mode = BINARY 'claim'
                         OR BINARY p_mode = BINARY 'late'
                         OR p_permit IS NOT NULL OR p_payload IS NOT NULL) THEN
                         IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
@@ -180,7 +215,16 @@ final class FinancialReceiptDocumentRoutine
                     VALUES (p_subscriber, p_meter, p_invoice, p_payer, p_session, p_number,
                         p_minor / 100.00, p_date, p_method, p_reference, p_notes, p_reason, p_uuid, p_recorded, p_recorded);
                     SET receipt_id = LAST_INSERT_ID();
-                    IF signed_document IS NOT NULL THEN
+                    IF signed_document IS NOT NULL AND BINARY p_mode=BINARY 'cash' THEN
+                        UPDATE financial_operation_permits
+                            SET settlement_receipt_id=receipt_id, settlement_kind='cash_receipt'
+                            WHERE ticket_hash=SHA2(p_permit,256) AND operation_type='cash_receipt'
+                                AND payload_hash=SHA2(p_payload,256) AND consumed_at IS NULL AND settlement_receipt_id IS NULL;
+                        IF ROW_COUNT()<>1 THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash receipt permit binding failed';
+                        END IF;
+                        CALL financial_consume_operation_permit(p_permit,'cash_receipt',p_payer,p_period,SHA2(p_payload,256));
+                    ELSEIF signed_document IS NOT NULL THEN
                         UPDATE financial_operation_permits
                             SET settlement_receipt_id=receipt_id,
                                 settlement_kind=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation')),
