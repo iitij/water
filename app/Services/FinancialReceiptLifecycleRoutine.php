@@ -327,7 +327,7 @@ final class FinancialReceiptLifecycleRoutine
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void approval request mismatch';
                     END IF;
                     SELECT COALESCE(MAX(id),0) INTO prior_audit FROM audit_events;
-                    CALL financial_append_source_ledger('payment_reversal',p_id,CONCAT('عكس الحركة المالية رقم ',original_entry),p_stamp,p_period);
+                    CALL financial_apply_source_ledger('payment_reversal',p_id,CONCAT('عكس الحركة المالية رقم ',original_entry),p_stamp,p_period);
                     CALL financial_apply_receipt_lifecycle(p_period,p_id,'void',p_actor,p_reason,NULL,p_via,p_stamp,p_stamp);
                     IF p_via='approval' THEN
                         CALL financial_apply_receipt_lifecycle(p_period,p_id,'approve',p_actor,NULL,p_notes,NULL,p_stamp,p_stamp);
