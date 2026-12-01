@@ -994,6 +994,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $deny('INSERT INTO audit_events (event,occurred_at) VALUES (\'qa.general_activity\',CURRENT_TIMESTAMP)');
             $this->artisan('financial:database-preflight', ['--raw-write-surface' => true])
                 ->expectsOutput('posting_identity_retains_direct_dml')->assertExitCode(1);
+            $this->artisan('financial:database-preflight', ['--financial-write-surface' => true])
+                ->expectsOutput('No direct financial DML grants observed.')
+                ->expectsOutput('Reviewed activity-only rights: 2')
+                ->expectsOutput('Routine and entrypoint exclusivity are not certified.')
+                ->assertExitCode(0);
             // Test the actual correction procedure, not merely the permit
             // primitive. A valid ticket cannot be applied to altered bytes,
             // and a subsequent source failure must roll back consumption.
