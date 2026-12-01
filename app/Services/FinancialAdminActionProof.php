@@ -21,7 +21,7 @@ final class FinancialAdminActionProof
         if ($id<=0) throw new DomainException('admin_action_id');
         if (in_array($action,['bank_statement_import','bank_statement_match','bank_fee_record'],true))
             return self::bankIntent($action,$id,$data);
-        if (in_array($action,['collection_claim_clear','collection_late_bank_clear','collection_claim_preview','collection_late_bank_preview'],true))
+        if (in_array($action,['collection_claim_clear','collection_late_bank_clear','collection_claim_preview','collection_late_bank_preview','collection_late_cash_clear','collection_late_cash_preview','collection_counted_clear','collection_counted_preview'],true))
             return self::collectionIntent($action,$id,$data);
         if ($action==='reading_observation') return self::readingIntent($id,$data);
         if ($action==='meter_replace') {
@@ -158,12 +158,15 @@ final class FinancialAdminActionProof
     {
         $late=in_array($action,['collection_late_bank_clear','collection_late_bank_preview'],true);
         $preview=str_ends_with($action,'_preview');
-        $keys=$late?['statement_id','line_id','evidence_reference','bank_clearance_reference','evidence','authorization']
-            :['statement_id','line_id','reference','evidence','authorization'];
+        $cash=str_starts_with($action,'collection_late_cash_');
+        $counted=str_starts_with($action,'collection_counted_');
+        $keys=$cash?['treasury_account_id','received_on','evidence_reference','evidence','authorization']
+            :($counted?['evidence_reference','evidence','authorization']:($late?['statement_id','line_id','evidence_reference','bank_clearance_reference','evidence','authorization']
+            :['statement_id','line_id','reference','evidence','authorization']));
         if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
             throw new DomainException('admin_collection_fields');
         foreach ($data as $key=>$value) {
-            if (in_array($key,['statement_id','line_id'],true)) {
+            if (in_array($key,['statement_id','line_id','treasury_account_id'],true)) {
                 if (!is_int($value) || $value<=0) throw new DomainException('admin_collection_fields');
             } elseif ($key==='authorization') {
                 if (!is_array($value) || count($value)!==($preview?1:2) || !is_string($value['issuer']??null)
@@ -178,12 +181,24 @@ final class FinancialAdminActionProof
         }
         // Derive the posting day and UUID from stored evidence, not UI input.
         // The independent authority revalidates all facts under its own locks.
-        $source=\Illuminate\Support\Facades\DB::table($late?'late_receipt_reviews':'noncash_collection_claims')->find($id);
-        $line=\Illuminate\Support\Facades\DB::table('bank_statement_lines')->where('bank_statement_id',$data['statement_id'])
-            ->find($data['line_id']);
-        if (!$source || !$line) throw new DomainException('admin_collection_source');
-        $args=['kind'=>$late?'late_bank':'claim','id'=>$id,'destination'=>$data['statement_id'],'line_id'=>$data['line_id'],
-            'day'=>$line->booked_on,'reference'=>$late?$data['evidence_reference']:$data['reference'],
+        $source=\Illuminate\Support\Facades\DB::table(($late || $cash || $counted)?'late_receipt_reviews':'noncash_collection_claims')->find($id);
+        if (!$source) throw new DomainException('admin_collection_source');
+        if ($cash || $counted) {
+            if ($source->payment_method!=='cash') throw new DomainException('admin_collection_source');
+            $destination=$cash?$data['treasury_account_id']:(int)$source->cash_session_id;
+            $day=$cash?$data['received_on']:$source->payment_date;
+            $lineId=null;
+        } else {
+            $line=\Illuminate\Support\Facades\DB::table('bank_statement_lines')->where('bank_statement_id',$data['statement_id'])
+                ->find($data['line_id']);
+            if (!$line) throw new DomainException('admin_collection_source');
+            $destination=$data['statement_id'];
+            $day=$line->booked_on;
+            $lineId=$data['line_id'];
+        }
+        $args=['kind'=>$cash?'late_cash':($counted?'already_counted':($late?'late_bank':'claim')),
+            'id'=>$id,'destination'=>$destination,'line_id'=>$lineId,
+            'day'=>$day,'reference'=>($late || $cash || $counted)?$data['evidence_reference']:$data['reference'],
             'bank_reference'=>$late?$data['bank_clearance_reference']:null,'evidence'=>$data['evidence'],
             'issuer'=>$data['authorization']['issuer'],'uuid'=>$source->sync_uuid];
         if ($preview) {
@@ -191,8 +206,10 @@ final class FinancialAdminActionProof
             return ['path'=>ReadingInvoiceAuthorityEndpoint::PATH,'body'=>$body,'authority'=>$body,'authority_preview'=>true];
         }
         $args['signature']=$data['authorization']['signature'];
-        return ['path'=>$late?'api/late-receipt-reviews/'.$id.'/clear-bank':'api/noncash-claims/'.$id.'/clear',
-            'body'=>$data,'authority'=>['financial_request'=>['operation'=>'collection_settlement','arguments'=>$args]]];
+        $path=$cash?'api/late-receipt-reviews/'.$id.'/clear-cash':($counted?'api/late-receipt-reviews/'.$id.'/decide':
+            ($late?'api/late-receipt-reviews/'.$id.'/clear-bank':'api/noncash-claims/'.$id.'/clear'));
+        if ($counted) $data+=['approve'=>true,'settlement_method'=>'already_counted'];
+        return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>'collection_settlement','arguments'=>$args]]];
     }
 
     private static function bankIntent(string $action,int $id,array $data): array
@@ -389,7 +406,7 @@ final class FinancialAdminActionProof
             return $p['actor'];
         }
         if ($bankPath) throw new DomainException('admin_bank_worker_required');
-        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-bank)|noncash-claims\/[1-9][0-9]*\/clear|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters(?:\/[1-9][0-9]*\/replace)?)\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-bank|clear-cash)|noncash-claims\/[1-9][0-9]*\/clear|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters(?:\/[1-9][0-9]*\/replace)?)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];

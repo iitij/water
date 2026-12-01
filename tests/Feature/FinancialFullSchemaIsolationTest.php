@@ -3477,12 +3477,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits', [
                     'ticket_hash' => hash('sha256', $countedPermit), 'consumed_at' => null, 'settlement_receipt_id' => null,
                 ]);
-                $approvedCountedResponse = $treasuryHttp($decisionPath, $decisionPayload + ['authorization' => [
-                    'permit' => $countedPermit, 'issuer' => $countedIssuer, 'signature' => $signature,
-                ]], $treasuryReceiverToken);
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $countedPermit))->sole()->consumed_at);
+                $countedResult=$adminAction($receiver,'collection_counted_clear',(int)$submitted['id'],[
+                    'evidence_reference'=>$decisionPayload['evidence_reference'],'evidence'=>$decisionPayload['evidence'],
+                    'authorization'=>['issuer'=>$countedIssuer,'signature'=>$signature]]);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$countedPermit),'consumed_at'=>null]);
+                $countedPermitRow=DB::table('financial_operation_permits')->where('settlement_receipt_id',$countedResult['review']['payment_id'])->sole();
+                $this->assertNotNull($countedPermitRow->consumed_at);
+                $approvedCountedResponse=$treasuryHttp($decisionPath,$decisionPayload,$treasuryReceiverToken)->assertOk();
+                $this->assertSame($countedResult['review']['payment_id'],$approvedCountedResponse->json('review.payment_id'));
                 $this->assertDatabaseHas('financial_operation_permits', [
-                    'ticket_hash' => hash('sha256', $countedPermit),
+                    'ticket_hash' => $countedPermitRow->ticket_hash,
                     'settlement_receipt_id' => $approvedCountedResponse->json('review.payment_id'),
                     'settlement_kind' => 'already_counted', 'settlement_reference' => $decisionPayload['evidence_reference'],
                     'settlement_evidence_hash' => hash('sha256', $decisionPayload['evidence']),
@@ -5790,7 +5794,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $document = DB::transaction(fn () => app(\App\Services\CollectionSettlementDocument::class)
                             ->locked($reviewer, $kind, $id, $destination, $lineId, $day, $reference, $bankReference, $evidence, $connection));
                         $statement=\App\Services\CollectionSettlementSignature::statement($document,$issuer);
-                        if (in_array($kind,['claim','late_bank'],true)) {
+                        if (in_array($kind,['claim','late_bank','late_cash'],true)) {
                             $delegation=sodium_crypto_sign_keypair();
                             $adminSettings=['database.financial_admin_bridge_worker'=>true,
                                 'database.financial_refund_verifier_worker'=>false,
@@ -5799,8 +5803,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 'financial_candidate.admin_action_audience'=>'qa-settlement-preview'];
                             $adminPrior=[];
                             foreach ($adminSettings as $key=>$value) $adminPrior[$key]=config($key);
-                            $payload=['statement_id'=>$destination,'line_id'=>$lineId,'evidence'=>$evidence,'authorization'=>['issuer'=>$issuer]];
-                            $payload+=$kind==='claim'?['reference'=>$reference]:['evidence_reference'=>$reference,'bank_clearance_reference'=>$bankReference];
+                            $payload=['evidence'=>$evidence,'authorization'=>['issuer'=>$issuer]];
+                            $payload+=$kind==='late_cash'?['treasury_account_id'=>$destination,'received_on'=>$day,'evidence_reference'=>$reference]
+                                :(['statement_id'=>$destination,'line_id'=>$lineId]+($kind==='claim'?['reference'=>$reference]:['evidence_reference'=>$reference,'bank_clearance_reference'=>$bankReference]));
                             $previewTables=['financial_operation_permits','payments','transactions','treasury_postings',
                                 'financial_posting_operations','financial_posting_events','noncash_collection_claims','late_receipt_reviews','audit_events'];
                             $previewSnapshot=fn()=>array_map(fn($table)=>DB::table($table)->get()->all(),$previewTables);
@@ -5808,7 +5813,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             try {
                                 config($adminSettings);
                                 $use('reader');
-                                $intent=\App\Services\FinancialAdminActionProof::intent($kind==='claim'?'collection_claim_preview':'collection_late_bank_preview',$id,$payload);
+                                $intent=\App\Services\FinancialAdminActionProof::intent(match($kind){'claim'=>'collection_claim_preview','late_cash'=>'collection_late_cash_preview',default=>'collection_late_bank_preview'},$id,$payload);
                                 $proof=\App\Services\FinancialAdminActionProof::sign($reviewer,$intent);
                                 config(['database.financial_admin_bridge_worker'=>false,'database.financial_refund_verifier_worker'=>true,
                                     'financial_candidate.admin_action_secret_key'=>null]);
@@ -5825,13 +5830,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 $args = $intent['body']['financial_request']['arguments'];
                                 \App\Services\FinancialAdminBridge::verifySettlementPreview($preview, $args, (int) $reviewer->id);
                                 $otherDocument = $document;
-                                $otherDocument['line_id']++;
+                                $otherDocument['destination_id']++;
                                 $otherStatement = \App\Services\CollectionSettlementSignature::statement($otherDocument, $issuer);
                                 try {
                                     \App\Services\FinancialAdminBridge::verifySettlementPreview(array_replace($preview, [
                                         'statement' => $otherStatement, 'statement_sha256' => hash('sha256', $otherStatement),
                                     ]), $args, (int) $reviewer->id);
-                                    $this->fail('A statement for a different bank line was accepted for export.');
+                                    $this->fail('A statement for a different destination was accepted for export.');
                                 } catch (\DomainException $error) {
                                     $this->assertSame('admin_collection_preview_rejected', $error->getMessage());
                                 }
@@ -5969,14 +5974,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             }
                             $this->assertEquals($rawBefore, $rawSnapshot());
                         }
-                        if (in_array($kind,['claim','late_bank'],true)) {
+                        if (in_array($kind,['claim','late_bank','late_cash'],true)) {
                             // Execute the actual positive settlement via the signed
                             // administration boundary and independent HTTPS permit.
-                            $payload=['statement_id'=>$destination,'line_id'=>$lineId,'evidence'=>$evidence,
-                                'authorization'=>['issuer'=>$issuer,'signature'=>$signature]];
-                            $payload+=$kind==='claim'?['reference'=>$reference]
-                                :['evidence_reference'=>$reference,'bank_clearance_reference'=>$bankReference];
-                            $result=$adminAction($receiver,$kind==='claim'?'collection_claim_clear':'collection_late_bank_clear',$id,$payload);
+                            $payload=['evidence'=>$evidence,'authorization'=>['issuer'=>$issuer,'signature'=>$signature]];
+                            $payload+=$kind==='late_cash'?['treasury_account_id'=>$destination,'received_on'=>$day,'evidence_reference'=>$reference]
+                                :(['statement_id'=>$destination,'line_id'=>$lineId]+($kind==='claim'?['reference'=>$reference]
+                                :['evidence_reference'=>$reference,'bank_clearance_reference'=>$bankReference]));
+                            $result=$adminAction($receiver,match($kind){'claim'=>'collection_claim_clear','late_cash'=>'collection_late_cash_clear',default=>'collection_late_bank_clear'},$id,$payload);
                             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$permit),'consumed_at'=>null]);
                             $receipt=$result['payment_id']??$result['review']['payment_id'];
                             $consumed=DB::table('financial_operation_permits')->where('settlement_receipt_id',$receipt)->sole();
