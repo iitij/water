@@ -2463,7 +2463,90 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $use('reader');
                     app(\App\Services\FinancialAdminBridgeBoundaryService::class)->verify();
                     $this->postJson('/api/payments',[])->assertForbidden();
-                    $proof=\App\Services\FinancialAdminActionProof::sign($principal,$intent);
+                    if ($action==='cash_count') {
+                        // Use the real Laravel web guard and a persisted file
+                        // session on the actual read-only MySQL account, not
+                        // actingAs() or a directly manufactured delegation.
+                        $priorRequest=app('request');
+                        $priorStore=app('session.store');
+                        $priorOrigin=config('financial_candidate.admin_action_runtime_origin');
+                        $origin='https://qa-session-cash-count.water.test';
+                        $target=$origin.'/'.$intent['path'];
+                        $manager=new \Illuminate\Session\SessionManager(app());
+                        $store=$manager->driver('file');
+                        $store->start();
+                        $originalSessionId=$store->getId();
+                        $sessionRequest=\Illuminate\Http\Request::create('https://qa-admin.water.test/admin/treasury-cash-adjustments','POST');
+                        $sessionRequest->setLaravelSession($store);
+                        app()->instance('session.store',$store);
+                        app()->instance('request',$sessionRequest);
+                        app('auth')->forgetGuards();
+                        config(['financial_candidate.admin_action_runtime_origin'=>$origin]);
+                        $outboundProof=null;
+                        $sent=0;
+                        \Illuminate\Support\Facades\Http::fake([$target=>function($outbound) use ($header,$intent,&$outboundProof,&$sent) {
+                            $sent++;
+                            $this->assertEquals($intent['body'],$outbound->data());
+                            $this->assertFalse($outbound->hasHeader('Authorization'));
+                            $this->assertFalse($outbound->hasHeader('Cookie'));
+                            $outboundProof=$outbound->header($header)[0]??null;
+                            return \Illuminate\Support\Facades\Http::response(['session_transport_only'=>true],200);
+                        }]);
+                        $bridge=app(\App\Services\FinancialAdminBridge::class);
+                        $denySession=function() use($bridge,$action,$id,$payload):void {
+                            try {
+                                $bridge->execute($action,$id,$payload);
+                                $this->fail('Admin delegation without valid session was accepted.');
+                            } catch (DomainException $error) {
+                                $this->assertSame('admin_bridge_session_required',$error->getMessage());
+                            }
+                        };
+                        try {
+                            $guard=auth('web');
+                            $denySession();
+                            $this->assertFalse($guard->attempt(['email'=>$principal->email,'password'=>'wrong-qa-password'],false));
+                            $denySession();
+                            $this->assertTrue($guard->attempt(['email'=>$principal->email,'password'=>'password'],false));
+                            $this->assertNotSame($originalSessionId,$store->getId());
+                            $sessionId=$store->getId();
+                            $store->save();
+                            $reloaded=(new \Illuminate\Session\SessionManager(app()))->driver('file');
+                            $reloaded->setId($sessionId);
+                            $reloaded->start();
+                            $sessionRequest->setLaravelSession($reloaded);
+                            app()->instance('session.store',$reloaded);
+                            app('auth')->forgetGuards();
+                            $guard=auth('web');
+                            $this->assertSame((int)$principal->id,(int)$guard->id());
+                            $this->assertSame((int)$principal->id,(int)$reloaded->get($guard->getName()));
+                            $sessionRequest->headers->set('Authorization','Bearer invalid-qa-bearer');
+                            $denySession();
+                            $sessionRequest->headers->remove('Authorization');
+                            $sessionRequest->setMethod('GET');
+                            $denySession();
+                            $sessionRequest->setMethod('POST');
+                            $reloaded->put($guard->getName(),(int)$principal->id+999999);
+                            $denySession();
+                            $reloaded->put($guard->getName(),(int)$principal->id);
+                            $this->assertSame(['session_transport_only'=>true],$bridge->execute($action,$id,$payload));
+                            $this->assertSame(1,$sent);
+                            $this->assertIsString($outboundProof);
+                            $proof=$outboundProof;
+                            // A proof is produced only once. A session without
+                            // its principal cannot produce a new delegation.
+                            $reloaded->forget($guard->getName());
+                            $denySession();
+                            $this->assertSame(1,$sent);
+                        } finally {
+                            $store->getHandler()->destroy($store->getId());
+                            app()->instance('session.store',$priorStore);
+                            app()->instance('request',$priorRequest);
+                            app('auth')->forgetGuards();
+                            config(['financial_candidate.admin_action_runtime_origin'=>$priorOrigin]);
+                        }
+                    } else {
+                        $proof=\App\Services\FinancialAdminActionProof::sign($principal,$intent);
+                    }
                     config(['database.financial_admin_bridge_worker'=>false,'financial_candidate.admin_action_secret_key'=>null]);
                     $verifier=array_replace($verifierSettings,[
                         'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,

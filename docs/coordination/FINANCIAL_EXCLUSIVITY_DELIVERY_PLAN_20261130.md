@@ -506,3 +506,8 @@ cff91fa review and integration passed; direct valid-permit SQL probe failed at 2
 ## Counted preview fixture correction (2026-12-02)
 
 74608bf integration and review isolation passed (46750842232/46750842200); full schema failed at 1,970 assertions (46750842271) because the counted-preview test reused the outer close proof fixture variable `$proof` for an admin delegation string. The preview itself completed before the close fixture error. Rename only the two references within the counted preview block to `$countedPreviewProof`, preserving the close fixture, all assertions, and production code. Re-run CI. No production or historical changes.
+
+
+## File-session administration transport candidate (2026-12-02)
+
+94697dd passed all three workflows (46752373488/46752373994/46752373845), completing counted settlement preview and trust configuration tests. Replace the direct signer in the existing positive cash-count admin test with actual Laravel web guard credential authentication and a persisted/reloaded file session on the read-only MySQL account. Verify wrong password, no authenticated session, bearer header, GET, mismatched session principal and cleared session fail without issuing outbound requests; correct session produces exactly one HTTPS request with signed proof and no bearer/cookie. Reuse that captured proof through the real independent verifier and restricted runtime in the existing accounting scenario. No production route, privilege or data change. This tests the guard, storage and bridge service, not a real browser or full Filament/Livewire page interaction; actual hosting remains unverified. CI pending. The current composer requires PHP ^8.3 and Laravel ^13.8; target host runtime must be confirmed before staging deployment.
