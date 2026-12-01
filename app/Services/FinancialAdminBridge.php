@@ -48,17 +48,44 @@ final class FinancialAdminBridge
                 || !is_array($response->json()))
                 throw new DomainException('admin_bridge_action_rejected');
             $result=$response->json();
-            if ($preview && (($result['operation']??null)!=='collection_settlement_preview'
-                || ($result['operation_uuid']??null)!==($intent['body']['financial_request']['arguments']['uuid']??null)
-                || !is_string($result['statement']??null) || strlen($result['statement'])>8192
-                || !hash_equals(hash('sha256',$result['statement']),(string)($result['statement_sha256']??''))
-                || array_key_exists('permit',$result)))
-                throw new DomainException('admin_collection_preview_rejected');
+            if ($preview) {
+                self::verifySettlementPreview($result, $intent['body']['financial_request']['arguments'], (int) $actor->id);
+            }
             return $result;
         } catch (\Throwable) {
             // No credential, private source proof, transport exception or
             // raw remote response is returned to the UI or written to logs.
             throw new DomainException('admin_bridge_action_unconfirmed');
+        }
+    }
+
+    public static function verifySettlementPreview(array $result, array $args, int $actorId): void
+    {
+        $statement = $result['statement'] ?? null;
+        if (($result['operation'] ?? null) !== 'collection_settlement_preview'
+            || ($result['operation_uuid'] ?? null) !== $args['uuid'] || array_key_exists('permit', $result)
+            || !is_string($statement) || strlen($statement) > 8192
+            || ($result['statement_sha256'] ?? null) !== hash('sha256', $statement)) {
+            throw new DomainException('admin_collection_preview_rejected');
+        }
+        $parts = explode("\n", $statement, 2);
+        $envelope = json_decode($parts[1] ?? '', true);
+        $document = $envelope['document'] ?? null;
+        $expected = [
+            'operation' => $args['kind'], 'actor_id' => $actorId, 'source_id' => $args['id'],
+            'source_uuid' => $args['uuid'], 'destination_id' => $args['destination'],
+            'line_id' => $args['line_id'], 'effective_on' => $args['day'],
+            'reference' => mb_strtoupper(trim($args['reference'])),
+            'bank_reference' => $args['bank_reference'] === null ? null : mb_strtoupper(trim($args['bank_reference'])),
+            'evidence_hash' => hash('sha256', trim($args['evidence'])),
+        ];
+        foreach ($expected as $field => $value) {
+            if (!is_array($document) || !array_key_exists($field, $document) || $document[$field] !== $value) {
+                throw new DomainException('admin_collection_preview_rejected');
+            }
+        }
+        if (CollectionSettlementSignature::statement($document, $args['issuer']) !== $statement) {
+            throw new DomainException('admin_collection_preview_rejected');
         }
     }
 }
