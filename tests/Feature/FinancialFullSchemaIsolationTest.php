@@ -808,34 +808,49 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $use('front');
                 $this->postJson('/api/payments', $payload, $headers)->assertStatus(503);
                 $use('runtime');
-                $cashPermitSettings = array_replace($verifierSettings, [
-                    'database.financial_http_write_worker' => false,
-                    'database.financial_close_worker' => false,
-                    'database.financial_review_worker' => false,
-                    'database.financial_bank_import_worker' => false,
-                    'database.financial_front_read_worker' => false,
-                ]);
-                $priorCashPermitSettings = [];
-                foreach ($cashPermitSettings as $key => $value) $priorCashPermitSettings[$key] = config($key);
-                try {
-                    $db->setDefaultConnection('full_refund_verifier');
-                    config($cashPermitSettings);
-                    app('auth')->forgetGuards();
-                    $cashPermitActor = \App\Models\User::findOrFail($actor->id);
-                    $this->actingAs($cashPermitActor, 'sanctum');
-                    $cashReceiptPermit = app(\App\Services\OrdinaryCashReceiptPermitIssuer::class)->prepare(
-                        $cashPermitActor, (int) $payload['subscriber_id'], $payload['amount'], $payload['sync_uuid'],
-                        $payload['payment_date'], null, (int) $payload['invoice_id'], null, null, null, null);
-                } finally {
-                    $use('runtime');
-                    $db->purge('full_refund_verifier');
-                    config($priorCashPermitSettings);
-                    app('auth')->forgetGuards();
-                }
+                $issueCashPermit = function (\App\Models\User $payer, array $requestData) use ($db, $use, $verifierSettings): array {
+                    $settings = array_replace($verifierSettings, [
+                        'database.financial_http_write_worker' => false,
+                        'database.financial_close_worker' => false,
+                        'database.financial_review_worker' => false,
+                        'database.financial_bank_import_worker' => false,
+                        'database.financial_front_read_worker' => false,
+                    ]);
+                    $prior = [];
+                    foreach ($settings as $key => $value) $prior[$key] = config($key);
+                    try {
+                        $db->setDefaultConnection('full_refund_verifier');
+                        config($settings);
+                        app('auth')->forgetGuards();
+                        $payer = \App\Models\User::findOrFail($payer->id);
+                        $this->actingAs($payer, 'sanctum');
+                        $issuer = app(\App\Services\OrdinaryCashReceiptPermitIssuer::class);
+                        $arguments = [$payer, (int) $requestData['subscriber_id'], (string) $requestData['amount'],
+                            $requestData['sync_uuid'], $requestData['payment_date'] ?? now('Asia/Aden')->toDateString(),
+                            isset($requestData['cash_session_id']) ? (int) $requestData['cash_session_id'] : null,
+                            isset($requestData['invoice_id']) ? (int) $requestData['invoice_id'] : null,
+                            isset($requestData['meter_id']) ? (int) $requestData['meter_id'] : null,
+                            $requestData['reference_number'] ?? null, $requestData['reason'] ?? null,
+                            $requestData['notes'] ?? null, (bool) ($requestData['deferred_sync'] ?? false)];
+                        $connection = app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                        $document = DB::transaction(fn () => $issuer->locked(...[...$arguments, $connection]));
+                        return ['permit' => $issuer->prepare(...$arguments),
+                            'payload' => \App\Services\OrdinaryCashReceiptPermitIssuer::payload($document)];
+                    } finally {
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        config($prior);
+                        app('auth')->forgetGuards();
+                    }
+                };
+                $cashReceiptPermit = $issueCashPermit($actor, $payload)['permit'];
                 $priorCashPermitFlag = config('financial_candidate.independent_cash_receipts');
                 config(['financial_candidate.independent_cash_receipts' => true]);
                 try {
-                    $this->postJson('/api/payments', $payload, $headers)->assertStatus(409);
+                    foreach (['/api/payments', '/api/subscribers/'.$subscriber->id.'/collect-payment',
+                        '/api/invoices/pay', '/api/invoices/'.$invoice['invoice']->id.'/pay'] as $cashPath) {
+                        $this->postJson($cashPath, $payload, $headers)->assertStatus(409);
+                    }
                     $this->postJson('/api/payments', $payload + ['cash_permit' => str_repeat('0', 64)], $headers)->assertStatus(409);
                     $this->postJson('/api/payments', array_replace($payload, ['amount' => '0.05', 'cash_permit' => $cashReceiptPermit]), $headers)->assertStatus(409);
                     $this->assertDatabaseCount('payments', 0);
@@ -1246,9 +1261,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $copy = (array) DB::table($table)->where('id', $originalId)->sole();
                 unset($copy['id']);
                 $copy = array_replace($copy, $change);
+                $sourceOnlyAuthority = $issueCashPermit($actor, [
+                    'subscriber_id' => $copy['subscriber_id'], 'invoice_id' => $copy['invoice_id'],
+                    'meter_id' => $copy['meter_id'], 'amount' => $copy['amount'],
+                    'payment_date' => $copy['payment_date'], 'sync_uuid' => $copy['sync_uuid'],
+                    'cash_session_id' => $copy['cash_session_id'], 'reference_number' => $copy['reference_number'],
+                    'notes' => $copy['notes'], 'reason' => $copy['reason'],
+                ]);
                 try {
                     app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                        function (array $context) use ($table, $copy, $change, $postingNow): void {
+                        function (array $context) use ($table, $copy, $change, $postingNow, $sourceOnlyAuthority): void {
                             if ($table === 'payments') {
                                 // A valid source-only CALL must still be rejected
                                 // by the outer gate if its accounting effects are absent.
@@ -1261,7 +1283,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                         \App\Support\FinancialAmount::parse($copy['amount'])->minor,
                                         substr($copy['payment_date'], 0, 10), $copy['payment_method'],
                                         $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
-                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), null, null]);
+                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), $sourceOnlyAuthority['permit'], $sourceOnlyAuthority['payload']]);
                                     $this->assertGreaterThan(0, (int) $statement->fetchColumn());
                                 } finally {
                                     $statement->closeCursor();
@@ -1277,6 +1299,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
                 $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                 $this->assertDatabaseMissing($table, $change);
+                $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $sourceOnlyAuthority['permit']), 'consumed_at' => null, 'settlement_receipt_id' => null]);
                 $this->assertEquals($sequenceBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
                 $this->assertDatabaseCount('transactions', 2);
                 $this->assertDatabaseCount('financial_posting_operations', 2);
@@ -3069,8 +3092,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 config(['database.financial_http_write_worker' => false]);
                 app('auth')->forgetGuards();
             }
+            $reversalCashAuthority = $issueCashPermit($actor, ['subscriber_id' => $reversalSubscriber->id,
+                'amount' => '0.04', 'sync_uuid' => '62222222-2222-4222-8222-222222222222',
+                'invoice_id' => $reversalInvoice->id]);
             $reversalPayment = $receiptWriter->collect($actor, (int) $reversalSubscriber->id, '0.04',
-                '62222222-2222-4222-8222-222222222222', $reversalNow, invoiceId: (int) $reversalInvoice->id)['payment'];
+                '62222222-2222-4222-8222-222222222222', $reversalNow, invoiceId: (int) $reversalInvoice->id,
+                permit: $reversalCashAuthority['permit'])['payment'];
             $this->assertDatabaseCount('financial_posting_operations', 22);
             $this->assertDatabaseCount('financial_posting_events', 25);
             $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
@@ -3347,7 +3374,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $creditReceipt = ['subscriber_id' => $autoSubscriber->id, 'amount' => '0.50',
                     'payment_method' => 'cash', 'payment_date' => '2027-01-31',
                     'sync_uuid' => '69999999-9999-4999-8999-999999999999'];
-                $creditReceiptId = $this->postJson('/api/payments', $creditReceipt, $requestHeaders)
+                $creditReceiptAuthority = $issueCashPermit($actor, $creditReceipt);
+                $creditReceiptId = $this->postJson('/api/payments', $creditReceipt + ['cash_permit' => $creditReceiptAuthority['permit']], $requestHeaders)
                     ->assertCreated()->json('payment.id');
                 $ledger = app(\App\Services\TransactionService::class);
                 $this->assertSame(30, $ledger->accountBalanceMinor($autoSubscriber));
@@ -3413,7 +3441,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
                 $misallocated = array_replace($creditReceipt, ['subscriber_id' => $reversalSubscriber->id,
                     'amount' => '0.05', 'sync_uuid' => '70000000-0000-4000-8000-000000000002']);
-                $misallocatedId = $this->postJson('/api/payments', $misallocated, $requestHeaders)
+                $misallocatedAuthority = $issueCashPermit($actor, $misallocated);
+                $misallocatedId = $this->postJson('/api/payments', $misallocated + ['cash_permit' => $misallocatedAuthority['permit']], $requestHeaders)
                     ->assertCreated()->json('payment.id');
                 $this->assertSame(5, $ledger->accountBalanceMinor($reversalSubscriber));
                 $transferPath = '/api/payments/'.$misallocatedId.'/transfer-account';
@@ -3545,7 +3574,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'sync_uuid' => '71000000-0000-4000-8000-000000000006', 'amount' => '0.07']);
                 unset($tillReceipt['payment_date']);
                 $beforeCollection = $ledger->accountBalanceMinor($autoSubscriber);
-                $receiptId = $this->postJson('/api/payments', $tillReceipt, $lossCollectorHeaders)
+                $tillReceiptAuthority = $issueCashPermit($collector, $tillReceipt);
+                $receiptId = $this->postJson('/api/payments', $tillReceipt + ['cash_permit' => $tillReceiptAuthority['permit']], $lossCollectorHeaders)
                     ->assertCreated()->json('payment.id');
                 $this->postJson('/api/payments', $tillReceipt, $lossCollectorHeaders)
                     ->assertSuccessful()->assertJsonPath('payment.id', $receiptId);
@@ -3564,7 +3594,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
                 $cancelledReceipt = array_replace($tillReceipt, ['amount' => '0.04',
                     'sync_uuid' => '76000000-0000-4000-8000-000000000001']);
-                $cancelledId = $this->postJson('/api/payments', $cancelledReceipt, $lossCollectorHeaders)
+                $cancelledReceiptAuthority = $issueCashPermit($collector, $cancelledReceipt);
+                $cancelledId = $this->postJson('/api/payments', $cancelledReceipt + ['cash_permit' => $cancelledReceiptAuthority['permit']], $lossCollectorHeaders)
                     ->assertCreated()->json('payment.id');
                 $voidId = $this->postJson('/api/payments/'.$cancelledId.'/void', [
                     'reason' => 'Synthetic pre-count receipt reversal',
