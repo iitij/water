@@ -227,10 +227,149 @@ final class FinancialInvoiceProjectionRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+        DB::unprepared('CREATE PROCEDURE financial_apply_invoice_projection'.strtr($sql, [
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
             '__INVOICE_TYPE__' => strtoupper(bin2hex(Invoice::class)), '__KEY__' => chr(96).'key'.chr(96),
         ]));
+        $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                IF BINARY p_action=BINARY 'cancel' THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice cancellation requires atomic operation';
+                END IF;
+                CALL financial_apply_invoice_projection(p_period,p_id,p_action,p_actor,p_reason,p_day,p_recorded);
+            END
+            SQL);
+        $this->installAtomicCancellation();
+    }
+
+    private function installAtomicCancellation(): void
+    {
+        $sql = <<<'SQL'
+            CREATE PROCEDURE financial_cancel_invoice_atomic(
+                IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED,
+                IN p_reason TEXT, IN p_day DATE, IN p_stamp DATETIME, IN p_uuid VARCHAR(36))
+            MODIFIES SQL DATA SQL SECURITY DEFINER
+            BEGIN
+                DECLARE subscriber_value BIGINT UNSIGNED;
+                DECLARE meter_value BIGINT UNSIGNED;
+                DECLARE original_entry BIGINT UNSIGNED;
+                DECLARE ledger_value BIGINT UNSIGNED;
+                DECLARE minor_value BIGINT;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE version_value BIGINT UNSIGNED;
+                DECLARE allocation_payload LONGTEXT;
+                DECLARE allocation_revision BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE prior_hash CHAR(64) DEFAULT NULL;
+                DECLARE invoice_value BIGINT UNSIGNED DEFAULT 0;
+                DECLARE next_invoice BIGINT UNSIGNED;
+                DECLARE ledger_bytes LONGTEXT;
+                DECLARE registry_bytes LONGTEXT;
+                SAVEPOINT water_invoice_cancel_atomic;
+                ROLLBACK TO SAVEPOINT water_invoice_cancel_atomic;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_invoice_cancel_atomic;
+                        RELEASE SAVEPOINT water_invoice_cancel_atomic;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                        AND p_day=DATE(DATE_ADD(p_stamp,INTERVAL 3 HOUR))
+                        AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000,0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic invoice cancellation request invalid';
+                    END IF;
+                    SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' AND mode='ACTIVE'
+                        AND active_freeze_uuid IS NULL AND currency='YER' AND timezone='Asia/Aden' AND calendar_version=1 FOR UPDATE;
+                    SELECT version INTO version_value FROM financial_periods WHERE id=p_period AND scope_key='water' AND state='OPEN'
+                        AND p_day>=start_on AND p_day<next_on FOR UPDATE;
+                    IF epoch_value IS NULL OR version_value IS NULL
+                        OR NOT EXISTS (SELECT 1 FROM payment_issuance_locks WHERE id=1 FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic invoice cancellation destination invalid';
+                    END IF;
+                    SELECT i.subscriber_id,i.meter_id,i.total_amount*100,x.id
+                        INTO subscriber_value,meter_value,minor_value,original_entry
+                        FROM invoices i JOIN transactions x ON x.reference_id=i.id AND HEX(x.reference_type)='__INVOICE_TYPE__'
+                        AND x.type='invoice' AND x.deleted_at IS NULL AND x.amount=-i.total_amount
+                        AND x.subscriber_id=i.subscriber_id AND x.meter_id<=>i.meter_id AND x.retired_meter_id<=>i.retired_meter_id
+                        WHERE i.id=p_id AND i.deleted_at IS NULL AND i.status NOT IN ('draft','cancelled')
+                        AND i.retired_meter_id IS NULL FOR UPDATE;
+                    IF subscriber_value IS NULL OR meter_value IS NULL OR minor_value<0 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic invoice cancellation source invalid';
+                    END IF;
+                    CALL financial_apply_source_ledger('invoice_reversal',p_id,CONCAT('عكس الحركة المالية رقم ',original_entry),p_stamp,p_period);
+                    CALL financial_apply_invoice_projection(p_period,p_id,'cancel',p_actor,p_reason,p_day,p_stamp);
+                    CALL financial_link_invoice_observations(p_period,p_id,'cancel',p_stamp);
+                    CALL financial_derive_receipt_allocation(subscriber_value,allocation_payload);
+                    SELECT allocation_hash INTO prior_hash FROM payment_allocation_revisions
+                        WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    IF prior_hash IS NULL OR BINARY prior_hash<>BINARY SHA2(allocation_payload,256) THEN
+                        CALL financial_append_allocation_snapshot(subscriber_value,p_period,allocation_payload,p_stamp);
+                        SELECT id INTO allocation_revision FROM payment_allocation_revisions
+                            WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    END IF;
+                    invoice_loop: LOOP
+                        SELECT MIN(id) INTO next_invoice FROM invoices WHERE subscriber_id=subscriber_value
+                            AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
+                        IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
+                        SET invoice_value=next_invoice;
+                        CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,p_day,p_stamp);
+                        CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,p_day,p_stamp);
+                    END LOOP;
+                    CALL financial_refresh_meter_balance(meter_value,p_period);
+                    SELECT id INTO ledger_value FROM transactions WHERE reference_id=p_id AND HEX(reference_type)='__INVOICE_TYPE__'
+                        AND type='invoice_reversal' AND deleted_at IS NULL FOR UPDATE;
+                    SET ledger_bytes=CONCAT('{"format":1,"transaction_id":"',ledger_value,
+                        '","subscriber_id":"',subscriber_value,'","original_meter_id":"',meter_value,
+                        '","posting_type":"invoice_reversal","reference_type":',JSON_QUOTE(CONVERT(UNHEX('__INVOICE_TYPE__') USING utf8mb4)),
+                        ',"reference_id":"',p_id,'","amount_minor":"',minor_value,'","currency":"YER"}');
+                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,
+                        '","scope":"water","period_id":',p_period,',"effective_on":"',p_day,
+                        '","epoch":',epoch_value,',"version":',version_value,
+                        ',"legs":[{"source_type":"ledger_transaction","source_id":"',ledger_value,
+                        '","leg":"subscriber","amount_minor":"',minor_value,'","currency":"YER","source_hash":"',
+                        SHA2(ledger_bytes,256),'"}]}');
+                    CALL financial_record_operation(p_uuid,'water',p_period,p_day,epoch_value,version_value,
+                        DATE_FORMAT(p_stamp,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                    RELEASE SAVEPOINT water_invoice_cancel_atomic;
+                    SELECT p_id AS atomic_cancel_id,allocation_revision AS allocation_revision;
+                END;
+            END
+            SQL;
+        DB::unprepared(str_replace('__INVOICE_TYPE__',strtoupper(bin2hex(Invoice::class)),$sql));
+    }
+
+    public function atomicCancel(Invoice $invoice, int $actor, string $reason, string $uuid): Invoice
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        $stmt = DB::connection()->getPdo()->prepare('CALL financial_cancel_invoice_atomic(?,?,?,?,?,?,?)');
+        $result = null;
+        try {
+            $stmt->execute([$context['period_id'], $invoice->id, $actor, trim($reason),
+                $context['effective_on'], now()->utc()->format('Y-m-d H:i:s'), $uuid]);
+            do {
+                if ($stmt->columnCount() > 0) {
+                    foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        if (array_key_exists('atomic_cancel_id', $row)) $result = $row;
+                    }
+                }
+            } while ($stmt->nextRowset());
+        } finally {
+            $stmt->closeCursor();
+        }
+        $actual = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
+        if ((int) ($result['atomic_cancel_id'] ?? 0) !== (int) $invoice->id || $actual->status !== 'cancelled'
+            || (int) $actual->voided_by !== $actor || $actual->void_reason !== trim($reason)
+            || $actual->readings()->exists()) {
+            throw new \DomainException('atomic_invoice_cancel_result_mismatch');
+        }
+        if ((int) ($result['allocation_revision'] ?? 0)>0) {
+            FinancialWriteGate::recordAllocationRevision((int) $result['allocation_revision']);
+        }
+        $operation = DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite($context,$uuid,$operation->payload_hash,1);
+        return $actual;
     }
 
     public function proveIssue(Invoice $invoice, int $actor, string $uuid, ?array $selected): void
