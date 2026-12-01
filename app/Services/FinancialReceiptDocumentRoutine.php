@@ -124,7 +124,7 @@ final class FinancialReceiptDocumentRoutine
                     -- Noncash receipts must already have independent authority.
                     -- Cash late reviews require a distinct signed operation for
                     -- either new cash movement or already-counted allocation.
-                    IF BINARY p_mode=BINARY 'cash' AND (p_permit IS NOT NULL OR p_payload IS NOT NULL) THEN
+                    IF BINARY p_mode=BINARY 'cash' THEN
                         IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
                             AND BINARY LEFT(p_payload,CHAR_LENGTH(CONCAT('water.cash-receipt.v1',CHAR(10))))
                                 =BINARY CONCAT('water.cash-receipt.v1',CHAR(10)),0) THEN
