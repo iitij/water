@@ -789,6 +789,7 @@ class PaymentService
                     throw new \RuntimeException('Receipt was not persisted.');
                 }
                 if (! (($gatedWriter !== null || $settlementWriter instanceof GatedCountedCashWriter
+                    || $noncashSettlementWriter !== null
                     || ($settlementWriter instanceof GatedCollectionWriter && isset($settlementWriter->treasuryAuthorization()['decision_evidence'])))
                     && FinancialWriteGate::hasBoundWriter())) {
                 $this->distributePayment($payment);
@@ -870,8 +871,13 @@ class PaymentService
             // the complete chain. The outer transaction rolls it back on any failure.
             $decision = ['status' => 'cleared', 'payment_id' => $payment->id, 'decided_by' => $actor->id,
                 'decision_evidence' => trim($evidence), 'decided_at' => now(), 'updated_at' => now()];
-            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision);
-            else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) {
+                $stored = DB::table('noncash_collection_claims')->where('id', $id)->lockForUpdate()->sole();
+                if ($stored->status !== 'cleared' || (int) $stored->payment_id !== (int) $payment->id
+                    || (int) $stored->decided_by !== (int) $actor->id || $stored->decision_evidence !== trim($evidence)) {
+                    throw new \DomainException('atomic_bank_claim_decision_mismatch');
+                }
+            } else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $reference, $evidence, $gatedWriter);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 app(TreasuryRegisterService::class)->requiredAudit('noncash_claim.cleared', [
@@ -955,8 +961,15 @@ class PaymentService
                 'decided_by' => $actor->id, 'decided_at' => now(), 'settlement_method' => 'verified_non_cash',
                 'evidence_reference' => $reviewReference, 'bank_clearance_reference' => $bankReference,
                 'evidence' => $evidence, 'updated_at' => now()];
-            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
-            else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) {
+                $stored = DB::table('late_receipt_reviews')->where('id', $id)->lockForUpdate()->sole();
+                if ($stored->status !== 'approved' || (int) $stored->payment_id !== (int) $payment->id
+                    || (int) $stored->decided_by !== (int) $actor->id || $stored->settlement_method !== 'verified_non_cash'
+                    || $stored->evidence_reference !== $reviewReference || $stored->bank_clearance_reference !== $bankReference
+                    || $stored->evidence !== $evidence) {
+                    throw new \DomainException('atomic_late_bank_decision_mismatch');
+                }
+            } else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $bankReference, $evidence, $gatedWriter);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 app(TreasuryRegisterService::class)->requiredAudit('late_receipt.approved', [
