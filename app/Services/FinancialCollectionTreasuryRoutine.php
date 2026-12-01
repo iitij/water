@@ -194,6 +194,11 @@ final class FinancialCollectionTreasuryRoutine
                                             AND BINARY v.evidence_reference=BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference'))))),0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Settlement permit bank source mismatch';
                             END IF;
+                            IF NOT EXISTS (SELECT 1 FROM financial_operation_permits t WHERE t.ticket_hash=SHA2(p_permit,256)
+                                AND t.operation_type='collection_settlement' AND t.settlement_receipt_id=payment_value
+                                AND t.payload_hash=SHA2(p_payload,256) AND t.consumed_at IS NULL FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Settlement permit receipt binding mismatch';
+                            END IF;
                             CALL financial_consume_operation_permit(p_permit,'collection_settlement',p_actor,p_period,SHA2(p_payload,256));
                         END IF;
                         INSERT INTO treasury_bank_collections (treasury_account_id, bank_statement_line_id,
@@ -274,6 +279,11 @@ final class FinancialCollectionTreasuryRoutine
                                 AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.destination_id'))=CAST(p_destination AS CHAR)
                                 AND BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference'))=BINARY p_reference,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Settlement permit cash source mismatch';
+                            END IF;
+                            IF NOT EXISTS (SELECT 1 FROM financial_operation_permits t WHERE t.ticket_hash=SHA2(p_permit,256)
+                                AND t.operation_type='collection_settlement' AND t.settlement_receipt_id=payment_value
+                                AND t.payload_hash=SHA2(p_payload,256) AND t.consumed_at IS NULL FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Settlement permit receipt binding mismatch';
                             END IF;
                             CALL financial_consume_operation_permit(p_permit,'collection_settlement',p_actor,p_period,SHA2(p_payload,256));
                         END IF;
