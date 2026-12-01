@@ -1261,6 +1261,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $copy = (array) DB::table($table)->where('id', $originalId)->sole();
                 unset($copy['id']);
                 $copy = array_replace($copy, $change);
+                // Direct SQL cannot use a valid ordinary receipt source without a permit.
+                try {
+                    DB::transaction(function () use ($copy, $postingNow): void {
+                        $period = DB::table('financial_periods')->where('scope_key', 'water')
+                            ->where('month', '2026-11')->sole();
+                        $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
+                        try {
+                            $stmt->execute([$period->id, 'cash', null, $copy['subscriber_id'], $copy['meter_id'],
+                                $copy['invoice_id'], $copy['user_id'], $copy['cash_session_id'], $copy['receipt_number'],
+                                \App\Support\FinancialAmount::parse($copy['amount'])->minor, substr($copy['payment_date'], 0, 10),
+                                $copy['payment_method'], $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
+                                $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), null, null]);
+                        } finally {
+                            $stmt->closeCursor();
+                        }
+                        $this->fail('Unsigned ordinary receipt accepted by raw SQL.');
+                    });
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertStringContainsString('Cash receipt independent permit mismatch', $error->getMessage());
+                }
+                $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                 $sourceOnlyAuthority = $issueCashPermit($actor, [
                     'subscriber_id' => $copy['subscriber_id'], 'invoice_id' => $copy['invoice_id'],
                     'meter_id' => $copy['meter_id'], 'amount' => $copy['amount'],
