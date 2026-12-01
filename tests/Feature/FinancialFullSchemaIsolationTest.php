@@ -737,6 +737,39 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $beforeIssueLedger = DB::table('transactions')->count();
             $beforeIssueRegistry = DB::table('financial_posting_operations')->count();
             $beforeIssueReadings = DB::table('readings')->orderBy('id')->get()->all();
+            $issueSettings = array_replace($verifierSettings, [
+                'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                'database.financial_front_read_worker'=>false,
+            ]);
+            $issuePrior=[];
+            foreach ($issueSettings as $key=>$value) $issuePrior[$key]=config($key);
+            try {
+                $db->setDefaultConnection('full_refund_verifier');
+                config($issueSettings);
+                app('auth')->forgetGuards();
+                $issuerActor=\App\Models\User::findOrFail($actor->id);
+                $this->actingAs($issuerActor,'sanctum');
+                $issuer=app(\App\Services\InvoiceIssuePermitIssuer::class);
+                $args=[$issuerActor,(int) $subscriber->id,(int) $meter->id,$invoiceUuid,null,null,null];
+                $connection=app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                $document=DB::transaction(fn ()=>$issuer->locked(...[...$args,$connection]));
+                $issueAuthority=['permit'=>$issuer->prepare(...$args),
+                    'payload'=>\App\Services\InvoiceIssuePermitIssuer::payload($document)];
+                $this->assertSame(10,$document['total_minor']);
+                $this->assertNotEmpty($document['tariff_lines']);
+                try {
+                    $issuer->prepare(...array_replace($args,[5=>[PHP_INT_MAX]]));
+                    $this->fail('Independent issuer accepted a different reading set.');
+                } catch (DomainException $error) {
+                    $this->assertSame('invoice_issue_permit_readings',$error->getMessage());
+                }
+            } finally {
+                $use('runtime');
+                $db->purge('full_refund_verifier');
+                config($issuePrior);
+                app('auth')->forgetGuards();
+            }
             DB::beginTransaction();
             try {
                 $month='202611';
@@ -744,12 +777,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $number='INV-'.$month.'-'.str_pad((string) ($last+1),4,'0',STR_PAD_LEFT);
                 $ids = \App\Models\Reading::query()->where('meter_id',$meter->id)->where('is_invoiced',false)
                     ->orderBy('period_start')->orderBy('period_end')->orderBy('id')->pluck('id')->map(fn ($id)=>(int) $id)->all();
-                $stmt=DB::connection()->getPdo()->prepare('CALL financial_issue_invoice_document(?,?,?,?,?,?,?,?,?,?,?)');
+                $stmt=DB::connection()->getPdo()->prepare('CALL financial_issue_invoice_document(?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
                 $result=null;
+                $rawArgs=[$issuePeriod,$subscriber->id,$meter->id,$number,'2026-11-25',null,
+                    json_encode($ids,JSON_THROW_ON_ERROR),$postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+                    $actor->id,$invoiceUuid,'null',null,$issueAuthority['permit'],$issueAuthority['payload']];
                 try {
-                    $stmt->execute([$issuePeriod,$subscriber->id,$meter->id,$number,'2026-11-25',null,
-                        json_encode($ids,JSON_THROW_ON_ERROR),$postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
-                        $actor->id,$invoiceUuid,'null']);
+                    $stmt->execute(array_replace($rawArgs,[5=>'Changed invoice notes']));
+                    $this->fail('Altered invoice issue request accepted.');
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644,(int) $error->errorInfo[1]);
+                    $this->assertSame('Invoice issuance independent permit mismatch',$error->errorInfo[2]);
+                } finally {
+                    $stmt->closeCursor();
+                }
+                $this->assertDatabaseCount('invoices',$invoiceBefore);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$issueAuthority['permit']),'consumed_at'=>null]);
+                try {
+                    $stmt->execute($rawArgs);
                     do {
                         if ($stmt->columnCount()>0) foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
                             if (isset($row['atomic_invoice_id'])) $result=$row;
@@ -775,7 +820,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('invoice_items', $itemsBefore);
             $this->assertEquals($numbersBefore, DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
             $this->assertSame(0, DB::transactionLevel());
-            $invoice = $invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$issueAuthority['permit']),'consumed_at'=>null]);
+            $invoice = $invoiceWriter->issue($actor, (int) $subscriber->id, (int) $meter->id, $invoiceUuid, $postingNow,
+                permit:$issueAuthority['permit']);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$issueAuthority['permit']))->sole()->consumed_at);
             $this->assertTrue($invoice['registry_created']);
             $this->assertSame('0.10', $invoice['invoice']->total_amount);
             // Create one receipt through the actual dedicated HTTP writer
