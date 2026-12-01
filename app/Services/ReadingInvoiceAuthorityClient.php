@@ -25,6 +25,11 @@ final class ReadingInvoiceAuthorityClient
         return $this->requestPermit($actor,['observation'=>$document],'sync_uuid',$document['sync_uuid']);
     }
 
+    public function meter(User $actor,array $document): string
+    {
+        return $this->requestPermit($actor,['meter'=>$document],'operation',MeterBirthPermitIssuer::OPERATION);
+    }
+
     public function subscriber(User $actor,array $document): string
     {
         return $this->requestPermit($actor,['subscriber'=>$document],'operation',SubscriberBirthPermitIssuer::OPERATION);

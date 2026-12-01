@@ -88,6 +88,21 @@ class MeterController extends ApiController
     public function store(Request $request, SingleMeterService $singleMeterService)
     {
         $this->authorizeApi(Meter::class, 'create');
+        $bound=config('database.financial_http_write_worker')===true || !empty(config('database.financial_runtime_identity'));
+        if ($bound) {
+            $input=$request->validate(['subscriber_id'=>['required','integer','min:1'],'unique_code'=>['required','string','max:50'],
+                'path_number'=>['nullable','integer','min:0','max:2147483647'],'initial_reading'=>['required','regex:/^\d{1,10}(?:\.\d{1,2})?$/D'],
+                'installed_at'=>['required','date_format:Y-m-d'],'status'=>['required','in:active,inactive'],'sync_uuid'=>['required','uuid'],
+                'meter_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],'balance'=>['prohibited'],'removed_at'=>['prohibited']]);
+            $permit=$input['meter_permit']??null;
+            unset($input['meter_permit']);
+            try {
+                $meter=app(\App\Services\FinancialMeterBirthRoutine::class)->create($input,$request->user(),$permit);
+            } catch (\DomainException $error) {
+                throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+            }
+            return response()->json(['message'=>'تم إضافة العداد بنجاح.','meter'=>$meter->load(['subscriber.square'])],201);
+        }
         $data = $request->validate([
             'unique_code' => ['required', 'string', 'max:50', 'unique:meters,unique_code'],
             'path_number' => ['nullable', 'integer', 'min:0'],

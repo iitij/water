@@ -209,6 +209,7 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_transition_cash_session\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_treasury_custody\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_create_subscriber\x60 TO 'runtime'@'localhost'",
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_create_meter\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
         self::assertFalse($service->evaluatePostingWriteManifest('water_test', [...$safe,

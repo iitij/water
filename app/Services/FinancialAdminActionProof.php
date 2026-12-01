@@ -20,6 +20,13 @@ final class FinancialAdminActionProof
     {
         if ($id<=0) throw new DomainException('admin_action_id');
         if ($action==='reading_observation') return self::readingIntent($id,$data);
+        if ($action==='meter_birth') {
+            $keys=['unique_code','path_number','initial_reading','installed_at','status','sync_uuid'];
+            if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
+                throw new DomainException('admin_meter_fields');
+            $body=MeterBirthPermitIssuer::input(['subscriber_id'=>$id]+$data);
+            return ['path'=>'api/meters','body'=>$body,'authority'=>['meter'=>$body]];
+        }
         if ($action==='subscriber_birth') {
             $keys=['sync_uuid','name','phone','address','status','subscription_start_date'];
             if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
@@ -276,7 +283,7 @@ final class FinancialAdminActionProof
     {
         if (config('database.financial_http_write_worker')!==true) throw new DomainException('admin_action_runtime_role');
         $p=self::decode($request);
-        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers)\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];
@@ -294,6 +301,9 @@ final class FinancialAdminActionProof
             if ($raw===$body && self::readingContinuation($p,$body)) return $p['actor'];
             throw new DomainException('admin_reading_authority_binding');
         }
+        if (isset($body['meter']) && count($body)===1 && isset($body['meter']['sync_uuid'])
+            && hash_equals($p['authority'],self::hash($body))
+            && hash_equals($p['authority'],self::hash($request->json()->all()))) return $p['actor'];
         if (isset($body['subscriber']) && count($body)===1 && isset($body['subscriber']['sync_uuid'])
             && hash_equals($p['authority'],self::hash($body))
             && hash_equals($p['authority'],self::hash($request->json()->all()))) return $p['actor'];

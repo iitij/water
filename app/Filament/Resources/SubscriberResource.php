@@ -252,6 +252,31 @@ class SubscriberResource extends Resource
                     }),
 
 
+                Action::make('install_meter')
+                    ->label('تركيب عداد')
+                    ->visible(fn(Subscriber $record):bool=>config('database.financial_admin_bridge_worker')===true
+                        && (auth()->user()?->can('create',\App\Models\Meter::class)??false) && !$record->meters()->withTrashed()->exists())
+                    ->form([
+                        Forms\Components\Hidden::make('sync_uuid')->default(fn()=>(string)\Illuminate\Support\Str::uuid()),
+                        Forms\Components\TextInput::make('unique_code')->label('رقم العداد')->required()->maxLength(50),
+                        Forms\Components\TextInput::make('path_number')->label('رقم المسار')->numeric()->integer()->minValue(0),
+                        Forms\Components\TextInput::make('initial_reading')->label('القراءة الابتدائية')->default('0.00')->required(),
+                        Forms\Components\DatePicker::make('installed_at')->label('تاريخ التركيب')->default(now('Asia/Aden'))->required(),
+                        Forms\Components\Select::make('status')->label('الحالة')->options(['active'=>'نشط','inactive'=>'غير نشط'])->default('active')->required(),
+                    ])
+                    ->action(function(Subscriber $record,array $data):void {
+                        abort_unless(config('database.financial_admin_bridge_worker')===true,403);
+                        \Illuminate\Support\Facades\Gate::authorize('create',\App\Models\Meter::class);
+                        try {
+                            app(\App\Services\FinancialAdminBridge::class)->execute('meter_birth',(int)$record->id,[
+                                'unique_code'=>$data['unique_code'],'path_number'=>isset($data['path_number'])?(int)$data['path_number']:null,
+                                'initial_reading'=>(string)$data['initial_reading'],'installed_at'=>$data['installed_at'],
+                                'status'=>$data['status'],'sync_uuid'=>$data['sync_uuid']]);
+                            Notification::make()->title('تم تركيب العداد بنجاح')->success()->send();
+                        } catch (\DomainException $error) {
+                            throw \Illuminate\Validation\ValidationException::withMessages(['data'=>$error->getMessage()]);
+                        }
+                    }),
                 Action::make('ledger_statement')
                     ->label('كشف الحساب')
                     ->icon('heroicon-o-document-text')

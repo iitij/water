@@ -4047,11 +4047,37 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'period_start' => '2027-01-01', 'period_end' => '2027-01-30', 'previous_reading' => 0, 'current_reading' => 1]);
             $autoSubscriber = \App\Models\Subscriber::create([
                 'name' => 'Synthetic January automatic invoice account', 'square_id' => $subscriber->square_id, 'status' => 'active']);
-            $autoMeter = \App\Models\Meter::create(['subscriber_id' => $autoSubscriber->id,
-                'unique_code' => 'QA-JAN-AUTO-METER', 'installed_at' => '2027-01-01']);
+            $meterInput=['subscriber_id'=>(int)$autoSubscriber->id,'unique_code'=>'QA-JAN-AUTO-METER',
+                'path_number'=>null,'initial_reading'=>'0.00','installed_at'=>'2027-01-01','status'=>'active',
+                'sync_uuid'=>'e24f697b-d308-4e12-9ce1-b78f47bc2ed8'];
             \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
             \App\Models\Setting::set('void_approval_threshold', '0.04');
             $reviewToken = \App\Models\User::findOrFail($receiver->id)->createToken('qa-reversal-review')->plainTextToken;
+            $use('runtime');
+            config(['database.financial_http_write_worker'=>true]);
+            try {
+                $meterHeaders=['Authorization'=>'Bearer '.$issued->plainTextToken];
+                $meterReply=$issueIndependentPermit($actor,function() use ($meterInput,$meterHeaders) {
+                    app('auth')->forgetGuards();
+                    return $this->postJson('/api/financial-authority/reading-invoice',['meter'=>$meterInput],$meterHeaders)
+                        ->assertOk()->assertJsonPath('operation','meter_birth')->json();
+                });
+                app('auth')->forgetGuards();
+                $this->postJson('/api/meters',array_replace($meterInput,['initial_reading'=>'1.00','meter_permit'=>$meterReply['permit']]),$meterHeaders)
+                    ->assertStatus(409);
+                $this->assertDatabaseMissing('meters',['subscriber_id'=>$autoSubscriber->id]);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$meterReply['permit']),'consumed_at'=>null]);
+                $meterId=$this->postJson('/api/meters',$meterInput+['meter_permit'=>$meterReply['permit']],$meterHeaders)
+                    ->assertCreated()->json('meter.id');
+                $this->postJson('/api/meters',$meterInput,$meterHeaders)->assertCreated()->assertJsonPath('meter.id',$meterId);
+                $this->postJson('/api/meters',array_replace($meterInput,['initial_reading'=>'1.00']),$meterHeaders)->assertStatus(409);
+                $this->assertSame(1,DB::table('meters')->where('subscriber_id',$autoSubscriber->id)->count());
+                $this->assertDatabaseHas('financial_operation_permits',['meter_birth_uuid'=>$meterInput['sync_uuid'],'meter_birth_id'=>$meterId]);
+                $autoMeter=\App\Models\Meter::findOrFail($meterId);
+            } finally {
+                config(['database.financial_http_write_worker'=>false]);
+                app('auth')->forgetGuards();
+            }
             $this->travelTo(\Carbon\Carbon::instance($reversalNow));
             $use('runtime');
             config(['database.financial_http_write_worker' => true]);
