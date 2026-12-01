@@ -3898,8 +3898,56 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ['payments','transactions','payment_allocation_revisions','payment_allocations',
                         'invoices','meters','subscribers','audit_events','financial_posting_operations','financial_posting_events']);
                 $beforeAtomicVoid = $voidState();
+                app('auth')->forgetGuards();
                 $this->postJson($decisionPath,['approve'=>false,'request_id'=>$requestId,'notes'=>'Unsigned rejection'],$reviewHeaders)->assertStatus(409);
                 $this->assertEquals($beforeAtomicVoid,$voidState());
+                // Prove the authorized evidence-only rejection without changing
+                // the integrated scenario's subsequent approved reversal.
+                $rejectNotes='Independent synthetic rejection proof';
+                $rejectPermit=$issueIndependentPermit($receiver,fn($principal)=>app(\App\Services\GatedReceiptVoidWriter::class)
+                    ->prepareRejection($principal,(int)$reversalPayment->id,$rejectNotes,now()->toDateTimeImmutable(),(int)$requestId));
+                $rejectPayload=app(FinancialWriteGate::class)->withinOpenPeriod('water','2027-01-31',now()->toDateTimeImmutable(),
+                    fn()=>\App\Services\FinancialReceiptLifecycleRoutine::decisionPayload(
+                        \App\Models\Payment::query()->lockForUpdate()->findOrFail($reversalPayment->id),(int)$receiver->id,'reject',null,$rejectNotes,(int)$requestId,null));
+                $rejectStamp=now()->utc()->format('Y-m-d H:i:s');
+                $rejectArgs=[$voidPeriod,$reversalPayment->id,'reject',$receiver->id,null,$rejectNotes,
+                    json_encode(['permit'=>$rejectPermit,'payload'=>$rejectPayload],JSON_THROW_ON_ERROR),$rejectStamp,$rejectStamp];
+                $callReject=static function(array $args): void {
+                    $stmt=DB::connection()->getPdo()->prepare('CALL financial_transition_receipt(?,?,?,?,?,?,?,?,?)');
+                    try {
+                        $stmt->execute($args);
+                        do {
+                            if ($stmt->columnCount()>0) $stmt->fetchAll();
+                        } while ($stmt->nextRowset());
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                };
+                DB::transaction(function () use ($callReject,$rejectArgs): void {
+                    try {
+                        $callReject(array_replace($rejectArgs,[5=>'Altered raw rejection proof']));
+                        $this->fail('Raw caller changed independent rejection evidence.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644,(int)$error->errorInfo[1]);
+                        $this->assertSame('Receipt decision permit mismatch',$error->errorInfo[2]);
+                    }
+                });
+                $this->assertEquals($beforeAtomicVoid,$voidState());
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$rejectPermit),'consumed_at'=>null]);
+                DB::beginTransaction();
+                try {
+                    $callReject($rejectArgs);
+                    $this->assertDatabaseHas('payments',['id'=>$reversalPayment->id,'void_requested_at'=>null,
+                        'voided_at'=>null,'void_decided_by'=>$receiver->id,'void_decision_notes'=>$rejectNotes]);
+                    $this->assertDatabaseHas('audit_events',['event'=>'payment.void_rejected','entity_id'=>(string)$reversalPayment->id,
+                        'actor_user_id'=>$receiver->id]);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$rejectPermit))->sole()->consumed_at);
+                    $this->assertDatabaseCount('financial_posting_operations',22);
+                } finally {
+                    DB::rollBack();
+                }
+                $this->assertEquals($beforeAtomicVoid,$voidState());
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$rejectPermit),'consumed_at'=>null]);
                 foreach ([
                     ['financial_append_source_ledger', ['payment_reversal', $reversalPayment->id, 'QA standalone reversal',
                         now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1370],
