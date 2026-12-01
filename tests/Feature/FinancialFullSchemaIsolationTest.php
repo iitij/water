@@ -2471,6 +2471,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$adjustmentPermit))->sole()->consumed_at);
             $lotId = (int) $adjusted['held_liability_id'];
             $this->assertGreaterThan(0, $lotId);
+            $lotBefore=DB::table('treasury_held_cash_liabilities')->orderBy('id')->get()->all();
+            $adjustmentRegistryBefore=DB::table('financial_posting_events')->orderBy('id')->get()->all();
+            $recognizedLot=DB::table('treasury_held_cash_liabilities')->where('id',$lotId)->sole();
+            $recognitionPeriod=(int) DB::table('financial_periods')->where('month','2026-11')->sole()->id;
+            DB::transaction(function () use ($recognizedLot,$recognitionPeriod): void {
+                try {
+                    $stmt=DB::connection()->getPdo()->prepare('CALL financial_record_held_cash(?,?,?,?,?,?,?,?,?,?,?,?,?)');
+                    try {
+                        $stmt->execute([$recognitionPeriod,'recognize',null,$recognizedLot->treasury_cash_adjustment_id,
+                            null,$recognizedLot->operation_uuid,null,null,null,null,'2026-11-25','2026-11-25 08:30:00',null]);
+                    } finally { $stmt->closeCursor(); }
+                    $this->fail('Standalone held recognition accepted.');
+                } catch (\\PDOException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertSame('Held cash request invalid',$error->errorInfo[2]);
+                }
+            });
+            $this->assertEquals($lotBefore,DB::table('treasury_held_cash_liabilities')->orderBy('id')->get()->all());
+            $this->assertEquals($adjustmentRegistryBefore,DB::table('financial_posting_events')->orderBy('id')->get()->all());
             $treasuryHttp($adjustmentPath, $adjustmentPayload, $treasuryReceiverToken)->assertOk()
                 ->assertJsonPath('held_liability_id', $lotId);
             $treasuryHttp($adjustmentPath, $adjustmentPayload + ['amount' => '1.00'], $treasuryReceiverToken)
@@ -5903,6 +5922,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                     $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$batchTicket))->sole()->consumed_at);
                     $after=$snapshot();
+                    $proofPeriod=(int) DB::table('financial_periods')->where('month','2027-01')->sole()->id;
+                    $proofUuid=array_key_first($members);
+                    $proofRefund=DB::table('payment_refunds')->where('disbursement_reference',$members[$proofUuid])->sole();
+                    DB::transaction(function () use ($proofPeriod,$proofRefund,$principals,$toId,$proofUuid,$incidentDate,$confirmation): void {
+                        try {
+                            $stmt=DB::connection()->getPdo()->prepare('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)');
+                            try {
+                                $stmt->execute([$proofPeriod,'prove_refund',$proofRefund->id,$principals['approve']->id,$toId,null,
+                                    $proofUuid,null,$incidentDate,'Completed refund proof',$confirmation,now()->utc()->format('Y-m-d H:i:s')]);
+                            } finally { $stmt->closeCursor(); }
+                            $this->fail('Standalone completed refund proof accepted.');
+                        } catch (\\PDOException $error) {
+                            $this->assertSame(1644,(int)$error->errorInfo[1]);
+                            $this->assertSame('Receipt correction request invalid',$error->errorInfo[2]);
+                        }
+                    });
+                    $this->assertEquals($after,$snapshot());
                     $this->assertFalse($incidents->postMixedResolution($as('approve'),(int)$toId,$proposalIds,$attestationIds,
                         $confirmation,$incidentNow)['registry_created']);
                     $this->assertEquals($after,$snapshot());

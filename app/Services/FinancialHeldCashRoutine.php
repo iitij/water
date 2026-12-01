@@ -105,7 +105,7 @@ final class FinancialHeldCashRoutine
                     END;
                     IF NOT COALESCE(p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
-                        AND BINARY p_kind IN (BINARY 'recognize', BINARY 'assign', BINARY 'authorize',
+                        AND BINARY p_kind IN (BINARY 'assign', BINARY 'authorize',
                             BINARY 'cancel', BINARY 'payout', BINARY 'credit', BINARY 'release_propose', BINARY 'release_withdraw', BINARY 'release_decide', BINARY 'release_activate'),0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash request invalid';
@@ -360,33 +360,6 @@ final class FinancialHeldCashRoutine
                                         'treasury_account_id',CAST(p_other AS SIGNED)),
                                     'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
-                    ELSEIF BINARY p_kind = BINARY 'recognize' THEN
-                        IF NOT COALESCE(p_target > 0,0) OR p_actor IS NOT NULL OR p_assignment IS NOT NULL
-                            OR p_other IS NOT NULL OR p_minor IS NOT NULL OR p_reference IS NOT NULL
-                            OR p_evidence IS NOT NULL OR p_stamp IS NOT NULL THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash recognition request invalid';
-                        END IF;
-                        SELECT a.id,t.id,t.amount_minor,e.source_hash INTO v_adjustment,v_posting,v_total,v_hash
-                            FROM treasury_cash_adjustments a JOIN treasury_postings t ON t.treasury_cash_adjustment_id = a.id
-                            JOIN financial_posting_operations o ON BINARY o.operation_uuid = BINARY p_uuid
-                            JOIN financial_posting_events e ON e.operation_uuid = o.operation_uuid
-                            WHERE a.id = p_target AND a.classification = 'unattributed_cash_held'
-                            AND a.amount_minor > 0 AND t.amount_minor = a.amount_minor AND t.kind = 'cash_count_adjustment'
-                            AND t.treasury_account_id = a.treasury_account_id AND t.effective_on = p_day
-                            AND a.adjusted_on = p_day AND o.scope_key = 'water' AND o.period_id = p_period AND o.effective_on = p_day
-                            AND e.scope_key = 'water' AND e.source_type = 'treasury_posting' AND e.leg = 'treasury'
-                            AND BINARY e.source_id = BINARY CAST(t.id AS CHAR) AND e.currency = 'YER'
-                            AND e.amount_minor = t.amount_minor AND REGEXP_LIKE(e.source_hash,'^[0-9a-f]{64}$','c')
-                            AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE x.operation_uuid = o.operation_uuid AND x.id <> e.id)
-                            FOR UPDATE;
-                        IF v_adjustment IS NULL OR EXISTS (SELECT 1 FROM treasury_held_cash_liabilities
-                            WHERE treasury_cash_adjustment_id = p_target OR treasury_posting_id = v_posting
-                            OR BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash recognition source invalid';
-                        END IF;
-                        INSERT INTO treasury_held_cash_liabilities (treasury_cash_adjustment_id,treasury_posting_id,
-                            operation_uuid,amount_minor,source_hash) VALUES (v_adjustment,v_posting,p_uuid,v_total,v_hash);
-                        SET v_result = LAST_INSERT_ID();
                     ELSE
                         IF BINARY p_kind IN (BINARY 'assign', BINARY 'authorize', BINARY 'cancel', BINARY 'payout', BINARY 'credit') THEN
                             IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
@@ -735,12 +708,6 @@ final class FinancialHeldCashRoutine
         foreach ($row as $key => $value) {
             if ((string) $actual->$key !== (string) $value) throw new \DomainException('held_cash_routine_result_mismatch');
         }
-    }
-
-    public function recognize(array $record): int
-    {
-        $id = $this->call('recognize', $record['operation_uuid'], target: $record['treasury_cash_adjustment_id']);
-        return (int) $this->verify('treasury_held_cash_liabilities', $record, $id)->id;
     }
 
     public function assign(array $row,?string $permit=null,?string $payload=null): void

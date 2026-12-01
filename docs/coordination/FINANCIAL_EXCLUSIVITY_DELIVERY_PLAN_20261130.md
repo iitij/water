@@ -356,3 +356,8 @@ Full schema at 24c0ee52a69058b5e14dfd34ada452cb4e89cde3 stopped after 1,902 asse
 ## Atomic refund group renewal candidate (2026-12-01)
 
 Candidate: a distinct independent permit binds the entire locked group renewal plan; MySQL derives and inserts all revisions under one procedure savepoint, consumes the group permit once, rejects individual group-member revisions, and rolls back the whole group on error. Single-member revisions require their own independent permit. The full-schema scenario exercises missing/changed permits, second-member failure and rollback, successful renewal and idempotent retry before signed settlement. Await CI; actual deployment and independent verifier transport remain unproven. No historical or production changes.
+
+
+## Retire redundant standalone financial evidence (2026-12-01)
+
+All three workflows passed at a5e8b10b869ef7591f14f85a5e1a1d5f0ed3521d (46672184486/46672184526/46672184605) and bc4f5e42a3478317bfa3ea0fbbfd0d5d10137d58 (46672855017/46672854966/46672854998), accepting completed refund documents and atomic group renewal within tested scope. Remove the public held recognition branch: signed cash adjustment already persists the source, registry and liability within one savepoint. Bound PHP may only verify that exact row. Remove the standalone completed refund proof branch: new bound completed refunds must use signed batch settlement; existing audit verification/replay and unbound synthetic fixture behavior remain. Tests exercise both retired raw actions, assert explicit rejection and unchanged evidence, and preserve successful signed parent workflows. CI pending. Invoice status clock, remaining exposed action inventory and actual hosting authority transport remain open. No production or historical changes.

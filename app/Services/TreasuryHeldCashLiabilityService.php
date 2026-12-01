@@ -66,9 +66,8 @@ final class TreasuryHeldCashLiabilityService
             ->lockForUpdate()->first();
         if ($created) {
             $this->need($row === null, 'held_cash_recognition_conflict');
-            return FinancialHeldCashRoutine::enabled()
-                ? app(FinancialHeldCashRoutine::class)->recognize($record)
-                : (int) DB::table('treasury_held_cash_liabilities')->insertGetId($record);
+            $this->need(! FinancialHeldCashRoutine::enabled(), 'held_cash_atomic_recognition_required');
+            return (int) DB::table('treasury_held_cash_liabilities')->insertGetId($record);
         }
         $this->need($row !== null, 'held_cash_legacy_recognition_required');
         foreach ($record as $key => $value) {

@@ -263,8 +263,7 @@ final class GatedRefundWriter
                 if ($reviewer !== null) {
                     if ($created) {
                         if (FinancialCashControlRoutine::enabled()) {
-                            app(FinancialReceiptCorrectionRoutine::class)->proveCompletedRefund($refund, $accountId,
-                                $uuid, (int) $reviewer->id, $confirmation);
+                            throw new DomainException('completed_refund_signed_source_required');
                         } else {
                             app(AuditLogger::class)->recordRequired('financial.completed_cash_refund', [
                                 'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
