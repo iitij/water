@@ -23,6 +23,9 @@ final class FinancialAdminActionProof
             return self::bankIntent($action,$id,$data);
         if (in_array($action,['collection_claim_clear','collection_late_bank_clear','collection_claim_preview','collection_late_bank_preview','collection_late_cash_clear','collection_late_cash_preview','collection_counted_clear','collection_counted_preview'],true))
             return self::collectionIntent($action,$id,$data);
+        if (in_array($action,['held_assign','held_authorize','held_cancel','held_payout','held_credit',
+            'held_release_propose','held_release_withdraw','held_release_activation'],true))
+            return self::heldIntent($action,$id,$data);
         if ($action==='reading_observation') return self::readingIntent($id,$data);
         if ($action==='meter_replace') {
             $keys=['subscriber_id','unique_code','path_number','initial_reading','installed_at','status','sync_uuid','removed_at','reason'];
@@ -152,6 +155,63 @@ final class FinancialAdminActionProof
         if ($action==='receipt_void_approve') unset($data['request_reason']);
         if ($action==='cash_receipt') $data['subscriber_id']=$id;
         return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$operation,'arguments'=>$args]]];
+    }
+
+    private static function heldIntent(string $action,int $id,array $data):array
+    {
+        $amount=['amount_minor','reference'];
+        $extra=match($action) {
+            'held_assign'=>[...$amount,'subscriber_id'],
+            'held_authorize'=>[...$amount,'assignment_uuid','executor_id'],
+            'held_payout','held_credit'=>[...$amount,'assignment_uuid'],
+            'held_release_propose'=>[...$amount,'credit_id'],
+            'held_release_activation'=>['proposal_uuid'],
+            'held_cancel','held_release_withdraw'=>[],
+        };
+        $keys=['operation_uuid','evidence',...$extra];
+        if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
+            throw new DomainException('admin_held_fields');
+        foreach ($data as $key=>$value) {
+            if (in_array($key,['amount_minor','subscriber_id','executor_id','credit_id'],true)) {
+                if (!is_int($value) || $value<=0) throw new DomainException('admin_held_fields');
+            } else {
+                if (!is_string($value)) throw new DomainException('admin_held_fields');
+                $data[$key]=trim($value);
+                if (str_ends_with($key,'uuid') && !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/',$data[$key]))
+                    throw new DomainException('admin_held_fields');
+            }
+        }
+        $release=str_starts_with($action,'held_release_');
+        $args=['uuid'=>$data['operation_uuid'],'evidence'=>$data['evidence']];
+        if (!$release) $args['day']=now('Asia/Aden')->toDateString();
+        if ($release) $args['account_id']=$id;
+        if ($action==='held_assign') $args['liability_id']=$id;
+        if (isset($data['assignment_uuid'])) {
+            $assignment=\Illuminate\Support\Facades\DB::table('treasury_held_cash_assignments')
+                ->where('operation_uuid',$data['assignment_uuid'])->first();
+            if (!$assignment || (int)$assignment->liability_id!==$id) throw new DomainException('admin_held_assignment');
+            $args['assignment_uuid']=$data['assignment_uuid'];
+        }
+        if ($action==='held_cancel') {
+            $authorization=\Illuminate\Support\Facades\DB::table('treasury_held_cash_payout_authorizations as p')
+                ->join('treasury_held_cash_assignments as a','a.operation_uuid','=','p.assignment_uuid')
+                ->where('p.operation_uuid',$data['operation_uuid'])->where('a.liability_id',$id)->exists();
+            if (!$authorization) throw new DomainException('admin_held_assignment');
+        }
+        foreach (['subscriber_id','executor_id','credit_id','proposal_uuid','reference'] as $key)
+            if (array_key_exists($key,$data)) $args[$key]=$data[$key];
+        if (isset($data['amount_minor'])) $args['minor']=$data['amount_minor'];
+        $path=match($action) {
+            'held_assign'=>'api/treasury/held-cash-liabilities/'.$id.'/assignments',
+            'held_authorize'=>'api/treasury/held-cash/payout-authorizations',
+            'held_cancel'=>'api/treasury/held-cash/payout-cancellations',
+            'held_payout'=>'api/treasury/held-cash/payouts',
+            'held_credit'=>'api/treasury/held-cash/credits',
+            'held_release_propose'=>'api/treasury/accounts/'.$id.'/held-release-proposals',
+            'held_release_withdraw'=>'api/treasury/accounts/'.$id.'/held-release-withdrawals',
+            'held_release_activation'=>'api/treasury/accounts/'.$id.'/held-release-activations',
+        };
+        return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$action,'arguments'=>$args]]];
     }
 
     private static function collectionIntent(string $action,int $id,array $data): array
@@ -406,7 +466,7 @@ final class FinancialAdminActionProof
             return $p['actor'];
         }
         if ($bankPath) throw new DomainException('admin_bank_worker_required');
-        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-bank|clear-cash)|noncash-claims\/[1-9][0-9]*\/clear|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters(?:\/[1-9][0-9]*\/replace)?)\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/(?:cash-counts|held-release-(?:proposals|withdrawals|activations))|cash-counts\/[1-9][0-9]*\/(?:review|adjustment)|held-cash-liabilities\/[1-9][0-9]*\/assignments|held-cash\/(?:payout-authorizations|payout-cancellations|payouts|credits))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-bank|clear-cash)|noncash-claims\/[1-9][0-9]*\/clear|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters(?:\/[1-9][0-9]*\/replace)?)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];
@@ -432,7 +492,8 @@ final class FinancialAdminActionProof
             && hash_equals($p['authority'],self::hash($request->json()->all()))) return $p['actor'];
         if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment','cash_session_decision','cash_handover',
                 'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject','collection_settlement','collection_settlement_preview',
-                'receipt_void_request','receipt_void','receipt_void_reject','invoice_cancel','cash_refund','bank_refund','receipt_transfer','cash_receipt'],true)
+                'receipt_void_request','receipt_void','receipt_void_reject','invoice_cancel','cash_refund','bank_refund','receipt_transfer','cash_receipt',
+                'held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_activation'],true)
             || !hash_equals($p['authority'],self::hash($body)) || !hash_equals($p['authority'],self::hash($request->json()->all())))
             throw new DomainException('admin_action_authority_binding');
         return $p['actor'];

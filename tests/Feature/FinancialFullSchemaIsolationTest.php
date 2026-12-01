@@ -3458,9 +3458,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'ticket_hash'=>hash('sha256',$activationTicket),'consumed_at'=>null]);
                     $this->assertSame(0,DB::transactionLevel());
                 }
-                $decision=$heldReleaseHttp($treasuryReceiverToken,'held_release_activation',
-                    ['account_id'=>$toId,'proposal_uuid'=>$decisionProposal,'uuid'=>$decisionUuid,'evidence'=>$decisionEvidence],
-                    $activationTicket,'activations',['proposal_uuid'=>$decisionProposal,'operation_uuid'=>$decisionUuid,'evidence'=>$decisionEvidence]);
+                $decision=$adminAction($approver,'held_release_activation',(int)$toId,
+                    ['proposal_uuid'=>$decisionProposal,'operation_uuid'=>$decisionUuid,'evidence'=>$decisionEvidence]);
                 $this->actingAs($approver,'sanctum');
                 $this->assertTrue($decision['created']);
                 $this->assertTrue($decision['active_release_recorded']);
@@ -3468,7 +3467,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('held_cash_release_journal',['operation_uuid'=>$decisionUuid,'proposal_uuid'=>$decisionProposal,
                     'before_minor'=>0,'after_minor'=>1,'actor_id'=>$approver->id]);
                 $this->assertDatabaseCount('held_cash_active_releases',1);
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$activationTicket))->sole()->consumed_at);
+                // The signed admin dispatch consumed its own independently issued permit.
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$activationTicket),'consumed_at'=>null]);
                 $this->assertFalse($activate(null)['created']);
                 $this->assertDatabaseCount('held_cash_active_releases',1);
                 $liquidity=app(\App\Services\HeldCashReleaseReadiness::class)->withinPreview($toId,$postingNow,

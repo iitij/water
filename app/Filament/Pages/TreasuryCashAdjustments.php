@@ -42,6 +42,7 @@ final class TreasuryCashAdjustments extends Page
     protected function getHeaderActions(): array
     {
         return [
+            ...$this->heldActions(),
             Action::make('record_cash_count')
                 ->label('تسجيل جرد نقدي')
                 ->visible(fn (): bool => self::canAccess())
@@ -130,6 +131,55 @@ final class TreasuryCashAdjustments extends Page
                     Notification::make()->success()->title('تم اعتماد تسوية الجرد وترحيلها')->send();
                 }),
         ];
+    }
+
+    private function heldActions():array
+    {
+        $labels=['held_assign'=>'إثبات ملكية النقد المحتجز','held_authorize'=>'تصريح صرف النقد المحتجز',
+            'held_cancel'=>'إلغاء تصريح الصرف','held_payout'=>'إثبات الصرف الفعلي','held_credit'=>'تخصيص النقد لحساب المشترك',
+            'held_release_propose'=>'اقتراح تحرير النقد','held_release_withdraw'=>'سحب اقتراح التحرير',
+            'held_release_activation'=>'اعتماد تفعيل التحرير'];
+        $actions=[];
+        foreach ($labels as $operation=>$label) {
+            $release=str_starts_with($operation,'held_release_');
+            $existingUuid=in_array($operation,['held_cancel','held_payout','held_release_withdraw'],true);
+            $form=[
+                $release?Select::make('target_id')->label('الخزينة')->options(fn()=>$this->accountOptions())->searchable()->required()
+                    :TextInput::make('target_id')->label('رقم الالتزام المحتجز')->required()->integer()->minValue(1),
+                $existingUuid?TextInput::make('operation_uuid')->label($operation==='held_release_withdraw'?'معرّف الاقتراح':'معرّف تصريح الصرف')->required()->rules(['uuid'])
+                    :Hidden::make('operation_uuid')->default(fn()=>(string)Str::uuid())->required()->rules(['uuid']),
+            ];
+            if (in_array($operation,['held_assign','held_authorize','held_payout','held_credit','held_release_propose'],true)) {
+                $form[]=TextInput::make('amount_minor')->label('المبلغ بأصغر وحدة نقدية (100 = 1 ريال)')->integer()->minValue(1)->maxValue(999999999999)->required();
+                $form[]=TextInput::make('reference')->label('مرجع المستند')->minLength(3)->maxLength(150)->required();
+            }
+            if ($operation==='held_assign') $form[]=TextInput::make('subscriber_id')->label('رقم المشترك')->integer()->minValue(1)->required();
+            if (in_array($operation,['held_authorize','held_payout','held_credit'],true))
+                $form[]=TextInput::make('assignment_uuid')->label('معرّف إثبات الملكية')->rules(['uuid'])->required();
+            if ($operation==='held_authorize') $form[]=TextInput::make('executor_id')->label('رقم منفذ الصرف المستقل')->integer()->minValue(1)->required();
+            if ($operation==='held_release_propose') $form[]=TextInput::make('credit_id')->label('رقم مستند التخصيص')->integer()->minValue(1)->required();
+            if ($operation==='held_release_activation') $form[]=TextInput::make('proposal_uuid')->label('معرّف اقتراح التحرير')->rules(['uuid'])->required();
+            $form[]=Textarea::make('evidence')->label('الدليل المستقل')->minLength(20)->maxLength(4000)->required();
+            $actions[]=Action::make($operation)->label($label)
+                ->visible(fn()=>self::canAccess() && config('database.financial_admin_bridge_worker')===true
+                    && ($operation!=='held_release_activation' || config('financial_candidate.active_held_release')===true))
+                ->form($form)->requiresConfirmation()->action(function(array $data) use($operation):void {
+                    abort_unless(self::canAccess() && config('database.financial_admin_bridge_worker')===true,403);
+                    $id=(int)$data['target_id'];
+                    unset($data['target_id']);
+                    foreach (['amount_minor','subscriber_id','executor_id','credit_id'] as $key)
+                        if (isset($data[$key])) $data[$key]=(int)$data[$key];
+                    foreach (['operation_uuid','assignment_uuid','proposal_uuid'] as $key)
+                        if (isset($data[$key])) $data[$key]=strtolower($data[$key]);
+                    try {
+                        app(\App\Services\FinancialAdminBridge::class)->execute($operation,$id,$data);
+                    } catch (DomainException $error) {
+                        throw ValidationException::withMessages(['data'=>$error->getMessage()]);
+                    }
+                    Notification::make()->success()->title('تم تسجيل العملية المعتمدة')->body('معرّف العملية: '.$data['operation_uuid'])->send();
+                });
+        }
+        return $actions;
     }
 
     private function accountOptions(): array
