@@ -187,7 +187,7 @@ final class FinancialCashSessionRoutine
                         END IF;
                     ELSE
                         IF p_collector IS NOT NULL OR p_square IS NOT NULL OR p_account IS NOT NULL
-                            OR p_reference IS NOT NULL OR p_evidence IS NOT NULL THEN
+                            OR p_reference IS NOT NULL OR (BINARY p_action=BINARY 'close' AND p_evidence IS NOT NULL) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session transition invalid';
                         END IF;
                         SELECT id, user_id, session_date, state, opening_amount
@@ -225,6 +225,29 @@ final class FinancialCashSessionRoutine
                                 OR (BINARY p_action = BINARY 'reject' AND CHAR_LENGTH(TRIM(COALESCE(p_notes,''))) < 10) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session decision invalid';
                             END IF;
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session decision independent permit required';
+                            END IF;
+                            SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session decision independent permit required';
+                            END IF;
+                            SET permit_doc=CAST(permit_payload AS JSON);
+                            SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            SELECT JSON_OBJECT('collector_id',user_id,'session_date',CAST(session_date AS CHAR),
+                                    'expected_minor',CAST(expected_amount*100 AS SIGNED),'counted_minor',CAST(counted_amount*100 AS SIGNED),
+                                    'variance_minor',CAST(variance_amount*100 AS SIGNED),'closed_at',CAST(closed_at AS CHAR),
+                                    'notes',p_notes,'state',state) INTO after_payload FROM cash_sessions WHERE id=p_id FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(permit_doc)=11 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                                'operation','cash_session_decision','scope','water','currency','YER','actor_id',p_actor,
+                                'session_id',p_id,'action',p_action,'effective_on',CAST(p_day AS CHAR),
+                                'period_id',p_period,'period_version',period_version,'fence_epoch',scope_epoch,
+                                'document',after_payload)),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session decision permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(permit_ticket,'cash_session_decision',p_actor,p_period,SHA2(permit_payload,256));
                             UPDATE cash_sessions SET state = IF(BINARY p_action = BINARY 'approve','approved','rejected'),
                                 approved_at = IF(BINARY p_action = BINARY 'approve',p_recorded,NULL),
                                 approved_by = p_actor, approval_notes = p_notes, updated_at = p_recorded WHERE id = p_id;
@@ -352,9 +375,37 @@ final class FinancialCashSessionRoutine
         return $session;
     }
 
-    public function transition(CashSession $expected, User $actor, string $action, ?int $minor, ?string $notes): bool
+    public static function decisionPayload(CashSession $session, User $actor, bool $approve, ?string $notes): string
     {
-        $actual = $this->call($action, (int) $expected->id, (int) $actor->id, null, null, $minor, null, null, null, $notes);
+        $context=FinancialWriteGate::currentContext();
+        $driver=$session->getConnection()->getDriverName();
+        $minor=fn(string $field)=>Cash::stored($session->getRawOriginal($field),$driver,\App\Support\DecimalDomain::D14,true);
+        return CashRefundPermitIssuer::payload(['operation'=>'cash_session_decision','scope'=>'water','currency'=>'YER',
+            'actor_id'=>(int)$actor->id,'session_id'=>(int)$session->id,'action'=>$approve?'approve':'reject',
+            'effective_on'=>$context['effective_on'],'period_id'=>$context['period_id'],
+            'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],
+            'document'=>['collector_id'=>(int)$session->user_id,'session_date'=>$session->session_date->toDateString(),
+                'expected_minor'=>$minor('expected_amount'),'counted_minor'=>$minor('counted_amount'),
+                'variance_minor'=>$minor('variance_amount'),'closed_at'=>$session->getRawOriginal('closed_at'),
+                'notes'=>$notes,'state'=>$session->getRawOriginal('state')]]);
+    }
+
+    public function transition(CashSession $expected, User $actor, string $action, ?int $minor, ?string $notes,
+        ?string $permit=null,?string $payload=null): bool
+    {
+        $evidence=null;
+        if ($action!=='close') {
+            if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit) || $payload===null) {
+                throw new \DomainException('cash_session_decision_independent_permit_required');
+            }
+            $evidence=json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
+        }
+        try {
+            $actual = $this->call($action, (int) $expected->id, (int) $actor->id, null, null, $minor, null, null, $evidence, $notes);
+        } catch (\PDOException $error) {
+            if ($action==='close') throw $error;
+            throw new \DomainException('cash_session_decision_permit_rejected',0,$error);
+        }
         foreach ($expected->getDirty() as $key => $value) {
             if ($key === 'updated_at') continue;
             $stored = $actual->getAttributes()[$key] ?? null;

@@ -33,12 +33,12 @@ class CashSessionService
     /** Evidence lifecycle: the scope fence precedes issuance, actor and till locks.
      * Funded opening remains with its existing dedicated posting writer.
      */
-    private function lifecycle(?User $actor, ?CashSession $session, string $action, callable $work): CashSession
+    private function lifecycle(?User $actor, ?CashSession $session, string $action, callable $work): CashSession|string
     {
         $candidate = config('database.financial_http_write_worker') === true
             || config('financial_candidate.cash_session_lifecycle') === true;
         if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
-            return DB::transaction(function () use ($actor, $session, $work): CashSession {
+            return DB::transaction(function () use ($actor, $session, $work): CashSession|string {
                 if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                     throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException('financial_scope_configured_retry');
                 }
@@ -51,7 +51,7 @@ class CashSessionService
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
         try {
             return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-                function () use ($actor, $session, $action, $work, $date): CashSession {
+                function () use ($actor, $session, $action, $work, $date): CashSession|string {
                     if (! app(FinancialSourceInsertProtection::class)->active()
                         || ! app(SessionTransferDestinationProtection::class)->active()) {
                         throw new \DomainException('cash_session_write_protection_missing');
@@ -393,7 +393,21 @@ class CashSessionService
         bool $approve,
         User $approver,
         ?string $notes = null,
+        ?string $permit = null,
     ): CashSession {
+        return $this->decideProcess($session,$approve,$approver,$notes,$permit,null);
+    }
+
+    public function prepareDecision(CashSession $session,bool $approve,User $approver,?string $notes=null): string
+    {
+        CompletedCashRefundRequest::authenticated($approver);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->decideProcess($session,$approve,$approver,$notes,null,$connection);
+    }
+
+    private function decideProcess(CashSession $session,bool $approve,User $approver,?string $notes,
+        ?string $permit,?int $verifier): CashSession|string
+    {
         $notes = $notes === null ? null : trim($notes);
         if (! $approve && mb_strlen($notes ?? '') < 10) {
             throw ValidationException::withMessages([
@@ -406,7 +420,7 @@ class CashSessionService
             ]);
         }
 
-        return $this->lifecycle($approver, $session, 'decide', function (User $approver, CashSession $session) use ($approve, $notes) {
+        return $this->lifecycle($approver, $session, 'decide', function (User $approver, CashSession $session) use ($approve, $notes,$permit,$verifier) {
             // Read and check the state under the same row lock as the decision.
             // A stale web form or a retried mobile request must not reverse a
             // decision already made by another supervisor.
@@ -421,6 +435,15 @@ class CashSessionService
             }
             abort_unless($session->isClosed(), 409, 'اتُّخذ قرار لهذا الصندوق بالفعل. حدّث القائمة.');
 
+            $payload=null;
+            if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                $payload=FinancialCashSessionRoutine::decisionPayload($session,$approver,$approve,$notes);
+                if ($verifier!==null) {
+                    $context=FinancialWriteGate::currentContext();
+                    return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$approver->id,
+                        $context['period_id'],$payload,'cash_session_decision');
+                }
+            }
             $before = $this->summary($session);
             $saved = $session->fill([
                 'state' => $approve ? CashSession::STATE_APPROVED : CashSession::STATE_REJECTED,
@@ -429,7 +452,7 @@ class CashSessionService
                 'approval_notes' => $notes,
             ]);
             $saved = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
-                ? app(FinancialCashSessionRoutine::class)->transition($session, $approver, $approve ? 'approve' : 'reject', null, $notes)
+                ? app(FinancialCashSessionRoutine::class)->transition($session, $approver, $approve ? 'approve' : 'reject', null, $notes,$permit,$payload)
                 : $session->save();
 
             if (! $saved) {

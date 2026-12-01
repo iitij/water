@@ -150,6 +150,7 @@ class CashSessionController extends ApiController
 
         $data = $request->validate([
             'approve' => ['required', 'boolean'],
+            'decision_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'notes' => [
                 Rule::requiredIf(fn () => ! $request->boolean('approve')),
                 'nullable', 'string', 'max:1000',
@@ -162,6 +163,7 @@ class CashSessionController extends ApiController
             (bool) $data['approve'],
             $request->user(),
             $data['notes'] ?? null,
+            $data['decision_permit'] ?? null,
         );
 
         return response()->json([

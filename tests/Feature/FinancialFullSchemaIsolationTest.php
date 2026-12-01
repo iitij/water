@@ -1950,6 +1950,30 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', 7);
             $this->assertSame(0, DB::transactionLevel());
             $sessions = app(\App\Services\CashSessionService::class);
+            $issueIndependentPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    return $action($principal);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
+            $issueSessionDecision=fn(\App\Models\User $principal,int $id,bool $approve=true,?string $notes=null)=>
+                $issueIndependentPermit($principal,fn($actor)=>$sessions->prepareDecision(\App\Models\CashSession::findOrFail($id),$approve,$actor,$notes));
             $rawSessionId = (int) $funded['session']->id;
             $rawSessionBefore = DB::table('cash_sessions')->where('id', $rawSessionId)->sole();
             try {
@@ -1978,7 +2002,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame('10.25', $session->expected_amount);
             $this->assertSame('0.00', $session->variance_amount);
             $treasuryHttp($sessionPath.'/approve', ['approve' => true], $collectorToken)->assertForbidden();
-            $treasuryHttp($sessionPath.'/approve', ['approve' => true], $treasuryReceiverToken)->assertOk();
+            $decisionBefore=DB::table('cash_sessions')->where('id',$session->id)->sole();
+            $treasuryHttp($sessionPath.'/approve',['approve'=>true],$treasuryReceiverToken)->assertStatus(409);
+            try {
+                DB::transaction(fn()=>DB::statement('CALL financial_transition_cash_session(?,?,?,?,?,?,?,?,?,?,?,?,?)',[
+                    DB::table('financial_periods')->where('month','2026-11')->sole()->id,'approve',$session->id,$receiver->id,
+                    null,null,null,null,null,null,null,'2026-11-25','2026-11-25 08:30:00']));
+                $this->fail('Raw cash session decision without independent permit accepted.');
+            } catch (\Illuminate\Database\QueryException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Cash session decision independent permit required',$error->errorInfo[2]);
+            }
+            $sessionPermit=$issueSessionDecision($receiver,(int)$session->id);
+            $treasuryHttp($sessionPath.'/approve',['approve'=>false,'notes'=>'Synthetic mismatched decision',
+                'decision_permit'=>$sessionPermit],$treasuryReceiverToken)->assertStatus(409);
+            $this->assertEquals($decisionBefore,DB::table('cash_sessions')->where('id',$session->id)->sole());
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$sessionPermit),'consumed_at'=>null]);
+            $treasuryHttp($sessionPath.'/approve', ['approve' => true,'decision_permit'=>$sessionPermit], $treasuryReceiverToken)->assertOk();
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$sessionPermit))->sole()->consumed_at);
             $treasuryHttp($sessionPath.'/approve', ['approve' => false,
                 'notes' => 'Synthetic rejected stale decision'], $treasuryReceiverToken)->assertStatus(409);
             $session = $session->fresh();
@@ -2048,7 +2089,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 '10000001-1111-4111-8111-111111111111', $postingNow,null,null,$shortFundingPermit);
             $shortSession = $sessions->close($shortFund['session'], '8.00', 'Synthetic shortage count', $shortCollector);
             $this->assertSame('-2.00', $shortSession->variance_amount);
-            $shortSession = $sessions->decide($shortSession, true, $receiver);
+            $shortSession = $sessions->decide($shortSession, true, $receiver,null,$issueSessionDecision($receiver,(int)$shortSession->id));
             $shortHandoverData=['amount'=>'8.00','reference'=>'QA-SHORT-HANDOVER','received_on'=>'2026-11-25',
                 'evidence'=>'Synthetic physical shortage handover','treasury_account_id'=>$fromId,'operation_uuid'=>'10000002-1111-4111-8111-111111111111'];
             $shortHandoverPermit=$issueHandoverPermit($actor,(int)$shortSession->id,$shortHandoverData);
@@ -2059,28 +2100,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $runtimeActor = \App\Models\User::query()->findOrFail($actor->id);
             $runtimeReceiver = \App\Models\User::query()->findOrFail($receiver->id);
             $this->actingAs($runtimeActor, 'sanctum');
-            $issueIndependentPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string {
-                $settings=array_replace($verifierSettings,[
-                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
-                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
-                    'database.financial_front_read_worker'=>false,
-                ]);
-                $prior=[];
-                foreach ($settings as $key=>$value) $prior[$key]=config($key);
-                try {
-                    $db->setDefaultConnection('full_refund_verifier');
-                    config($settings);
-                    app('auth')->forgetGuards();
-                    $principal=\App\Models\User::findOrFail($principal->id);
-                    $this->actingAs($principal,'sanctum');
-                    return $action($principal);
-                } finally {
-                    $use('runtime');
-                    $db->purge('full_refund_verifier');
-                    config($prior);
-                    app('auth')->forgetGuards();
-                }
-            };
             $recoveryUuid = '10000003-1111-4111-8111-111111111111';
             $recoveryProposal = app(\App\Services\CustodyShortageRecoveryProposal::class);
             $recovery = app(\App\Services\CustodyShortageRecoveryWriter::class);
@@ -2251,7 +2270,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 '10000004-1111-4111-8111-111111111111', $postingNow,null,null,$surplusFundingPermit);
             $surplusSession = $sessions->close($surplusFund['session'], '12.00', 'Synthetic surplus count', $surplusCollector);
             $this->assertSame('2.00', $surplusSession->variance_amount);
-            $surplusSession = $sessions->decide($surplusSession, true, $receiver);
+            $surplusSession = $sessions->decide($surplusSession, true, $receiver,null,$issueSessionDecision($receiver,(int)$surplusSession->id));
             $surplusHandoverData=['amount'=>'12.00','reference'=>'QA-SURPLUS-HANDOVER','received_on'=>'2026-11-25',
                 'evidence'=>'Synthetic surplus physical handover','treasury_account_id'=>$fromId,'operation_uuid'=>'10000005-1111-4111-8111-111111111111'];
             $surplusHandoverPermit=$issueHandoverPermit($actor,(int)$surplusSession->id,$surplusHandoverData);
@@ -4673,7 +4692,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($lossSessionPath.'/close', ['counted_amount' => '0.40'],
                     $lossCollectorHeaders)->assertOk()->assertJsonPath('cash_session.variance_amount', '-0.60');
                 app('auth')->forgetGuards();
-                $this->postJson($lossSessionPath.'/approve', ['approve' => true], $reviewHeaders)->assertOk();
+                $this->postJson($lossSessionPath.'/approve', ['approve' => true,'decision_permit'=>$issueSessionDecision($receiver,(int)$lossSessionId)], $reviewHeaders)->assertOk();
                 app('auth')->forgetGuards();
                 $lossHandover = ['amount' => '0.40', 'reference' => 'QA-JAN-LOSS-HANDOVER',
                     'received_on' => '2027-01-31', 'evidence' => 'Synthetic physical cash handover evidence',
@@ -5106,7 +5125,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('financial_posting_events', 46);
                 $sessionPath = '/api/cash-sessions/'.$newSessionId;
                 app('auth')->forgetGuards();
-                $this->postJson($sessionPath.'/approve', ['approve' => true], $reviewHeaders)->assertOk();
+                $this->postJson($sessionPath.'/approve', ['approve' => true,'decision_permit'=>$issueSessionDecision($receiver,(int)$newSessionId)], $reviewHeaders)->assertOk();
                 $handover = array_replace($lossHandover, ['amount' => '0.07', 'reference' => 'QA-COUNTED-RECEIPT',
                     'operation_uuid' => '73000000-0000-4000-8000-000000000001']);
                 app('auth')->forgetGuards();
