@@ -3938,6 +3938,46 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(-10, (int) $refundResult['posting']['amount_minor']);
                 $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('refund.id', $refundResult['refund']['id']);
+                // Exercise the cash source procedure inside a disposable transaction.
+                // This is not yet a complete cash outflow: the treasury reservation
+                // and incident authorization remain the next atomic boundary.
+                $cashSourceState=$bankRefundState();
+                DB::beginTransaction();
+                try {
+                    $stmt=DB::connection()->getPdo()->prepare('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)');
+                    $cashRefundId=null;
+                    try {
+                        $stmt->execute([$bankRefundPeriod,'refund',$creditReceiptId,$receiver->id,null,5,
+                            'QA-JAN-CASH-ATOMIC-SOURCE','treasury_cash',$refundPayload['disbursed_on'],
+                            'Synthetic cash refund source atomicity test','Synthetic cash source rollback evidence',
+                            now()->utc()->format('Y-m-d H:i:s')]);
+                        do {
+                            if ($stmt->columnCount()>0) foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                                if (isset($row['cash_refund_id'])) $cashRefundId=(int)$row['cash_refund_id'];
+                            }
+                        } while ($stmt->nextRowset());
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                    $this->assertNotNull($cashRefundId);
+                    $this->assertDatabaseHas('payment_refunds',['id'=>$cashRefundId,'method'=>'treasury_cash']);
+                    $this->assertDatabaseHas('transactions',['reference_type'=>\App\Models\PaymentRefund::class,
+                        'reference_id'=>$cashRefundId,'type'=>'payment_refund','amount'=>'-0.05']);
+                    $this->assertSame(15,$ledger->accountBalanceMinor($autoSubscriber));
+                    $this->assertDatabaseHas('audit_events',['event'=>'payment.refunded','entity_id'=>(string)$cashRefundId]);
+                    try {
+                        DB::statement('CALL financial_append_source_ledger(?,?,?,?,?)',[
+                            'payment_refund',$cashRefundId,'Duplicate component call',now()->utc()->format('Y-m-d H:i:s'),$bankRefundPeriod]);
+                        $this->fail('Standalone cash refund ledger write accepted.');
+                    } catch (QueryException $error) {
+                        $this->assertSame(1644,(int)$error->errorInfo[1]);
+                        $this->assertStringContainsString('Refund ledger requires source operation',$error->getMessage());
+                    }
+                } finally {
+                    DB::rollBack();
+                }
+                $this->assertSame($cashSourceState,$bankRefundState());
+                $this->assertSame(20,$ledger->accountBalanceMinor($autoSubscriber));
                 $this->travelTo(\Carbon\Carbon::instance($reversalNow));
                 $this->assertDatabaseCount('payment_refunds', 1);
                 $this->assertSame(20, $ledger->accountBalanceMinor($autoSubscriber));

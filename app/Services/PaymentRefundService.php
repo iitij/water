@@ -143,8 +143,15 @@ final class PaymentRefundService
             } elseif (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Refund document was not persisted.');
             }
-            $movement = $ledger->recordTransaction($subscriber, 'payment_refund',
-                $money->negate()->decimal(), 'استرداد رصيد دائن - '.$reference, $refund, correctionWriter: $gatedWriter);
+            $movement = FinancialCashControlRoutine::enabled()
+                ? Transaction::query()->where('reference_type',PaymentRefund::class)
+                    ->where('reference_id',$refund->id)->where('type','payment_refund')->lockForUpdate()->sole()
+                : $ledger->recordTransaction($subscriber, 'payment_refund',
+                    $money->negate()->decimal(), 'استرداد رصيد دائن - '.$reference, $refund, correctionWriter: $gatedWriter);
+            if ((int)$movement->subscriber_id!==(int)$subscriber->id || $movement->meter_id!==null
+                || \App\Support\AccountMoney::stored($movement)!==-$requested) {
+                throw new \DomainException('refund_ledger_effect_mismatch');
+            }
             $allocator->recalculateInvoices($subscriber);
             $after = $ledger->accountBalanceMinor($subscriber);
             if ($after !== FinancialAmount::add($before, -$requested) || $after < 0 || $openInvoices()) {

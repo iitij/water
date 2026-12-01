@@ -944,6 +944,15 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT doc_value AS atomic_refund_id,transfer_revision_from AS allocation_revision;
                             LEAVE main;
                         END IF;
+                        -- For cash, preserve the parent writer's existing reservation and incident checks.
+                        -- The document and subscriber ledger must nevertheless never be independently created.
+                        SET doc_value=LAST_INSERT_ID();
+                        CALL financial_apply_source_ledger('payment_refund',doc_value,
+                            CONCAT('استرداد رصيد دائن - ',p_reference),p_recorded,p_period);
+                        CALL financial_refresh_subscriber_balance(subscriber_value,p_period);
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS cash_refund_id;
+                        LEAVE main;
                     ELSE
                         IF NOT COALESCE(p_destination > 0 AND p_destination <> subscriber_value
                             AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)), 0)
@@ -1279,12 +1288,25 @@ final class FinancialReceiptCorrectionRoutine
             FinancialWriteGate::recordRegistryWrite($context,$uuid,$operation->payload_hash,2);
             return $actual;
         }
-        $actual = PaymentRefund::query()->findOrFail($this->call([
-            $context['period_id'], 'refund', $expected->payment_id, $expected->recorded_by, null,
-            \App\Support\FinancialAmount::parse($expected->amount)->minor,
-            $expected->disbursement_reference, $expected->method, $expected->disbursed_on->toDateString(),
-            $expected->reason, $expected->evidence, now()->utc()->format('Y-m-d H:i:s'),
-        ]));
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
+        $id=null;
+        try {
+            $statement->execute([
+                $context['period_id'],'refund',$expected->payment_id,$expected->recorded_by,null,
+                \App\Support\FinancialAmount::parse($expected->amount)->minor,
+                $expected->disbursement_reference,$expected->method,$expected->disbursed_on->toDateString(),
+                $expected->reason,$expected->evidence,now()->utc()->format('Y-m-d H:i:s'),
+            ]);
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    if (array_key_exists('cash_refund_id',$row)) $id=(int)$row['cash_refund_id'];
+                }
+            } while ($statement->nextRowset());
+        } finally {
+            $statement->closeCursor();
+        }
+        $actual=PaymentRefund::query()->findOrFail($id);
         $this->verify($actual, $expected, ['payment_id', 'subscriber_id', 'recorded_by']);
         if ($actual->disbursed_on->toDateString() !== $expected->disbursed_on->toDateString()
             || $actual->disbursement_reference !== $expected->disbursement_reference || $actual->method !== $expected->method) {

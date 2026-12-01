@@ -144,9 +144,8 @@ final class FinancialLedgerInsertRoutine
                 IF BINARY p_type IN (BINARY 'invoice', BINARY 'invoice_reversal') THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice ledger requires atomic issuance or cancellation';
                 END IF;
-                IF BINARY p_type=BINARY 'payment_refund' AND EXISTS (SELECT 1 FROM payment_refunds
-                    WHERE id=p_source AND BINARY method=BINARY 'bank_transfer' FOR UPDATE) THEN
-                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
+                IF BINARY p_type=BINARY 'payment_refund' THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund ledger requires source operation';
                 END IF;
                 CALL financial_apply_source_ledger(p_type,p_source,p_description,p_recorded_at,p_period);
             END
