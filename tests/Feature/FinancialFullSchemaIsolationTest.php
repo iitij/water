@@ -5948,10 +5948,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $db->setDefaultConnection($admin);
                 try {
                     $principals=[];
+                    $incidentTokens=[];
                     foreach (['requester','decision','counter','count_reviewer','proposal','renewal','document','bytes','attest','approve'] as $role) {
                         $principal=\App\Models\User::factory()->create(['role'=>'admin']);
                         $principal->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin','web'));
                         $principals[$role]=$principal;
+                        $incidentTokens[$role]=$principal->createToken('qa-incident-'.$role)->plainTextToken;
                     }
                 } finally {
                     $use('runtime');
@@ -5981,6 +5983,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         app('auth')->forgetGuards();
                     }
                 };
+                $incidentPermit=function(string $role,string $operation,array $args,?string $subject=null) use ($withVerifier,$incidentTokens): string {
+                    return $withVerifier(function() use ($role,$operation,$args,$subject,$incidentTokens): string {
+                        app('auth')->forgetGuards();
+                        $headers=['Authorization'=>'Bearer '.$incidentTokens[$role]];
+                        $payload=['financial_request'=>['operation'=>$operation,'arguments'=>$args]];
+                        $invalid=$payload;
+                        $invalid['financial_request']['arguments']['actor_id']=123456;
+                        $this->postJson('/api/financial-authority/reading-invoice',$invalid,$headers)->assertStatus(409);
+                        return $this->postJson('/api/financial-authority/reading-invoice',$payload,$headers)->assertOk()
+                            ->assertJsonPath('operation',$operation)->assertJsonPath($subject===null?'operation_uuid':'subject',$subject??$args['uuid'])
+                            ->json('permit');
+                    });
+                };
                 $incidents=app(\App\Services\CompletedCashRefundRequest::class);
                 $members=['79000000-0000-4000-8000-000000000001'=>'QA-INCIDENT-ATOMIC-ONE',
                     '79000000-0000-4000-8000-000000000002'=>'QA-INCIDENT-ATOMIC-TWO'];
@@ -5992,7 +6007,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $requester=$as('requester');
                         $intent=$incidents::intent((int)$creditReceiptId,(int)$toId,'0.05',$reference,$incidentDate,
                             'Synthetic completed cash incident','Synthetic physical disbursement source evidence',$uuid,(int)$requester->id);
-                        $requestTicket=$withVerifier(fn()=>$incidents->prepareSubmission($as('requester'),$intent,$incidentNow));
+                        $requestTicket=$incidentPermit('requester','refund_doc_request',[
+                            'uuid'=>$uuid,'payment_id'=>(int)$creditReceiptId,'account_id'=>(int)$toId,'amount'=>$intent['amount'],
+                            'reference'=>$reference,'day'=>$incidentDate,'reason'=>$intent['reason'],'evidence'=>$intent['evidence']]);
                         foreach ([null,$requestTicket] as $badTicket) {
                             $attempt=$badTicket===null?$intent:array_replace($intent,['evidence'=>'Synthetic changed disbursement evidence']);
                             try {
@@ -6007,7 +6024,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->assertTrue($incidents->submit($as('requester'),$intent,$incidentNow,$requestTicket)['created']);
                         $this->assertFalse($incidents->submit($as('requester'),$intent,$incidentNow)['created']);
                         $decisionReason='Synthetic independent original decision';
-                        $closeTicket=$withVerifier(fn()=>$incidents->prepareClosure($as('decision'),$uuid,'rejected',$decisionReason,$incidentNow));
+                        $closeTicket=$incidentPermit('decision','refund_doc_close_request',['uuid'=>$uuid,'decision'=>'rejected','reason'=>$decisionReason]);
                         $this->assertTrue($incidents->close($as('decision'),$uuid,'rejected',$decisionReason,$incidentNow,$closeTicket)['created']);
                         foreach ([$requestTicket,$closeTicket] as $usedTicket) $this->assertNotNull(DB::table('financial_operation_permits')
                             ->where('ticket_hash',hash('sha256',$usedTicket))->sole()->consumed_at);
@@ -6020,7 +6037,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $proposalIds=$attestationIds=[];
                     foreach ($members as $uuid=>$reference) {
                         $proposalEvidence='Synthetic posting required by the source evidence';
-                        $proposalTicket=$withVerifier(fn()=>$incidents->prepareProposal($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow));
+                        $proposalTicket=$incidentPermit('proposal','refund_doc_propose',['uuid'=>$uuid,'count_id'=>$countId,
+                            'classification'=>'posting_required','evidence'=>$proposalEvidence,'supersedes_id'=>null]);
                         $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow,null,$proposalTicket);
                         $proposalIds[$uuid]=(int)$proposal['proposal_id'];
                     }
@@ -6029,7 +6047,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $renewalCount=(int)$renewedCount['count']['id'];
                     $authorizedReview($as('count_reviewer'),$renewalCount,true,'Synthetic independent review of renewed count');
                     $renewalEvidence='Synthetic complete renewal of both incident proposals';
-                    $renewalTicket=$withVerifier(fn()=>$incidents->prepareGroupRenewal($as('renewal'),(int)$toId,$proposalIds,$renewalCount,$renewalEvidence,$incidentNow));
+                    $renewalTicket=$incidentPermit('renewal','refund_doc_revise_group',['account_id'=>(int)$toId,
+                        'predecessors'=>$proposalIds,'count_id'=>$renewalCount,'evidence'=>$renewalEvidence],(string)$renewalCount);
                     $renewalSnapshot=fn()=>[
                         DB::table('audit_events')->orderBy('id')->get()->all(),
                         DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$renewalTicket))->sole(),
@@ -6075,13 +6094,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $proposalIds=$renewed['proposal_ids'];
                     foreach ($members as $uuid=>$reference) {
                         $bytes='Synthetic independently retained cash refund document '.$uuid;
-                        $docTicket=$withVerifier(fn()=>$incidents->prepareDocument($as('document'),$uuid,$proposalIds[$uuid],$reference.'-DOC',$bytes,$incidentNow));
+                        $docTicket=$incidentPermit('document','refund_doc_record_doc',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
+                            'reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes)]);
                         $doc=$incidents->recordResolutionDocument($as('document'),$uuid,$proposalIds[$uuid],
                             $reference.'-DOC',$bytes,$incidentNow,$docTicket);
                         $documentId=(int)$doc['document_id'];
                         $reviewConfirmation='Synthetic independent byte review confirmation';
-                        $reviewTicket=$withVerifier(fn()=>$incidents->prepareDocumentReview($as('bytes'),$uuid,$proposalIds[$uuid],$documentId,
-                            $reference.'-DOC',$bytes,$reviewConfirmation,$incidentNow));
+                        $reviewTicket=$incidentPermit('bytes','refund_doc_review_doc',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
+                            'document_id'=>$documentId,'reference'=>$reference.'-DOC','document_base64'=>base64_encode($bytes),'confirmation'=>$reviewConfirmation]);
                         $incidents->reviewResolutionDocument($as('bytes'),$uuid,$proposalIds[$uuid],$documentId,
                             $reference.'-DOC',$bytes,$reviewConfirmation,$incidentNow,$reviewTicket);
                         foreach ([$proposalTicket,$docTicket,$reviewTicket] as $usedTicket) $this->assertNotNull(DB::table('financial_operation_permits')
@@ -6091,12 +6111,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             sodium_crypto_sign_secretkey($keys)));
                         $attestationArgs=[$uuid,$proposalIds[$uuid],$documentId,$issuer,$sourceReference,$signature,
                             'Synthetic independent signature and source review',$incidentNow];
-                        $ticket=$withVerifier(fn()=>$incidents->prepareResolutionSourcePermit($as('attest'),...$attestationArgs));
+                        $ticket=$incidentPermit('attest','refund_source_attestation',['uuid'=>$uuid,'proposal_id'=>$proposalIds[$uuid],
+                            'document_id'=>$documentId,'issuer'=>$issuer,'source_reference'=>$sourceReference,'signature'=>$signature,
+                            'substantive_review'=>$attestationArgs[6]]);
                         $attested=$incidents->attestResolutionSource($as('attest'),...([...$attestationArgs,$ticket]));
                         $attestationIds[$uuid]=(int)$attested['attestation_id'];
                     }
-                    $batchTicket=$withVerifier(fn()=>$incidents->prepareMixedResolutionPermit($as('approve'),(int)$toId,
-                        $proposalIds,$attestationIds,$confirmation,$incidentNow));
+                    $batchTicket=$incidentPermit('approve','refund_batch_approval',['account_id'=>(int)$toId,
+                        'proposal_ids'=>$proposalIds,'attestation_ids'=>$attestationIds,'confirmation'=>$confirmation],(string)$toId);
                     $snapshot=function() use ($ledger,$autoSubscriber,$toId,$register,$principals,$batchTicket) {
                         return ['rows'=>array_map(fn($table)=>DB::table($table)->orderBy('id')->get()->all(),[
                             'payment_refunds','transactions','treasury_postings','payment_allocation_revisions','payment_allocations','financial_posting_events','audit_events']),

@@ -111,7 +111,15 @@ final class CompletedCashRefundRequest
         app(RefundSourcePermitIssuer::class)->assertLocked($connection);
         FinancialWriteGate::currentContext();
         $now=now()->toDateTimeImmutable();
+        if ($operation==='refund_source_attestation') return $this->sourcePermit($actor,$a['uuid'],$a['proposal_id'],$a['document_id'],
+            $a['issuer'],$a['source_reference'],$a['signature'],$a['substantive_review'],$now,$connection);
+        if ($operation==='refund_batch_approval') return $this->mixedPermit($actor,$a['account_id'],$a['proposal_ids'],$a['attestation_ids'],
+            $a['confirmation'],$now,$connection);
         $result=match($operation) {
+            'refund_doc_revise_group'=>$this->renewGroupProcess($actor,$a['account_id'],$a['predecessors'],$a['count_id'],$a['evidence'],$now,null,$connection),
+            'refund_doc_record_doc'=>$this->recordDocumentProcess($actor,$a['uuid'],$a['proposal_id'],$a['reference'],$a['bytes'],$now,null,$connection),
+            'refund_doc_review_doc'=>$this->reviewDocumentProcess($actor,$a['uuid'],$a['proposal_id'],$a['document_id'],$a['reference'],
+                $a['bytes'],$a['confirmation'],$now,null,$connection),
             'refund_doc_request'=>$this->submitProcess($actor,[
                 'payment_id'=>$a['payment_id'],'account_id'=>$a['account_id'],'amount'=>$a['amount'],
                 'reference'=>$a['reference'],'date'=>$a['day'],'reason'=>$a['reason'],'evidence'=>$a['evidence'],
@@ -532,6 +540,15 @@ final class CompletedCashRefundRequest
     public function renewResolutionGroup(User $actor, int $accountId, array $predecessors, int $countId,
         string $evidence, DateTimeImmutable $now,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available()) {
+            $first=array_key_first($predecessors);
+            $replay=$first!==null && AuditEvent::query()->where('event',self::RESOLUTION_REVISED)
+                ->where('entity_id','like',$first.':%')->where('after->supersedes_id',$predecessors[$first])->exists();
+            if (!$replay) $permit=$client->evidenceOperation($actor,'refund_doc_revise_group',[
+                'account_id'=>$accountId,'predecessors'=>$predecessors,'count_id'=>$countId,'evidence'=>$evidence],
+                (string)$countId,null);
+        }
         return $this->renewGroupProcess($actor,$accountId,$predecessors,$countId,$evidence,$now,$permit,null);
     }
 
@@ -559,7 +576,7 @@ final class CompletedCashRefundRequest
         if (count(array_unique(array_values($predecessors))) !== count($predecessors)) throw new DomainException($fail);
         ksort($predecessors);
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function () use ($actor, $accountId, $predecessors, $countId, $evidence, $date, $fail,$permit,$verifier): array {
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -1162,13 +1179,20 @@ final class CompletedCashRefundRequest
         self::authenticated($reviewer);
         $boundary = app(RefundSourcePermitIssuer::class);
         $connection = $boundary->enter();
+        return $this->mixedPermit($reviewer,$accountId,$proposalIds,$attestationIds,$confirmation,$now,$connection);
+    }
+
+    private function mixedPermit(User $reviewer,int $accountId,array $proposalIds,array $attestationIds,string $confirmation,
+        DateTimeImmutable $now,int $connection): string
+    {
+        $boundary=app(RefundSourcePermitIssuer::class);
         $confirmation = trim($confirmation);
         if (mb_strlen($confirmation) < 20 || mb_strlen($confirmation) > 2000
             || config('financial_candidate.completed_cash_refund') !== true) {
             throw new DomainException('completed_cash_refund_confirmation');
         }
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,function () use ($boundary, $connection, $reviewer, $accountId, $proposalIds,
+        $work=function () use ($boundary, $connection, $reviewer, $accountId, $proposalIds,
             $attestationIds, $confirmation, $date): string {
             $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
             if ($scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null || $scope->currency !== 'YER'
@@ -1187,7 +1211,13 @@ final class CompletedCashRefundRequest
                 FinancialReceiptCorrectionRoutine::signedBatchState($plan['source_binding']));
             return $boundary->issueLocked($connection, (int) $reviewer->id, (int) $period->id,
                 $payload, 'refund_batch_approval');
-        });
+        };
+        if (DB::transactionLevel()===1) {
+            $boundary->assertLocked($connection);
+            if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new DomainException('completed_refund_source_permit_context');
+            return $work();
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$work);
     }
 
     /** Internal staging/test candidate; the writer repeats all checks under its gate. */
@@ -1196,6 +1226,17 @@ final class CompletedCashRefundRequest
     {
         self::authenticated($reviewer);
         abort_unless(app()->environment(['testing', 'staging']), 503);
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available()) {
+            $first=reset($proposalIds);
+            $proposal=$first===false?null:AuditEvent::query()->find($first);
+            $countId=$proposal?->after['count_id']??null;
+            $replay=$countId!==null && AuditEvent::query()->where('event',self::BATCH_APPROVED)
+                ->where('entity_id',(string)$countId)->exists();
+            if (!$replay) $permit=$client->evidenceOperation($reviewer,'refund_batch_approval',[
+                'account_id'=>$accountId,'proposal_ids'=>$proposalIds,'attestation_ids'=>$attestationIds,'confirmation'=>$confirmation],
+                (string)$accountId,null);
+        }
         return app(GatedRefundWriter::class)->recordBatchResolvedCashRefund(
             $reviewer, $accountId, $proposalIds, $confirmation, $now, $attestationIds, $permit);
     }
@@ -1635,6 +1676,11 @@ final class CompletedCashRefundRequest
     public function recordResolutionDocument(User $actor, string $uuid, int $proposalId,
         string $documentReference, string $bytes, DateTimeImmutable $now,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::DOCUMENT_RECORDED)
+            ->where('entity_id',hash('sha256',$bytes))->exists()) {
+            $permit=$client->financialOperation($actor,'refund_doc_record_doc',['uuid'=>$uuid,'proposal_id'=>$proposalId,'reference'=>$documentReference,'document_base64'=>base64_encode($bytes)]);
+        }
         return $this->recordDocumentProcess($actor,$uuid,$proposalId,$documentReference,$bytes,$now,$permit,null);
     }
 
@@ -1698,12 +1744,17 @@ final class CompletedCashRefundRequest
                         'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 }
                 return $this->documentResult($row, true, false);
-            });
+            },$verifier);
     }
 
     public function reviewResolutionDocument(User $actor, string $uuid, int $proposalId, int $documentId,
         string $reference, string $bytes, string $confirmation, DateTimeImmutable $now,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::DOCUMENT_REVIEWED)
+            ->where('entity_id',hash('sha256',$bytes))->exists()) {
+            $permit=$client->financialOperation($actor,'refund_doc_review_doc',['uuid'=>$uuid,'proposal_id'=>$proposalId,'document_id'=>$documentId,'reference'=>$reference,'document_base64'=>base64_encode($bytes),'confirmation'=>$confirmation]);
+        }
         return $this->reviewDocumentProcess($actor,$uuid,$proposalId,$documentId,$reference,$bytes,$confirmation,$now,$permit,null);
     }
 
@@ -1780,7 +1831,7 @@ final class CompletedCashRefundRequest
                         'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 }
                 return $this->documentResult($document, true, true);
-            });
+            },$verifier);
     }
 
     /**
@@ -1802,6 +1853,13 @@ final class CompletedCashRefundRequest
         string $issuer, string $sourceReference, string $signature, string $substantiveReview,
         DateTimeImmutable $now, ?string $permit = null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::SOURCE_ATTESTED)
+            ->where('after->document_id',$documentId)->exists()) {
+            $permit=$client->financialOperation($actor,'refund_source_attestation',[
+                'uuid'=>$uuid,'proposal_id'=>$proposalId,'document_id'=>$documentId,'issuer'=>$issuer,
+                'source_reference'=>$sourceReference,'signature'=>$signature,'substantive_review'=>$substantiveReview]);
+        }
         $substantiveReview = trim($substantiveReview);
         if ($documentId <= 0 || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
             || ! preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,149}\z/', $sourceReference)
@@ -1856,6 +1914,13 @@ final class CompletedCashRefundRequest
         self::authenticated($actor);
         $boundary = app(RefundSourcePermitIssuer::class);
         $connection = $boundary->enter();
+        return $this->sourcePermit($actor,$uuid,$proposalId,$documentId,$issuer,$sourceReference,$signature,$substantiveReview,$now,$connection);
+    }
+
+    private function sourcePermit(User $actor,string $uuid,int $proposalId,int $documentId,string $issuer,string $sourceReference,
+        string $signature,string $substantiveReview,DateTimeImmutable $now,int $connection): string
+    {
+        $boundary=app(RefundSourcePermitIssuer::class);
         $substantiveReview = trim($substantiveReview);
         if ($proposalId <= 0 || $documentId <= 0 || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
             || ! preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,149}\z/', $sourceReference)
@@ -1863,7 +1928,7 @@ final class CompletedCashRefundRequest
             throw new DomainException('completed_refund_source_input');
         }
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return DB::transaction(function () use ($boundary, $connection, $actor, $uuid, $proposalId, $documentId,
+        $work=function () use ($boundary, $connection, $actor, $uuid, $proposalId, $documentId,
             $issuer, $sourceReference, $signature, $substantiveReview, $date): string {
             $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
             if ($scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null) {
@@ -1887,7 +1952,13 @@ final class CompletedCashRefundRequest
                         $request->entity_id, $proof, $date);
                     return $boundary->issueLocked($connection, (int) $actor->id, (int) $period->id, $payload);
                 });
-        });
+        };
+        if (DB::transactionLevel()===1) {
+            $boundary->assertLocked($connection);
+            if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new DomainException('completed_refund_source_permit_context');
+            return $work();
+        }
+        return DB::transaction($work);
     }
 
     /** Shared exact validation for recording and pending-use revalidation. */
@@ -2073,13 +2144,13 @@ final class CompletedCashRefundRequest
         }
     }
 
-    private function withDocumentContext(User $actor, string $uuid, int $proposalId, DateTimeImmutable $now, callable $action): array
+    private function withDocumentContext(User $actor, string $uuid, int $proposalId, DateTimeImmutable $now, callable $action,?int $verifier=null): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         if ($proposalId <= 0) throw new DomainException('completed_refund_document_input');
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function () use ($actor, $uuid, $proposalId, $date, $action): array {
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
