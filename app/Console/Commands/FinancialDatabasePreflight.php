@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Console\Commands;
 
 use App\Services\FinancialWriterCoverageDiagnostic;
+use App\Services\FinancialPostingSurface;
 use Illuminate\Console\Command;
 
 final class FinancialDatabasePreflight extends Command
@@ -16,13 +17,14 @@ final class FinancialDatabasePreflight extends Command
         {--authority : Verify that the runtime cannot mutate business authority or credentials}
         {--append-only : Verify that the runtime cannot mutate append-only financial evidence}
         {--guards : Verify database protection directly or through the configured read-only metadata routine}
-        {--raw-write-surface : Fail if the observed runtime retains any direct DML grants}';
+        {--raw-write-surface : Fail if the observed runtime retains any direct DML grants}
+        {--financial-write-surface : Verify zero direct financial DML; allow only reviewed activity columns}';
     protected $description = 'Read-only prospective financial database deployment checks';
 
     public function handle(FinancialWriterCoverageDiagnostic $coverage): int
     {
-        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface')])) !== 1) {
-            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority, --append-only or --raw-write-surface.');
+        if (count(array_filter([$this->option('runtime'), $this->option('guards'), $this->option('close-control'), $this->option('append-only'), $this->option('authority'), $this->option('reader'), $this->option('raw-write-surface'), $this->option('financial-write-surface')])) !== 1) {
+            $this->error('Select exactly one of --runtime, --reader, --guards, --close-control, --authority, --append-only, --raw-write-surface or --financial-write-surface.');
             return self::FAILURE;
         }
         try {
@@ -43,13 +45,29 @@ final class FinancialDatabasePreflight extends Command
                 $this->info('Independent read-only grants accepted. Process and request routing isolation are not certified.');
                 return self::SUCCESS;
             }
-            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control') || $this->option('authority') || $this->option('raw-write-surface')) {
+            if ($this->option('append-only') || $this->option('runtime') || $this->option('close-control') || $this->option('authority') || $this->option('raw-write-surface') || $this->option('financial-write-surface')) {
                 $report = $coverage->inspectConnectionPrivileges();
                 if ($report['observed_role'] !== 'runtime') {
                     $this->error('runtime_identity_unverified');
                     return self::FAILURE;
                 }
                 $result = $report['runtime'];
+            }
+            if ($this->option('financial-write-surface')) {
+                $surface = FinancialPostingSurface::classify($result['direct_dml_surface'] ?? []);
+                if (($result['accepted'] ?? false) !== true || ! $surface['observed']) {
+                    $this->error('runtime_direct_dml_surface_unverified');
+                    return self::FAILURE;
+                }
+                if (! $surface['no_direct_financial_dml']) {
+                    $this->error($surface['unclassified'] !== []
+                        ? 'runtime_write_rights_unclassified' : 'posting_identity_retains_direct_financial_dml');
+                    return self::FAILURE;
+                }
+                $this->info('No direct financial DML grants observed.');
+                $this->line('Reviewed activity-only rights: '.count($surface['activity_rights']));
+                $this->line('Routine and entrypoint exclusivity are not certified.');
+                return self::SUCCESS;
             }
             if ($this->option('raw-write-surface')) {
                 $surface = $result['direct_dml_surface'] ?? ['observed' => false, 'writes' => [], 'issues' => ['runtime_grants_unverifiable']];
