@@ -156,9 +156,9 @@ final class GatedInvoiceTransferWriter
     }
 
     public function transfer(User $actor, int $paymentId, int $destinationId, string $reason, string $evidence,
-        string $uuid, DateTimeImmutable $now): array
+        string $uuid, DateTimeImmutable $now, ?string $permit = null): array
     {
-        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($paymentId, $destinationId, $reason, $evidence, $uuid, $now): array {
+        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($paymentId, $destinationId, $reason, $evidence, $uuid, $now, $permit): array {
             $candidate = Payment::query()->findOrFail($paymentId);
             $accounts = Subscriber::query()->whereIn('id', [$candidate->subscriber_id, $destinationId])
                 ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
@@ -186,7 +186,7 @@ final class GatedInvoiceTransferWriter
             $this->need($this->transferIdentity === null && DB::transactionLevel() > 0, 'gated_subscriber_transfer_mutation_scope');
             $this->transferIdentity = [$paymentId, $destinationId, (int) $actor->id];
             try {
-                $transfer = app(PaymentAccountTransferService::class)->transfer($payment, $destinationId, $actor, $reason, $evidence, $this, $uuid);
+                $transfer = app(PaymentAccountTransferService::class)->transfer($payment, $destinationId, $actor, $reason, $evidence, $this, $uuid, $permit);
             } finally {
                 $this->transferIdentity = null;
             }

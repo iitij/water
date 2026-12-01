@@ -83,6 +83,8 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE transfer_to_balance DECIMAL(65,0);
                 DECLARE transfer_reason TEXT;
                 DECLARE transfer_evidence TEXT;
+                DECLARE transfer_document JSON;
+                DECLARE transfer_source_uuid VARCHAR(36);
                 DECLARE transfer_original BIGINT UNSIGNED;
                 DECLARE transfer_number VARCHAR(150);
                 DECLARE transfer_account BIGINT UNSIGNED;
@@ -158,6 +160,19 @@ final class FinancialReceiptCorrectionRoutine
                         END IF;
                         CALL financial_consume_operation_permit(source_ticket,'refund_source_attestation',p_actor,p_period,SHA2(source_payload,256));
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[6]'));
+                    END IF;
+                    IF BINARY p_kind=BINARY 'transfer' THEN
+                        IF NOT COALESCE(JSON_VALID(p_reason),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt transfer independent permit mismatch';
+                        END IF;
+                        SET source_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.permit'));
+                        SET source_payload=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.payload'));
+                        IF NOT COALESCE(JSON_LENGTH(p_reason)=2 AND REGEXP_LIKE(source_ticket,'^[0-9a-f]{64}$','c')
+                            AND JSON_VALID(source_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt transfer independent permit mismatch';
+                        END IF;
+                        SET transfer_document=CAST(source_payload AS JSON);
+                        SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(transfer_document,'$.reason'));
                     END IF;
                     IF NOT COALESCE(p_payment > 0 AND p_actor > 0 AND p_recorded IS NOT NULL
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
@@ -813,6 +828,18 @@ final class FinancialReceiptCorrectionRoutine
                             OR EXISTS (SELECT 1 FROM treasury_bank_collections WHERE payment_id = p_payment FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt transfer destination invalid';
                         END IF;
+                        SELECT sync_uuid INTO transfer_source_uuid FROM payments WHERE id=p_payment FOR UPDATE;
+                        SELECT fence_epoch INTO transfer_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO transfer_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        IF NOT COALESCE(JSON_LENGTH(transfer_document)=16 AND JSON_CONTAINS(transfer_document,JSON_OBJECT(
+                            'operation','receipt_transfer','scope','water','currency','YER','actor_id',p_actor,
+                            'receipt_id',p_payment,'from_subscriber_id',subscriber_value,'to_subscriber_id',p_destination,
+                            'amount_minor',CAST(amount_value*100 AS SIGNED),'source_uuid',transfer_source_uuid,
+                            'operation_uuid',p_reference,'effective_on',CAST(p_day AS CHAR),'reason',p_reason,'evidence',p_evidence,
+                            'period_id',p_period,'period_version',transfer_version,'fence_epoch',transfer_epoch)),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt transfer independent permit mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(source_ticket,'receipt_transfer',p_actor,p_period,SHA2(source_payload,256));
                         INSERT INTO payment_account_transfers (payment_id, from_subscriber_id, to_subscriber_id, approved_by,
                             amount, reason, evidence, created_at, updated_at)
                         VALUES (p_payment, subscriber_value, p_destination, p_actor, amount_value, p_reason, p_evidence, p_recorded, p_recorded);
@@ -1096,22 +1123,35 @@ final class FinancialReceiptCorrectionRoutine
         return $actual;
     }
 
-    public function transfer(PaymentAccountTransfer $expected, GatedInvoiceTransferWriter $writer, string $uuid): PaymentAccountTransfer
+    public function transfer(PaymentAccountTransfer $expected, GatedInvoiceTransferWriter $writer, string $uuid, ?string $permit): PaymentAccountTransfer
     {
         $expected->assertGatedWriter($writer);
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
+        if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('receipt_transfer_independent_permit_required');
+        }
+        $document=app(ReceiptTransferPermitIssuer::class)->locked(
+            \App\Models\User::query()->findOrFail($expected->approved_by),(int) $expected->payment_id,
+            (int) $expected->to_subscriber_id,$uuid,$expected->reason,$expected->evidence);
+        $envelope=json_encode(['permit'=>$permit,'payload'=>ReceiptTransferPermitIssuer::payload($document)],JSON_THROW_ON_ERROR);
         $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
         $result=null;
         try {
             $statement->execute([$context['period_id'],'transfer',$expected->payment_id,$expected->approved_by,
                 $expected->to_subscriber_id,null,$uuid,null,$context['effective_on'],
-                $expected->reason,$expected->evidence,now()->utc()->format('Y-m-d H:i:s')]);
+                $envelope,$expected->evidence,now()->utc()->format('Y-m-d H:i:s')]);
             do {
                 if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
                     if (array_key_exists('atomic_transfer_id',$row)) $result=$row;
                 }
             } while ($statement->nextRowset());
+        } catch (\PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0)===1644 && in_array($error->errorInfo[2] ?? '',[
+                'Receipt transfer independent permit mismatch','Financial permit missing, expired, used or mismatched'],true)) {
+                throw new \DomainException('receipt_transfer_independent_permit_rejected',0,$error);
+            }
+            throw $error;
         } finally {
             $statement->closeCursor();
         }

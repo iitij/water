@@ -35,13 +35,14 @@ final class ProspectiveSubscriberTransferEntry
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'no_new_cash_movement' => ['required', 'accepted'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'transfer_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ])->validate();
         try {
             if ($this->enabled()) {
                 Validator::make($data, ['operation_uuid' => ['required', 'uuid']])->validate();
                 $result = app(GatedInvoiceTransferWriter::class)->transfer($actor, (int) $payment->id,
                     (int) $data['to_subscriber_id'], $data['reason'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $data['transfer_permit'] ?? null);
                 return ['transfer' => $result['transfer']];
             }
             if (isset($data['operation_uuid'])) throw new DomainException('gated_subscriber_transfer_entry_disabled');

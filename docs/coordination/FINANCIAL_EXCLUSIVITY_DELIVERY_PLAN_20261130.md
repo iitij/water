@@ -126,3 +126,8 @@ The preflight command now has a separate candidate option --financial-write-surf
 At f7bf0a1cade8aff7caebf2b71f15bfda507058fc all three workflows succeeded (46583980025, 46583980050, 46583980027). Independent invoice issuance permits are mandatory in the bound SQL routine and reading batch API; completed operations can be replayed without a new permit. Actual hosting transport remains unverified.
 
 The next candidate makes receipt account transfer a single savepoint in the existing correction routine: transfer document, original reversal and destination ledger credit, both canonical allocation snapshots and invoice projections, ledger-derived balances, two-leg registry and audit. The runtime component ledger procedure rejects standalone transfer and reversal writes. The existing PHP gate verifies the same amounts, allocation evidence and registry. The old document-only call must fail. Independent authenticated authorization for the transfer itself and ordinary refund/other remaining operation families are still open; do not certify strict raw-SQL exclusivity or enable production. CI pending.
+
+
+## Atomic account transfer acceptance and independent authority (2026-12-01)
+
+4df547a416628abeb2b7ec66ebae27b89073f38a passed all three workflows (46585938743, 46585938757, 46585938751). This candidate binds a one-use independent verifier permit to the actor, source receipt, both subscribers, amount, period/epoch/version, UUID and documented reason/evidence. SQL consumes it before the atomic transfer; matching completed replay remains permit-free. Candidate API accepts transfer_permit; no production activation or hosting verifier transport certification. CI pending. Ordinary refunds and remaining monetary families remain open.

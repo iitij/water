@@ -331,6 +331,7 @@ class PaymentController extends ApiController
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'no_new_cash_movement' => ['required', 'accepted'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'transfer_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         return response()->json(app(\App\Services\ProspectiveSubscriberTransferEntry::class)->transfer(
             $request->user(), Payment::findOrFail($id), $data));

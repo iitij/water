@@ -3933,7 +3933,58 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('payment_account_transfers',0);
                 $this->postJson($transferPath, $transferPayload, $requestHeaders)->assertForbidden();
                 app('auth')->forgetGuards();
-                $transferResult = $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()->json();
+                $this->postJson($transferPath,$transferPayload,$reviewHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $transferApprover=\App\Models\User::findOrFail($receiver->id);
+                    $this->actingAs($transferApprover,'sanctum');
+                    $transferIssuer=app(\App\Services\ReceiptTransferPermitIssuer::class);
+                    $transferArgs=[$transferApprover,(int) $misallocatedId,(int) $autoSubscriber->id,
+                        $transferPayload['operation_uuid'],$transferPayload['reason'],$transferPayload['evidence']];
+                    $transferConnection=app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                    $transferDocument=DB::transaction(fn ()=>$transferIssuer->locked(...[...$transferArgs,$transferConnection]));
+                    $transferTicket=$transferIssuer->prepare(...$transferArgs);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+                // A forged ticket and a changed signed payload must fail before any effects.
+                foreach ([str_repeat('0',64),$transferTicket] as $ticket) {
+                    $badPayload=$transferPayload+['transfer_permit'=>$ticket];
+                    if ($ticket===$transferTicket) $badPayload['evidence']='Changed synthetic transfer ownership evidence';
+                    $this->postJson($transferPath,$badPayload,$reviewHeaders)->assertStatus(409);
+                    app('auth')->forgetGuards();
+                    $this->assertDatabaseCount('payment_account_transfers',0);
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$transferTicket),'consumed_at'=>null]);
+                }
+                // Prove the database itself rejects a forged ticket with otherwise valid document bytes.
+                try {
+                    DB::transaction(fn () => DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',[
+                        $transferPeriod,'transfer',$misallocatedId,$receiver->id,$autoSubscriber->id,null,$transferPayload['operation_uuid'],null,
+                        $reversalNow->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'),
+                        json_encode(['permit'=>str_repeat('0',64),'payload'=>\App\Services\ReceiptTransferPermitIssuer::payload($transferDocument)],JSON_THROW_ON_ERROR),
+                        $transferPayload['evidence'],$reversalNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+                    ]));
+                    $this->fail('Forged transfer authority accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644,(int) $error->errorInfo[1]);
+                    $this->assertStringContainsString('Financial permit missing, expired, used or mismatched',$error->getMessage());
+                }
+                $this->assertDatabaseCount('payment_account_transfers',0);
+                $transferResult = $this->postJson($transferPath, $transferPayload+['transfer_permit'=>$transferTicket], $reviewHeaders)->assertOk()->json();
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$transferTicket))->sole()->consumed_at);
                 $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('transfer.id', $transferResult['transfer']['id']);
                 $this->assertDatabaseCount('payment_account_transfers', 1);
