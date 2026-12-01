@@ -25,6 +25,7 @@ return [
     'admin_action_public_key' => env('WATER_ADMIN_ACTION_PUBLIC_KEY'),
     'admin_action_audience' => env('WATER_ADMIN_ACTION_AUDIENCE'),
     'admin_action_runtime_origin' => env('WATER_ADMIN_ACTION_RUNTIME_ORIGIN'),
+    'admin_action_bank_origin' => env('WATER_ADMIN_ACTION_BANK_ORIGIN'),
     'subscriber_transfers' => env('WATER_CANDIDATE_SUBSCRIBER_TRANSFERS', false),
     'treasury_opening_funding' => env('WATER_CANDIDATE_TREASURY_OPENING_FUNDING', false),
     'treasury_transfers' => env('WATER_CANDIDATE_TREASURY_TRANSFERS', false),

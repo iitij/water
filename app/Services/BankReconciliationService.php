@@ -953,6 +953,19 @@ final class BankReconciliationService
     public function inspect(User $actor, int $id): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
+        if (config('database.financial_admin_bridge_worker')===true) {
+            app(FinancialAdminBridgeBoundaryService::class)->verify();
+            // The reader never takes a write lock or switches identity.
+            // This report is a consistent, provisional read-only snapshot.
+            DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+            return DB::transaction(function () use ($id):array {
+                $statement=DB::table('bank_statements')->find($id);
+                abort_unless($statement,404);
+                $account=DB::table('treasury_accounts')->find($statement->treasury_account_id);
+                abort_unless($account && $account->channel==='bank',409);
+                return $this->report($statement,$account);
+            });
+        }
         return DB::transaction(function () use ($id): array {
             $this->lock();
             $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();

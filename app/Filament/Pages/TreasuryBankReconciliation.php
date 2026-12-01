@@ -112,6 +112,19 @@ final class TreasuryBankReconciliation extends Page
                         ])->columns(2),
                 ])
                 ->action(fn (array $data) => $this->bankAction(function (User $actor) use ($data): void {
+                    $payload=[
+                        'reference' => $data['reference'], 'from_date' => $data['from_date'], 'to_date' => $data['to_date'],
+                        'opening_amount' => (string)$data['opening_amount'], 'closing_amount' => (string)$data['closing_amount'],
+                        'evidence' => $data['evidence'], 'lines' => array_map(fn($line)=>[
+                            'bank_reference'=>$line['bank_reference'],'booked_on'=>$line['booked_on'],
+                            'amount'=>(string)$line['amount'],'description'=>$line['description']??null,
+                        ],array_values($data['lines']??[])),
+                    ];
+                    if (config('database.financial_admin_bridge_worker')===true) {
+                        $result=app(\App\Services\FinancialAdminBridge::class)->execute('bank_statement_import',(int)$data['account_id'],$payload);
+                        $this->statementId=(int)$result['statement']['id'];
+                        return;
+                    }
                     app(BankReconciliationService::class)->import($actor, (int) $data['account_id'], [
                         'reference' => $data['reference'], 'from_date' => $data['from_date'], 'to_date' => $data['to_date'],
                         'opening_amount' => $data['opening_amount'], 'closing_amount' => $data['closing_amount'],
@@ -130,6 +143,12 @@ final class TreasuryBankReconciliation extends Page
                 ->requiresConfirmation()
                 ->action(fn (array $data) => $this->bankAction(function (User $actor) use ($data): void {
                     $line = $this->line((int) $data['line_id']);
+                    if (config('database.financial_admin_bridge_worker')===true) {
+                        app(\App\Services\FinancialAdminBridge::class)->execute('bank_statement_match',(int)$line->bank_statement_id,[
+                            'line_id'=>(int)$line->id,'posting_id'=>(int)$data['posting_id'],'evidence'=>$data['evidence']]);
+                        $this->statementId=(int)$line->bank_statement_id;
+                        return;
+                    }
                     app(BankReconciliationService::class)->matchLine($actor, (int) $line->bank_statement_id,
                         (int) $line->id, (int) $data['posting_id'], $data['evidence']);
                 }, 'تمت مطابقة الحركة دون إنشاء قيد جديد')),
@@ -147,6 +166,13 @@ final class TreasuryBankReconciliation extends Page
                 ->action(fn (array $data) => $this->bankAction(function (User $actor) use ($data): void {
                     abort_unless(self::enabled('bank_fees'), 403);
                     $line = $this->line((int) $data['line_id']);
+                    if (config('database.financial_admin_bridge_worker')===true) {
+                        app(\App\Services\FinancialAdminBridge::class)->execute('bank_fee_record',(int)$line->bank_statement_id,[
+                            'line_id'=>(int)$line->id,'reference'=>$data['reference'],'reason'=>$data['reason'],
+                            'evidence'=>$data['evidence'],'operation_uuid'=>strtolower($data['operation_uuid'])]);
+                        $this->statementId=(int)$line->bank_statement_id;
+                        return;
+                    }
                     app(GatedBankFeeWriter::class)->record($actor, (int) $line->bank_statement_id,
                         (int) $line->id, $line->booked_on, $data['reference'], $data['reason'], $data['evidence'],
                         strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
@@ -168,10 +194,11 @@ final class TreasuryBankReconciliation extends Page
             ->required()->minLength(3)->maxLength(150);
         return Action::make($late ? 'clear_late_bank' : 'clear_claim')
             ->label($late ? 'اعتماد التحصيل البنكي المتأخر' : 'اعتماد التحصيل غير النقدي')
-            ->visible(fn (): bool => self::canAccess() && self::enabled('noncash_settlements'))
+            ->visible(fn (): bool => self::canAccess() && self::enabled('noncash_settlements')
+                && config('database.financial_admin_bridge_worker')!==true)
             ->form($fields)->requiresConfirmation()
             ->action(fn (array $data) => $this->bankAction(function (User $actor) use ($data, $late): void {
-                abort_unless(self::enabled('noncash_settlements'), 403);
+                abort_unless(self::enabled('noncash_settlements') && config('database.financial_admin_bridge_worker')!==true, 403);
                 $line = $this->line((int) $data['line_id']);
                 $common = ['statement_id' => (int) $line->bank_statement_id, 'line_id' => (int) $line->id,
                     'evidence' => $data['evidence']];

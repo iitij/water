@@ -19,6 +19,8 @@ final class FinancialAdminActionProof
     public static function intent(string $action,int $id,array $data): array
     {
         if ($id<=0) throw new DomainException('admin_action_id');
+        if (in_array($action,['bank_statement_import','bank_statement_match','bank_fee_record'],true))
+            return self::bankIntent($action,$id,$data);
         if ($action==='reading_observation') return self::readingIntent($id,$data);
         if ($action==='meter_replace') {
             $keys=['subscriber_id','unique_code','path_number','initial_reading','installed_at','status','sync_uuid','removed_at','reason'];
@@ -148,6 +150,50 @@ final class FinancialAdminActionProof
         if ($action==='receipt_void_approve') unset($data['request_reason']);
         if ($action==='cash_receipt') $data['subscriber_id']=$id;
         return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$operation,'arguments'=>$args]]];
+    }
+
+    private static function bankIntent(string $action,int $id,array $data): array
+    {
+        $fields=match($action) {
+            'bank_statement_import'=>['reference','from_date','to_date','opening_amount','closing_amount','evidence','lines'],
+            'bank_statement_match'=>['line_id','posting_id','evidence'],
+            'bank_fee_record'=>['line_id','reference','reason','evidence','operation_uuid'],
+        };
+        if (array_diff($fields,array_keys($data))!==[] || array_diff(array_keys($data),$fields)!==[])
+            throw new DomainException('admin_bank_fields');
+        foreach ($data as $key=>$value) {
+            if (in_array($key,['line_id','posting_id'],true)) {
+                if (!is_int($value) || $value<=0) throw new DomainException('admin_bank_fields');
+            } elseif ($key==='lines') {
+                if (!is_array($value) || !array_is_list($value) || count($value)>1000)
+                    throw new DomainException('admin_bank_fields');
+                foreach ($value as $index=>$line) {
+                    if (!is_array($line) || array_diff(['bank_reference','booked_on','amount'],array_keys($line))!==[]
+                        || array_diff(array_keys($line),['bank_reference','booked_on','amount','description'])!==[])
+                        throw new DomainException('admin_bank_fields');
+                    $line+=['description'=>null];
+                    foreach ($line as $k=>$v) {
+                        if ($k==='description' && $v===null) continue;
+                        if (!is_string($v)) throw new DomainException('admin_bank_fields');
+                        $line[$k]=trim($v);
+                    }
+                    if ($line['description']==='') $line['description']=null;
+                    $data['lines'][$index]=$line;
+                }
+            } else {
+                if (!is_string($value)) throw new DomainException('admin_bank_fields');
+                $data[$key]=trim($value);
+            }
+        }
+        if (isset($data['operation_uuid'])) $data['operation_uuid']=strtolower($data['operation_uuid']);
+        $path=match($action) {
+            'bank_statement_import'=>'api/treasury/accounts/'.$id.'/bank-statements',
+            'bank_statement_match'=>'api/treasury/bank-statements/'.$id.'/matches',
+            'bank_fee_record'=>'api/treasury/bank-statements/'.$id.'/fees',
+        };
+        // Bank worker independently issues and executes its own narrow permit.
+        // No authority continuation is delegated to the general runtime.
+        return ['path'=>$path,'body'=>$data,'authority'=>[],'bank_worker'=>true];
     }
 
     private static function readingIntent(int $meterId,array $data): array
@@ -288,8 +334,18 @@ final class FinancialAdminActionProof
 
     public static function runtimeActor(Request $request): int
     {
-        if (config('database.financial_http_write_worker')!==true) throw new DomainException('admin_action_runtime_role');
+        $bank=config('database.financial_bank_import_worker')===true;
+        if ($bank === (config('database.financial_http_write_worker')===true))
+            throw new DomainException('admin_action_runtime_role');
         $p=self::decode($request);
+        $bankPath=preg_match('/\Aapi\/treasury\/(?:accounts\/[1-9][0-9]*\/bank-statements|bank-statements\/[1-9][0-9]*\/(?:matches|fees))\z/',$request->path())===1;
+        if ($bank) {
+            if (!$bankPath || !hash_equals($p['authority'],self::hash([]))
+                || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
+                throw new DomainException('admin_bank_action_binding');
+            return $p['actor'];
+        }
+        if ($bankPath) throw new DomainException('admin_bank_worker_required');
         if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters(?:\/[1-9][0-9]*\/replace)?)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');

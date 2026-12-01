@@ -2538,6 +2538,59 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app('auth')->forgetGuards();
                 }
             };
+            // The bank endpoint is a separate role with its own fixed issuer/executor.
+            $signedBankAction=function(\App\Models\User $principal,string $action,int $id,array $payload) use($db,$use):array {
+                $pair=sodium_crypto_sign_keypair();
+                $settings=[
+                    'database.financial_admin_bridge_worker'=>true,'database.financial_admin_bridge_identity'=>'water_full_reader@%',
+                    'database.financial_bank_import_worker'=>false,'database.financial_http_write_worker'=>false,
+                    'session.driver'=>'file','session.secure'=>true,'session.http_only'=>true,'session.domain'=>null,'cache.default'=>'file',
+                    'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($pair)),
+                    'financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($pair)),
+                    'financial_candidate.admin_action_audience'=>'qa-full-schema-bank-admin',
+                ];
+                $prior=[];
+                foreach ($settings as $k=>$v) $prior[$k]=config($k);
+                $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$payload);
+                $header=\App\Services\FinancialAdminActionProof::HEADER;
+                $path='/'.$intent['path'];
+                try {
+                    config($settings);
+                    $use('reader');
+                    app(\App\Services\FinancialAdminBridgeBoundaryService::class)->verify();
+                    $proof=\App\Services\FinancialAdminActionProof::sign($principal,$intent);
+                    config(['database.financial_admin_bridge_worker'=>false,'financial_candidate.admin_action_secret_key'=>null,
+                        'database.financial_http_write_worker'=>true]);
+                    $use('runtime');
+                    app('auth')->forgetGuards();
+                    $this->postJson($path,$intent['body'],[$header=>$proof])->assertForbidden();
+                    config(['database.financial_http_write_worker'=>false,'database.financial_bank_import_worker'=>true]);
+                    $db->setDefaultConnection('full_authorizer');
+                    app('auth')->forgetGuards();
+                    $this->postJson($path,array_replace($intent['body'],['evidence'=>'Changed unsigned bank evidence']),[$header=>$proof])->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $this->postJson('/api/payments',[],[$header=>$proof])->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $result=$this->postJson($path,$intent['body'],[$header=>$proof])->assertOk()->json();
+                    app('auth')->forgetGuards();
+                    $replay=$this->postJson($path,$intent['body'],[$header=>$proof])->assertOk()->json();
+                    $this->assertEquals($result,$replay);
+                    $statementId=(int)($action==='bank_statement_import'?$result['statement']['id']
+                        :($action==='bank_fee_record'?$result['reconciliation']['statement']['id']:$result['statement']['id']));
+                    config(['database.financial_bank_import_worker'=>false,'database.financial_admin_bridge_worker'=>true,
+                        'financial_candidate.admin_action_secret_key'=>$settings['financial_candidate.admin_action_secret_key']]);
+                    $use('reader');
+                    $report=app(\App\Services\BankReconciliationService::class)->inspect($principal,$statementId);
+                    $this->assertTrue($report['statement_integrity_matches']);
+                    $this->assertFalse($report['certified_balance']);
+                    $this->assertSame($statementId,(int)$report['statement']['id']);
+                    return $result;
+                } finally {
+                    config($prior);
+                    $db->setDefaultConnection('full_authorizer');
+                    app('auth')->forgetGuards();
+                }
+            };
             $count=$adminAction($actor,'cash_count',(int)$toId,$countPayload,$countPayload['reference']);
             $countId = (int) $count['count']['id'];
             $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()
@@ -4921,8 +4974,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app('auth')->forgetGuards();
                     $this->postJson($feePath, $fee, $requestHeaders)->assertForbidden();
                     app('auth')->forgetGuards();
-                    $feeResult = $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()
-                        ->assertJsonPath('reconciliation.fully_matched', false)->json();
+                    $feeResult=$signedBankAction($receiver,'bank_fee_record',(int)$statementId,
+                        array_replace($fee,['line_id'=>(int)$fee['line_id']]));
+                    $this->assertFalse($feeResult['reconciliation']['fully_matched']);
                     $this->assertSame(50, (int) $feeResult['fee']['amount_minor']);
                     $this->assertSame(-50, (int) $feeResult['posting']['amount_minor']);
                     $this->postJson($feePath, $fee, $reviewHeaders)->assertOk()->assertJsonPath('fee.id', $feeResult['fee']['id']);
@@ -5308,8 +5362,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app('auth')->forgetGuards();
                     $this->postJson($matchPath, $refundMatch, $requestHeaders)->assertForbidden();
                     app('auth')->forgetGuards();
-                    $this->postJson($matchPath, $refundMatch, $reviewHeaders)->assertOk()
-                        ->assertJsonPath('fully_matched', true)->assertJsonPath('closing_difference_minor', 0);
+                    $signedMatch=$signedBankAction($receiver,'bank_statement_match',(int)$statementId,
+                        array_replace($refundMatch,['line_id'=>(int)$refundMatch['line_id'],'posting_id'=>(int)$refundMatch['posting_id']]));
+                    $this->assertTrue($signedMatch['fully_matched']);
+                    $this->assertSame(0,$signedMatch['closing_difference_minor']);
                     $this->postJson($matchPath, $refundMatch, $reviewHeaders)->assertOk()->assertJsonPath('fully_matched', true);
                     $this->assertDatabaseCount('bank_statement_matches', 2);
                 } finally {
@@ -5653,8 +5709,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->postJson('/api/payments', [], $requestHeaders)->assertForbidden();
                     $this->postJson($collectionPath, $collectionStatement, [])->assertUnauthorized();
                     app('auth')->forgetGuards();
-                    $collectionStatementId = $this->postJson($collectionPath, $collectionStatement, $requestHeaders)
-                        ->assertOk()->assertJsonPath('statement_integrity_matches', true)->json('statement.id');
+                    $signedStatement=$signedBankAction($actor,'bank_statement_import',(int)$collectionBankId,$collectionStatement);
+                    $this->assertTrue($signedStatement['statement_integrity_matches']);
+                    $collectionStatementId=$signedStatement['statement']['id'];
                     $this->postJson($collectionPath, $collectionStatement, $requestHeaders)
                         ->assertOk()->assertJsonPath('statement.id', $collectionStatementId);
                     $this->postJson($collectionPath, array_replace($collectionStatement, [

@@ -26,7 +26,8 @@ final class FinancialAdminBridge
             throw new DomainException('admin_bridge_session_required');
         app(FinancialAdminBridgeBoundaryService::class)->verify();
         $intent=FinancialAdminActionProof::intent($action,$id,$data);
-        $url=config('financial_candidate.admin_action_runtime_origin');
+        $url=config(($intent['bank_worker']??false)===true
+            ?'financial_candidate.admin_action_bank_origin':'financial_candidate.admin_action_runtime_origin');
         $parts=is_string($url)?parse_url($url):false;
         if (!is_array($parts) || ($parts['scheme']??null)!=='https' || empty($parts['host'])
             || !in_array($parts['path']??'', ['', '/'],true)
