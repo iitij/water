@@ -103,9 +103,9 @@ final class GatedInvoiceTransferWriter
         });
     }
 
-    public function cancel(User $actor, int $invoiceId, string $reason, string $uuid, DateTimeImmutable $now): array
+    public function cancel(User $actor, int $invoiceId, string $reason, string $uuid, DateTimeImmutable $now, ?string $permit=null): array
     {
-        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($invoiceId, $reason, $uuid, $now): array {
+        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($invoiceId, $reason, $uuid, $now,$permit): array {
             $candidate = Invoice::query()->findOrFail($invoiceId);
             $subscriber = Subscriber::query()->lockForUpdate()->findOrFail($candidate->subscriber_id);
             $invoice = Invoice::query()->lockForUpdate()->findOrFail($invoiceId);
@@ -127,7 +127,7 @@ final class GatedInvoiceTransferWriter
             $this->invoiceIdentity = ['cancel', $invoiceId, (int) $actor->id];
             try {
                 $invoice = ! $replay && FinancialWriteGate::hasBoundWriter()
-                    ? app(FinancialInvoiceProjectionRoutine::class)->atomicCancel($invoice, (int) $actor->id, $reason, $uuid)
+                    ? app(FinancialInvoiceProjectionRoutine::class)->atomicCancel($invoice, (int) $actor->id, $reason, $uuid,$permit)
                     : app(InvoiceCancellationService::class)->cancel($invoice, $reason, (int) $actor->id, 'api', $this);
             } finally {
                 $this->invoiceIdentity = null;
