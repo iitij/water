@@ -5749,9 +5749,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $requester=$as('requester');
                         $intent=$incidents::intent((int)$creditReceiptId,(int)$toId,'0.05',$reference,$incidentDate,
                             'Synthetic completed cash incident','Synthetic physical disbursement source evidence',$uuid,(int)$requester->id);
-                        $this->assertTrue($incidents->submit($requester,$intent,$incidentNow)['created']);
-                        $this->assertTrue($incidents->close($as('decision'),$uuid,'rejected',
-                            'Synthetic independent original decision',$incidentNow)['created']);
+                        $requestTicket=$withVerifier(fn()=>$incidents->prepareSubmission($as('requester'),$intent,$incidentNow));
+                        foreach ([null,$requestTicket] as $badTicket) {
+                            $attempt=$badTicket===null?$intent:array_replace($intent,['evidence'=>'Synthetic changed disbursement evidence']);
+                            try {
+                                $incidents->submit($as('requester'),$attempt,$incidentNow,$badTicket);
+                                $this->fail('Unauthorized incident request accepted.');
+                            } catch (DomainException $error) {
+                                $this->assertSame($badTicket===null?'refund_document_independent_permit_required':'refund_document_permit_rejected',$error->getMessage());
+                            }
+                        }
+                        $this->assertDatabaseMissing('audit_events',['event'=>'financial.completed_cash_refund_requested','entity_id'=>$uuid]);
+                        $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$requestTicket),'consumed_at'=>null]);
+                        $this->assertTrue($incidents->submit($as('requester'),$intent,$incidentNow,$requestTicket)['created']);
+                        $this->assertFalse($incidents->submit($as('requester'),$intent,$incidentNow)['created']);
+                        $decisionReason='Synthetic independent original decision';
+                        $closeTicket=$withVerifier(fn()=>$incidents->prepareClosure($as('decision'),$uuid,'rejected',$decisionReason,$incidentNow));
+                        $this->assertTrue($incidents->close($as('decision'),$uuid,'rejected',$decisionReason,$incidentNow,$closeTicket)['created']);
+                        foreach ([$requestTicket,$closeTicket] as $usedTicket) $this->assertNotNull(DB::table('financial_operation_permits')
+                            ->where('ticket_hash',hash('sha256',$usedTicket))->sole()->consumed_at);
                     }
                     $observation=$authorizedCount($as('counter'),(int)$toId,'128.15','QA-INCIDENT-ATOMIC-COUNT',
                         'Synthetic independent cash count after both incidents');
@@ -5760,15 +5776,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $authorizedReview($as('count_reviewer'),$countId,true,'Synthetic independent review of the observed cash count');
                     $proposalIds=$attestationIds=[];
                     foreach ($members as $uuid=>$reference) {
-                        $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',
-                            'Synthetic posting required by the source evidence',$incidentNow);
+                        $proposalEvidence='Synthetic posting required by the source evidence';
+                        $proposalTicket=$withVerifier(fn()=>$incidents->prepareProposal($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow));
+                        $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow,null,$proposalTicket);
                         $proposalIds[$uuid]=(int)$proposal['proposal_id'];
                         $bytes='Synthetic independently retained cash refund document '.$uuid;
+                        $docTicket=$withVerifier(fn()=>$incidents->prepareDocument($as('document'),$uuid,$proposalIds[$uuid],$reference.'-DOC',$bytes,$incidentNow));
                         $doc=$incidents->recordResolutionDocument($as('document'),$uuid,$proposalIds[$uuid],
-                            $reference.'-DOC',$bytes,$incidentNow);
+                            $reference.'-DOC',$bytes,$incidentNow,$docTicket);
                         $documentId=(int)$doc['document_id'];
+                        $reviewConfirmation='Synthetic independent byte review confirmation';
+                        $reviewTicket=$withVerifier(fn()=>$incidents->prepareDocumentReview($as('bytes'),$uuid,$proposalIds[$uuid],$documentId,
+                            $reference.'-DOC',$bytes,$reviewConfirmation,$incidentNow));
                         $incidents->reviewResolutionDocument($as('bytes'),$uuid,$proposalIds[$uuid],$documentId,
-                            $reference.'-DOC',$bytes,'Synthetic independent byte review confirmation',$incidentNow);
+                            $reference.'-DOC',$bytes,$reviewConfirmation,$incidentNow,$reviewTicket);
+                        foreach ([$proposalTicket,$docTicket,$reviewTicket] as $usedTicket) $this->assertNotNull(DB::table('financial_operation_permits')
+                            ->where('ticket_hash',hash('sha256',$usedTicket))->sole()->consumed_at);
                         $sourceReference=$reference.'-SOURCE';
                         $signature=base64_encode(sodium_crypto_sign_detached($incidents::sourceStatement($doc['document'],$issuer,$sourceReference),
                             sodium_crypto_sign_secretkey($keys)));

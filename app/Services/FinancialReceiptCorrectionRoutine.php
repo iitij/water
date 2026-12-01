@@ -130,6 +130,11 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE transfer_minor BIGINT;
                 DECLARE source_ticket VARCHAR(64);
                 DECLARE source_payload TEXT;
+                DECLARE document_ticket VARCHAR(64);
+                DECLARE document_payload LONGTEXT;
+                DECLARE document_authority JSON;
+                DECLARE document_epoch BIGINT UNSIGNED;
+                DECLARE document_version BIGINT UNSIGNED;
                 SAVEPOINT water_receipt_correction;
                 ROLLBACK TO SAVEPOINT water_receipt_correction;
                 BEGIN
@@ -260,6 +265,18 @@ final class FinancialReceiptCorrectionRoutine
                         SET transfer_document=CAST(source_payload AS JSON);
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(transfer_document,'$.reason'));
                     END IF;
+                    IF BINARY p_kind IN (BINARY 'request',BINARY 'close_request',BINARY 'propose',BINARY 'record_doc',BINARY 'review_doc') THEN
+                        IF NOT COALESCE(JSON_VALID(p_reason) AND JSON_LENGTH(p_reason)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document independent permit required';
+                        END IF;
+                        SET document_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.permit'));
+                        SET document_payload=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(document_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(document_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document independent permit required';
+                        END IF;
+                        SET document_authority=CAST(document_payload AS JSON);
+                        SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(document_authority,'$.binding'));
+                    END IF;
                     IF NOT COALESCE(p_payment > 0 AND p_actor > 0 AND p_recorded IS NOT NULL
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
@@ -277,6 +294,16 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
+                    IF BINARY p_kind IN (BINARY 'request',BINARY 'close_request',BINARY 'propose',BINARY 'record_doc',BINARY 'review_doc') THEN
+                        SELECT fence_epoch INTO document_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO document_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        IF NOT COALESCE(JSON_LENGTH(document_authority)=11 AND JSON_CONTAINS(document_authority,JSON_OBJECT(
+                            'operation',CONCAT('refund_doc_',p_kind),'scope','water','currency','YER','actor_id',p_actor,
+                            'period_id',p_period,'period_version',document_version,'fence_epoch',document_epoch,
+                            'effective_on',CAST(p_day AS CHAR),'target_id',p_payment)),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
+                        END IF;
+                    END IF;
                     IF BINARY p_kind=BINARY 'prove_transfer' THEN
                         IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
                             OR NOT COALESCE(p_destination IS NULL AND p_minor IS NULL AND p_method IS NULL
@@ -753,6 +780,13 @@ final class FinancialReceiptCorrectionRoutine
                                     'closure_authorized',JSON_EXTRACT('false','$'));
                             END IF;
                         END IF;
+                        IF BINARY p_kind<>BINARY 'attest_source' THEN
+                            IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(document_authority,'$.document'),intent_value)
+                                AND JSON_CONTAINS(intent_value,JSON_EXTRACT(document_authority,'$.document')),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(document_ticket,CONCAT('refund_doc_',p_kind),p_actor,p_period,SHA2(document_payload,256));
+                        END IF;
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                         VALUES (p_actor,CASE BINARY p_kind WHEN BINARY 'record_doc' THEN 'financial.completed_cash_refund_document_recorded' WHEN BINARY 'review_doc' THEN 'financial.completed_cash_refund_document_reviewed' ELSE 'financial.completed_cash_refund_source_attested' END,
                             'completed_cash_refund_request',digest_value,intent_value,'internal',p_recorded,p_recorded,p_recorded);
@@ -860,6 +894,13 @@ final class FinancialReceiptCorrectionRoutine
                                 SET intent_value=JSON_SET(intent_value,'$.group_revision_hash',group_hash);
                             END IF;
                         END IF;
+                        IF BINARY p_kind=BINARY 'propose' THEN
+                            IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(document_authority,'$.document'),intent_value)
+                                AND JSON_CONTAINS(intent_value,JSON_EXTRACT(document_authority,'$.document')),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(document_ticket,CONCAT('refund_doc_',p_kind),p_actor,p_period,SHA2(document_payload,256));
+                        END IF;
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                         VALUES (p_actor,IF(BINARY p_kind=BINARY 'revise','financial.completed_cash_refund_resolution_revised','financial.completed_cash_refund_resolution_proposed'),
                             'completed_cash_refund_request',IF(BINARY p_kind=BINARY 'revise',CONCAT(p_reference,':',p_destination),p_reference),
@@ -902,6 +943,11 @@ final class FinancialReceiptCorrectionRoutine
                         IF intent_value IS NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund decision source invalid';
                         END IF;
+                        IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(document_authority,'$.document'),intent_value)
+                            AND JSON_CONTAINS(intent_value,JSON_EXTRACT(document_authority,'$.document')),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(document_ticket,CONCAT('refund_doc_',p_kind),p_actor,p_period,SHA2(document_payload,256));
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                         VALUES (p_actor,'financial.completed_cash_refund_closed','completed_cash_refund_request',p_reference,
                             intent_value,'internal',p_recorded,p_recorded,p_recorded);
@@ -991,6 +1037,11 @@ final class FinancialReceiptCorrectionRoutine
                             'amount',CAST(CAST(p_minor/100 AS DECIMAL(12,2)) AS CHAR),
                             'reference',p_method,'date',CAST(p_day AS CHAR),'reason',p_reason,'evidence',p_evidence,
                             'operation_uuid',p_reference,'requested_by',p_actor);
+                        IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(document_authority,'$.document'),intent_value)
+                            AND JSON_CONTAINS(intent_value,JSON_EXTRACT(document_authority,'$.document')),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(document_ticket,CONCAT('refund_doc_',p_kind),p_actor,p_period,SHA2(document_payload,256));
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                         VALUES (p_actor,'financial.completed_cash_refund_requested','completed_cash_refund_request',p_reference,
                             intent_value,'internal',p_recorded,p_recorded,p_recorded);
@@ -1453,17 +1504,38 @@ final class FinancialReceiptCorrectionRoutine
         }
     }
 
+    public static function documentAuthority(string $kind,int $actor,int $target,string $binding,array $proof,
+        ?string $permit,?int $verifier): string
+    {
+        $context=FinancialWriteGate::currentContext();
+        $operation='refund_doc_'.$kind;
+        $payload=CashRefundPermitIssuer::payload(['operation'=>$operation,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>$actor,'period_id'=>$context['period_id'],'period_version'=>$context['version'],
+            'fence_epoch'=>$context['epoch'],'effective_on'=>$context['effective_on'],'target_id'=>$target,
+            'binding'=>$binding,'document'=>$proof]);
+        if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,$actor,$context['period_id'],$payload,$operation);
+        if (!is_string($permit) || !preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('refund_document_independent_permit_required');
+        }
+        return json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
+    }
+
+    public static function documentBinding(\App\Models\AuditEvent $proposal,string $bytes,?\App\Models\AuditEvent $document=null): string
+    {
+        $proposalProof=$proposal->after;
+        ksort($proposalProof);
+        $documentProof=$document?->after;
+        if ($documentProof!==null) ksort($documentProof);
+        return json_encode(['proposal'=>json_encode($proposalProof,JSON_THROW_ON_ERROR),
+            'document'=>$documentProof===null?null:json_encode($documentProof,JSON_THROW_ON_ERROR),
+            'digest'=>hash('sha256',$bytes)],JSON_THROW_ON_ERROR);
+    }
+
     public function refundDocument(\App\Models\AuditEvent $proposal, int $actor, string $uuid,
-        string $reference, string $bytes, ?\App\Models\AuditEvent $document = null, ?string $confirmation = null): \App\Models\AuditEvent
+        string $reference, string $bytes, ?\App\Models\AuditEvent $document = null, ?string $confirmation = null,?string $authority=null): \App\Models\AuditEvent
     {
         $context = FinancialWriteGate::currentContext();
-        $proposalProof = $proposal->after;
-        ksort($proposalProof);
-        $documentProof = $document?->after;
-        if ($documentProof !== null) ksort($documentProof);
-        $binding = json_encode(['proposal' => json_encode($proposalProof, JSON_THROW_ON_ERROR),
-            'document' => $documentProof === null ? null : json_encode($documentProof, JSON_THROW_ON_ERROR),
-            'digest' => hash('sha256', $bytes)], JSON_THROW_ON_ERROR);
+        $binding=$authority;
         return \App\Models\AuditEvent::query()->findOrFail($this->call([
             $context['period_id'], $document === null ? 'record_doc' : 'review_doc', $proposal->id, $actor,
             $document?->id, strlen($bytes), $uuid, $reference, $context['effective_on'], $binding,
@@ -1487,33 +1559,33 @@ final class FinancialReceiptCorrectionRoutine
     }
 
     public function proposeCompletedRefund(int $requestId, string $uuid, int $actor, int $countId,
-        string $classification, string $evidence): \App\Models\AuditEvent
+        string $classification, string $evidence,string $authority): \App\Models\AuditEvent
     {
         $context = FinancialWriteGate::currentContext();
         return \App\Models\AuditEvent::query()->findOrFail($this->call([
             $context['period_id'], 'propose', $requestId, $actor, $countId, null,
-            $uuid, $classification, $context['effective_on'], 'Completed refund proposal', $evidence,
+            $uuid, $classification, $context['effective_on'], $authority, $evidence,
             now()->utc()->format('Y-m-d H:i:s'),
         ]));
     }
 
-    public function closeCompletedRefund(int $requestId, string $uuid, int $actor, string $decision, string $reason): \App\Models\AuditEvent
+    public function closeCompletedRefund(int $requestId, string $uuid, int $actor, string $decision, string $reason,string $authority): \App\Models\AuditEvent
     {
         $context = FinancialWriteGate::currentContext();
         return \App\Models\AuditEvent::query()->findOrFail($this->call([
             $context['period_id'], 'close_request', $requestId, $actor, null, null,
-            $uuid, $decision, $context['effective_on'], 'Completed refund decision', $reason,
+            $uuid, $decision, $context['effective_on'], $authority, $reason,
             now()->utc()->format('Y-m-d H:i:s'),
         ]));
     }
 
-    public function requestCompletedRefund(array $intent): \App\Models\AuditEvent
+    public function requestCompletedRefund(array $intent,string $authority): \App\Models\AuditEvent
     {
         $context = FinancialWriteGate::currentContext();
         return \App\Models\AuditEvent::query()->findOrFail($this->call([
             $context['period_id'], 'request', $intent['payment_id'], $intent['requested_by'], $intent['account_id'],
             \App\Support\FinancialAmount::parse($intent['amount'])->minor,
-            $intent['operation_uuid'], $intent['reference'], $intent['date'], $intent['reason'], $intent['evidence'],
+            $intent['operation_uuid'], $intent['reference'], $intent['date'], $authority, $intent['evidence'],
             now()->utc()->format('Y-m-d H:i:s'),
         ]));
     }
@@ -1644,6 +1716,11 @@ final class FinancialReceiptCorrectionRoutine
         try {
             $statement->execute($parameters);
             return (int) $statement->fetchColumn();
+        } catch (\PDOException $error) {
+            if (in_array($parameters[1],['request','close_request','propose','record_doc','review_doc'],true)) {
+                throw new \DomainException('refund_document_permit_rejected',0,$error);
+            }
+            throw $error;
         } finally {
             $statement->closeCursor();
         }

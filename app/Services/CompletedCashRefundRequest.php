@@ -76,14 +76,26 @@ final class CompletedCashRefundRequest
             'operation_uuid' => $uuid, 'requested_by' => $actorId];
     }
 
-    public function submit(User $actor, array $intent, DateTimeImmutable $now): array
+    public function submit(User $actor,array $intent,DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->submitProcess($actor,$intent,$now,$permit,null);
+    }
+
+    public function prepareSubmission(User $actor,array $intent,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->submitProcess($actor,$intent,$now,null,$connection)['permit'];
+    }
+
+    private function submitProcess(User $actor,array $intent,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         if (config('financial_candidate.completed_cash_refund') !== true) throw new DomainException('completed_cash_refund_disabled');
         $intent = self::intent($intent['payment_id'], $intent['account_id'], $intent['amount'], $intent['reference'],
             $intent['date'], $intent['reason'], $intent['evidence'], $intent['operation_uuid'], (int) $actor->id);
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $intent['date'], $now, function () use ($actor, $intent): array {
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $intent['date'], $now, function () use ($actor, $intent,$permit,$verifier): array {
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new DomainException('gated_refund_issuance_lock');
             }
@@ -100,6 +112,7 @@ final class CompletedCashRefundRequest
             }
             $existing = $this->find($intent['operation_uuid'], true);
             if ($existing !== null) {
+                if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                 $this->assertIntent($existing, $intent);
                 return ['operation_uuid' => $intent['operation_uuid'], 'created' => false]
                     + $this->status($existing);
@@ -109,8 +122,14 @@ final class CompletedCashRefundRequest
                 || DB::table('financial_posting_operations')->where('operation_uuid', $intent['operation_uuid'])->exists()) {
                 throw new DomainException('completed_cash_refund_request_conflict');
             }
+            $authority=null;
+            if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                $authority=FinancialReceiptCorrectionRoutine::documentAuthority('request',(int)$actor->id,$intent['payment_id'],
+                    $intent['reason'],$intent,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+            }
             if (FinancialCashControlRoutine::enabled()) {
-                $row = app(FinancialReceiptCorrectionRoutine::class)->requestCompletedRefund($intent);
+                $row = app(FinancialReceiptCorrectionRoutine::class)->requestCompletedRefund($intent,$authority);
                 $this->assertIntent($row, $intent);
                 FinancialWriteGate::recordRefundDocument($row);
             } else {
@@ -147,7 +166,20 @@ final class CompletedCashRefundRequest
      * did not move. Rejected/withdrawn assertions remain unresolved incidents.
      * A separate independently reviewed correction workflow is required.
      */
-    public function close(User $actor, string $uuid, string $decision, string $reason, DateTimeImmutable $now): array
+    public function close(User $actor,string $uuid,string $decision,string $reason,DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->closeProcess($actor,$uuid,$decision,$reason,$now,$permit,null);
+    }
+
+    public function prepareClosure(User $actor,string $uuid,string $decision,string $reason,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->closeProcess($actor,$uuid,$decision,$reason,$now,null,$connection)['permit'];
+    }
+
+    private function closeProcess(User $actor,string $uuid,string $decision,string $reason,DateTimeImmutable $now,
+        ?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -161,7 +193,7 @@ final class CompletedCashRefundRequest
         // A review decision is dated today, not backdated to the asserted cash event.
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function () use ($actor, $uuid, $decision, $reason, $date): array {
+            function () use ($actor, $uuid, $decision, $reason, $date,$permit,$verifier): array {
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                     throw new DomainException('gated_refund_issuance_lock');
                 }
@@ -190,15 +222,24 @@ final class CompletedCashRefundRequest
                 if ($status['operation_exists']) throw new DomainException('completed_cash_refund_already_posted');
                 $existing = $this->decision($row);
                 if ($existing !== null) {
+                    if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                     if ((int) $existing->actor_user_id !== (int) $actor->id
                         || $existing->after['decision'] !== $decision || $existing->after['reason'] !== $reason) {
                         throw new DomainException('completed_cash_refund_decision_conflict');
                     }
                     return ['created' => false] + $status;
                 }
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $proof=['request_id'=>(int)$row->id,'operation_uuid'=>$uuid,'decision'=>$decision,'reason'=>$reason,
+                        'decided_on'=>$date,'incident_unresolved'=>true];
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('close_request',(int)$actor->id,(int)$row->id,
+                        'Completed refund decision',$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
                 if (FinancialCashControlRoutine::enabled()) {
                     $closed = app(FinancialReceiptCorrectionRoutine::class)->closeCompletedRefund(
-                        (int) $row->id, $uuid, (int) $actor->id, $decision, $reason);
+                        (int) $row->id, $uuid, (int) $actor->id, $decision, $reason,$authority);
                     if ((int) $this->decision($row)?->id !== (int) $closed->id) {
                         throw new DomainException('completed_cash_refund_decision_conflict');
                     }
@@ -218,7 +259,20 @@ final class CompletedCashRefundRequest
 
     /** Record a non-operative investigation proposal; never release cash here. */
     public function proposeResolution(User $actor, string $uuid, int $countId, string $classification,
-        string $evidence, DateTimeImmutable $now, ?int $supersedesId = null): array
+        string $evidence, DateTimeImmutable $now, ?int $supersedesId = null,?string $permit=null): array
+    {
+        return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,$supersedesId,$permit,null);
+    }
+
+    public function prepareProposal(User $actor,string $uuid,int $countId,string $classification,string $evidence,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,null,null,$connection)['permit'];
+    }
+
+    private function proposalProcess(User $actor,string $uuid,int $countId,string $classification,string $evidence,
+        DateTimeImmutable $now,?int $supersedesId,?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -229,12 +283,13 @@ final class CompletedCashRefundRequest
         }
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            fn () => $this->proposeResolutionLocked($actor, $uuid, $countId, $classification, $evidence, $date, $supersedesId));
+            fn () => $this->proposeResolutionLocked($actor, $uuid, $countId, $classification, $evidence, $date, $supersedesId,
+                null,null,$permit,$verifier));
     }
 
     /** Private only: aggregate variance may be supplied solely by the complete group writer. */
     private function proposeResolutionLocked(User $actor, string $uuid, int $countId, string $classification,
-        string $evidence, string $date, ?int $supersedesId, ?int $aggregateVariance = null, ?string $groupRevisionHash = null): array
+        string $evidence, string $date, ?int $supersedesId, ?int $aggregateVariance = null, ?string $groupRevisionHash = null,?string $permit=null,?int $verifier=null): array
     {
         FinancialWriteGate::currentContext();
         if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -366,6 +421,7 @@ final class CompletedCashRefundRequest
             }
         }
         if ($old !== null) {
+            if ($verifier!==null) throw new DomainException('refund_document_permit_source');
             $actual = $old->after;
             if ((int) $old->actor_user_id !== (int) $actor->id || $old->entity_type !== 'completed_cash_refund_request'
                 || $old->source !== 'internal' || ! is_array($actual) || count($actual) !== count($proof)) {
@@ -380,9 +436,15 @@ final class CompletedCashRefundRequest
             }
             return ['created' => false, 'proposal_id' => (int) $old->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
         }
+        $authority=null;
+        if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+            $authority=FinancialReceiptCorrectionRoutine::documentAuthority('propose',(int)$actor->id,(int)$row->id,
+                'Completed refund proposal',$proof,$permit,$verifier);
+            if ($verifier!==null) return ['permit'=>$authority];
+        }
         if (FinancialCashControlRoutine::enabled()) {
             $created = app(FinancialReceiptCorrectionRoutine::class)->proposeCompletedRefund(
-                (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence);
+                (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence,$authority);
             $actual = $created->after;
             if (! is_array($actual) || count($actual) !== count($proof)) {
                 throw new DomainException('completed_refund_resolution_conflict');
@@ -1483,13 +1545,26 @@ final class CompletedCashRefundRequest
      * digest and metadata are persisted; review recomputes the digest from bytes.
      */
     public function recordResolutionDocument(User $actor, string $uuid, int $proposalId,
-        string $documentReference, string $bytes, DateTimeImmutable $now): array
+        string $documentReference, string $bytes, DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->recordDocumentProcess($actor,$uuid,$proposalId,$documentReference,$bytes,$now,$permit,null);
+    }
+
+    public function prepareDocument(User $actor,string $uuid,int $proposalId,string $documentReference,string $bytes,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->recordDocumentProcess($actor,$uuid,$proposalId,$documentReference,$bytes,$now,null,$connection)['permit'];
+    }
+
+    private function recordDocumentProcess(User $actor,string $uuid,int $proposalId,string $documentReference,string $bytes,
+        DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         $reference = mb_strtoupper(trim($documentReference));
         $this->validateDocumentInput($reference, $bytes);
         return $this->withDocumentContext($actor, $uuid, $proposalId, $now,
             function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                use ($reference, $bytes): array {
+                use ($reference, $bytes,$permit,$verifier): array {
                 if (in_array((int) $actor->id, $excluded, true)) {
                     throw new DomainException('completed_refund_document_independence');
                 }
@@ -1513,11 +1588,18 @@ final class CompletedCashRefundRequest
                         || $this->proposalHash($p) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_document_conflict');
                     }
+                    if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                     return $this->documentResult($row, false, false);
+                }
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('record_doc',(int)$actor->id,(int)$proposal->id,
+                        FinancialReceiptCorrectionRoutine::documentBinding($proposal,$bytes),$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
                 }
                 if (FinancialCashControlRoutine::enabled()) {
                     $row = app(FinancialReceiptCorrectionRoutine::class)->refundDocument(
-                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes);
+                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes,authority:$authority);
                     if ($this->proposalHash($row->after) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_document_conflict');
                     }
@@ -1532,7 +1614,21 @@ final class CompletedCashRefundRequest
     }
 
     public function reviewResolutionDocument(User $actor, string $uuid, int $proposalId, int $documentId,
-        string $reference, string $bytes, string $confirmation, DateTimeImmutable $now): array
+        string $reference, string $bytes, string $confirmation, DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->reviewDocumentProcess($actor,$uuid,$proposalId,$documentId,$reference,$bytes,$confirmation,$now,$permit,null);
+    }
+
+    public function prepareDocumentReview(User $actor,string $uuid,int $proposalId,int $documentId,string $reference,string $bytes,
+        string $confirmation,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->reviewDocumentProcess($actor,$uuid,$proposalId,$documentId,$reference,$bytes,$confirmation,$now,null,$connection)['permit'];
+    }
+
+    private function reviewDocumentProcess(User $actor,string $uuid,int $proposalId,int $documentId,string $reference,string $bytes,
+        string $confirmation,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         $reference = mb_strtoupper(trim($reference));
         $confirmation = trim($confirmation);
@@ -1542,7 +1638,7 @@ final class CompletedCashRefundRequest
         }
         return $this->withDocumentContext($actor, $uuid, $proposalId, $now,
             function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                use ($documentId, $reference, $bytes, $confirmation): array {
+                use ($documentId, $reference, $bytes, $confirmation,$permit,$verifier): array {
                 $document = AuditEvent::query()->where('event', self::DOCUMENT_RECORDED)->whereKey($documentId)->lockForUpdate()->first();
                 $p = $document?->after;
                 $digest = hash('sha256', $bytes);
@@ -1574,11 +1670,18 @@ final class CompletedCashRefundRequest
                         || ! is_array($old->after) || $this->proposalHash($old->after) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_document_conflict');
                     }
+                    if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                     return $this->documentResult($document, false, true);
+                }
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('review_doc',(int)$actor->id,(int)$proposal->id,
+                        FinancialReceiptCorrectionRoutine::documentBinding($proposal,$bytes,$document),$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
                 }
                 if (FinancialCashControlRoutine::enabled()) {
                     $review = app(FinancialReceiptCorrectionRoutine::class)->refundDocument(
-                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes, $document, $confirmation);
+                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes, $document, $confirmation,$authority);
                     if ($this->proposalHash($review->after) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_document_conflict');
                     }
