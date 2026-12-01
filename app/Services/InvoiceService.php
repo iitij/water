@@ -190,12 +190,9 @@ class InvoiceService
                 }
             }
 
-            // 9. تحديث حالة القراءات إلى مفوترة
-            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                app(FinancialReadingRoutine::class)->link($invoice, $gatedWriter, 'issue', $uninvoicedReadings->modelKeys());
-            } else {
+            // The bound executor already linked observations and posted every monetary effect.
+            if (! FinancialWriteGate::hasBoundWriter()) {
                 $uninvoicedReadings->each(fn ($r) => $r->update(['is_invoiced' => true, 'invoice_id' => $invoice->id]));
-            }
 
 
             // 12. تسجيل العملية في دفتر الأستاذ (الـ Ledger)
@@ -226,6 +223,8 @@ class InvoiceService
                 foreach ($unpaidInvoices as $unpaidInvoice) {
                     $unpaidInvoice->updateStatus();
                 }
+            }
+
             }
 
             if (app(\App\Services\WhatsAppService::class)->isEnabled() && in_array(app(\App\Services\WhatsAppService::class)->getMethod(), ['meta_api', 'local_api'])) {
