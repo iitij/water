@@ -9,8 +9,8 @@ use Illuminate\Support\Facades\DB;
 /**
  * Persist a complete allocation snapshot in a single restricted capability.
  * The PHP gate independently recomputes the deterministic allocation plan.
- * The procedure checks the actual source ownership and monetary conservation;
- * it does not independently authorize the caller or certify FIFO ordering.
+ * The public procedure checks canonical allocation ordering, ownership and conservation.
+ * It does not independently authorize the entire parent financial operation.
  */
 final class FinancialAllocationSnapshotRoutine
 {
@@ -20,9 +20,9 @@ final class FinancialAllocationSnapshotRoutine
     {
         if (DB::getDriverName() !== 'mysql') throw new \LogicException('Allocation routine requires MySQL.');
         $this->installReceiptPlanner();
-        DB::unprepared('CREATE PROCEDURE '.self::NAME."(
+        DB::unprepared('CREATE PROCEDURE financial_persist_allocation_snapshot"(
             IN p_subscriber BIGINT UNSIGNED, IN p_period BIGINT UNSIGNED,
-            IN p_payload LONGTEXT, IN p_created DATETIME)
+            IN p_payload LONGTEXT, IN p_created DATETIME, IN p_require_canonical BOOLEAN)
             MODIFIES SQL DATA SQL SECURITY DEFINER
             BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
@@ -64,6 +64,7 @@ final class FinancialAllocationSnapshotRoutine
                 DECLARE previous_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE receipt_allocation BOOLEAN DEFAULT FALSE;
                 DECLARE derived_payload LONGTEXT;
+                DECLARE prior_hash CHAR(64) DEFAULT NULL;
                 SAVEPOINT water_allocation_snapshot;
                 ROLLBACK TO SAVEPOINT water_allocation_snapshot;
                 BEGIN
@@ -103,9 +104,9 @@ final class FinancialAllocationSnapshotRoutine
                         OR available <> allocated + unallocated OR available > 9223372036854775807 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation snapshot totals invalid';
                     END IF;
-                    -- Scope the new database ordering rule to new receipt posting.
-                    -- Other existing operation families migrate separately.
-                    SET receipt_allocation=EXISTS (SELECT 1 FROM payments p
+                    -- The public entry always requires canonical allocation.
+                    -- New receipt posting also enforces it in the private helper.
+                    SET receipt_allocation=COALESCE(p_require_canonical,TRUE) OR EXISTS (SELECT 1 FROM payments p
                         WHERE p.subscriber_id=p_subscriber AND p.deleted_at IS NULL AND p.voided_at IS NULL
                             AND NOT EXISTS (SELECT 1 FROM payment_account_transfers t WHERE t.payment_id=p.id)
                             AND NOT EXISTS (SELECT 1 FROM financial_posting_operations o
@@ -116,8 +117,11 @@ final class FinancialAllocationSnapshotRoutine
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation deterministic order mismatch';
                         END IF;
                     END IF;
-                    SELECT revision INTO prior_revision FROM payment_allocation_revisions
+                    SELECT revision,allocation_hash INTO prior_revision,prior_hash FROM payment_allocation_revisions
                         WHERE subscriber_id = p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    IF receipt_allocation AND prior_hash IS NOT NULL AND BINARY prior_hash=BINARY SHA2(p_payload,256) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation snapshot unchanged';
+                    END IF;
                     INSERT INTO payment_allocation_revisions
                         (subscriber_id, revision, allocation_hash, available_minor, allocated_minor, unallocated_minor, created_at)
                     VALUES (p_subscriber, prior_revision + 1, SHA2(p_payload, 256), available, allocated, unallocated, p_created);
@@ -300,6 +304,12 @@ final class FinancialAllocationSnapshotRoutine
                     SELECT new_revision_id AS id;
                 END;
             END");
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.'(
+            IN p_subscriber BIGINT UNSIGNED, IN p_period BIGINT UNSIGNED,
+            IN p_payload LONGTEXT, IN p_created DATETIME)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                CALL financial_persist_allocation_snapshot(p_subscriber,p_period,p_payload,p_created,TRUE);
+            END');
     }
 
     /** Internal read-only SQL planner. The runtime has no direct EXECUTE
