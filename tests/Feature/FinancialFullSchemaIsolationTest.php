@@ -1210,7 +1210,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 // A valid source-only CALL must still be rejected
                                 // by the outer gate if its accounting effects are absent.
                                 $statement = DB::connection()->getPdo()->prepare(
-                                    'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 17, '?')).')');
+                                    'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
                                 try {
                                     $statement->execute([$context['period_id'], 'cash', null,
                                         $copy['subscriber_id'], $copy['meter_id'], $copy['invoice_id'], $copy['user_id'],
@@ -1218,7 +1218,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                         \App\Support\FinancialAmount::parse($copy['amount'])->minor,
                                         substr($copy['payment_date'], 0, 10), $copy['payment_method'],
                                         $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
-                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), null, null]);
                                     $this->assertGreaterThan(0, (int) $statement->fetchColumn());
                                 } finally {
                                     $statement->closeCursor();
@@ -3610,7 +3610,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 $this->fail('Unsigned or forged settlement succeeded.');
                             } catch (\DomainException|\Illuminate\Database\QueryException|\PDOException $error) {
                                 $this->assertTrue(str_contains($error->getMessage(), 'settlement_independent_permit_required')
-                                    || str_contains($error->getMessage(), 'Financial permit missing, expired, used or mismatched'), $error->getMessage());
+                                    || str_contains($error->getMessage(), 'Financial permit missing, expired, used or mismatched')
+                                    || str_contains($error->getMessage(), 'Receipt settlement permit mismatch'), $error->getMessage());
                             }
                             $this->assertSame($before, $snapshot());
                             $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $permit), 'consumed_at' => null]);
