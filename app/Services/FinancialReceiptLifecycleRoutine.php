@@ -335,7 +335,7 @@ final class FinancialReceiptLifecycleRoutine
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt void independent permit mismatch';
                     END IF;
                     SET void_document=CAST(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.receipt-void.v1',CHAR(10)))+1) AS JSON);
-                    IF NOT COALESCE(JSON_LENGTH(void_document)=16 AND JSON_CONTAINS(void_document,JSON_OBJECT(
+                    IF NOT COALESCE(JSON_LENGTH(void_document)=17 AND JSON_CONTAINS(void_document,JSON_OBJECT(
                         'operation','receipt_void','scope','water','currency','YER','actor_id',p_actor,
                         'receipt_id',p_id,'subscriber_id',subscriber_value,'amount_minor',minor_value,
                         'source_uuid',source_uuid_value,'operation_uuid',p_uuid,'effective_on',CAST(day_value AS CHAR),
