@@ -782,7 +782,8 @@ class PaymentService
                 if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
                     app(FinancialReceiptDocumentRoutine::class)->issue($payment, $this,
                         $lateReviewId !== null ? 'late' : ($clearedClaim ? 'claim' : 'cash'), $lateReviewId, $money->minor,
-                        ($noncashSettlementWriter ?? ($settlementWriter instanceof GatedCollectionWriter ? $settlementWriter : null))?->treasuryAuthorization());
+                        ($settlementWriter instanceof GatedCountedCashWriter ? $settlementWriter->signedAuthorization()
+                            : ($noncashSettlementWriter ?? ($settlementWriter instanceof GatedCollectionWriter ? $settlementWriter : null))?->treasuryAuthorization()));
                 } elseif (! $payment->save(['financial_receipt_service' => $this])) {
                     throw new \RuntimeException('Receipt was not persisted.');
                 }
