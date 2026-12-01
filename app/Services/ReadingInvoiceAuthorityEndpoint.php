@@ -64,6 +64,17 @@ final class ReadingInvoiceAuthorityEndpoint
                     abort_if($row && ($row->isRevoked() || (int) $row->user_id!==(int) $actor->id),401);
                 }
                 if (isset($data['financial_request'])) {
+                    // Existing settlement planners also verify the Sanctum principal.
+                    // Bind only the bearer principal already proved above; do not
+                    // run Sanctum middleware or write token activity on this account.
+                    if (in_array($data['financial_request']['operation']??null,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise'],true)) {
+                        auth('sanctum')->setUser($actor->withAccessToken($token));
+                        try {
+                            return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
+                        } finally {
+                            app('auth')->forgetGuards();
+                        }
+                    }
                     return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
                 }
                 if (isset($data['subscriber'])) {
@@ -98,9 +109,9 @@ final class ReadingInvoiceAuthorityEndpoint
                 return ['permit'=>$ticket,'operation_uuid'=>$document['operation_uuid']];
             };
             $operation=$data['financial_request']['operation']??null;
-            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)) {
+            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation','shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise'],true)) {
                 $arguments=$data['financial_request']['arguments']??[];
-                $date=in_array($operation,['collector_funding','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)?now('Asia/Aden')->toDateString():($arguments['day']??null);
+                $date=in_array($operation,['collector_funding','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation','shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_close_request','refund_doc_propose','refund_doc_revise'],true)?now('Asia/Aden')->toDateString():($arguments['day']??null);
                 if (!is_string($date)) throw new DomainException('financial_authority_date');
                 $result=app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,now()->toDateTimeImmutable(),$authorize);
             } else {
@@ -117,10 +128,13 @@ final class ReadingInvoiceAuthorityEndpoint
     private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
     {
         $input=\Illuminate\Support\Facades\Validator::make($input,[
-            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation'],
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation,shortage_propose_recover,custody_shortage_recovery,shortage_propose_loss,shortage_approve_loss,refund_doc_request,refund_doc_close_request,refund_doc_propose,refund_doc_revise'],
             'arguments'=>['required','array'],
         ])->validate();
         $operation=$input['operation'];
+        if (in_array($operation,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise'],true)) {
+            return $this->settlementPermit($actor,$operation,$input['arguments'],$connection);
+        }
         if (in_array($operation,['held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)) {
             return $this->heldPermit($actor,$operation,$input['arguments'],$connection);
         }
@@ -284,5 +298,40 @@ final class ReadingInvoiceAuthorityEndpoint
         $service=str_starts_with($operation,'held_release_')?app(HeldCashReleaseProposalService::class):app(TreasuryHeldCashLiabilityService::class);
         $ticket=$service->prepareWithinVerifierGate($actor,$operation,$a,$connection);
         return ['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$a['uuid']];
+    }
+
+    private function settlementPermit(User $actor,string $operation,array $args,int $connection): array
+    {
+        $id=['required','integer','min:1'];
+        $uuid=['required','string','regex:/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/'];
+        $reference=['required','string','min:3','max:150'];
+        $reason=['required','string','min:10','max:1000'];
+        $evidence=['required','string','min:10','max:2000'];
+        $rules=match($operation) {
+            'shortage_propose_recover'=>['id'=>$id,'account_id'=>$id,'uuid'=>$uuid,'reference'=>$reference,'evidence'=>$evidence,
+                'minor'=>['nullable','integer','min:1','max:99999999999999']],
+            'custody_shortage_recovery'=>['id'=>$id,'uuid'=>$uuid],
+            'shortage_propose_loss'=>['id'=>$id,'reason'=>$reason,'evidence'=>$evidence],
+            'shortage_approve_loss'=>['id'=>$id],
+            'refund_doc_request'=>['uuid'=>$uuid,'payment_id'=>$id,'account_id'=>$id,
+                'amount'=>['required','string','regex:/\A\d{1,10}(?:\.\d{1,2})?\z/'],
+                'reference'=>$reference,'reason'=>$reason,'evidence'=>$evidence,'day'=>['required','date_format:Y-m-d']],
+            'refund_doc_close_request'=>['uuid'=>$uuid,'decision'=>['required','in:rejected,withdrawn'],
+                'reason'=>['required','string','min:20','max:2000']],
+            'refund_doc_propose','refund_doc_revise'=>['uuid'=>$uuid,'count_id'=>$id,
+                'classification'=>['required','in:no_disbursement,cash_returned,posting_required'],
+                'evidence'=>['required','string','min:20','max:2000'],
+                'supersedes_id'=>$operation==='refund_doc_revise'?$id:['prohibited']],
+        };
+        if (array_diff(array_keys($args),array_keys($rules))!==[]) throw new DomainException('financial_authority_arguments_invalid');
+        $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
+        foreach (['id','account_id','minor','payment_id','count_id','supersedes_id'] as $key) if (isset($a[$key])) $a[$key]=(int)$a[$key];
+        $ticket=match($operation) {
+            'shortage_propose_recover'=>app(CustodyShortageRecoveryProposal::class)->prepareWithinVerifierGate($actor,$a,$connection),
+            'custody_shortage_recovery'=>app(CustodyShortageRecoveryWriter::class)->prepareWithinVerifierGate($actor,$a,$connection),
+            'shortage_propose_loss','shortage_approve_loss'=>app(CustodyShortageLossDecision::class)->prepareWithinVerifierGate($actor,$operation,$a,$connection),
+            default=>app(CompletedCashRefundRequest::class)->prepareWithinVerifierGate($actor,$operation,$a,$connection),
+        };
+        return ['permit'=>$ticket,'operation'=>$operation]+(isset($a['uuid'])?['operation_uuid'=>$a['uuid']]:['subject'=>(string)$a['id']]);
     }
 }

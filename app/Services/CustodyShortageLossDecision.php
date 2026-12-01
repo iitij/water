@@ -25,6 +25,11 @@ final class CustodyShortageLossDecision
 
     public function propose(User $actor, int $sessionId, string $reason, string $evidence, DateTimeImmutable $now,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::PROPOSED)
+            ->where('entity_type','custody_shortage_loss')->where('entity_id',(string)$sessionId)->exists()) {
+            $permit=$client->evidenceOperation($actor,'shortage_propose_loss',['id'=>$sessionId,'reason'=>$reason,'evidence'=>$evidence],(string)$sessionId,null);
+        }
         return $this->proposeProcess($actor,$sessionId,$reason,$evidence,$now,$permit,null);
     }
 
@@ -60,11 +65,16 @@ final class CustodyShortageLossDecision
                 'propose_loss',$sessionId,(int)$actor->id,$intent,null,$verifier)];
             $row = $this->record(self::PROPOSED, $sessionId, $actor, $intent,null,$permit);
             return ['created' => true, 'proposal_id' => (int) $row->id, 'closure_authorized' => false];
-        });
+        },$verifier);
     }
 
     public function approve(User $actor, int $sessionId, DateTimeImmutable $now,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::APPROVED)
+            ->where('entity_type','custody_shortage_loss')->where('entity_id',(string)$sessionId)->exists()) {
+            $permit=$client->evidenceOperation($actor,'shortage_approve_loss',['id'=>$sessionId],(string)$sessionId,null);
+        }
         return $this->approveProcess($actor,$sessionId,$now,$permit,null);
     }
 
@@ -112,7 +122,7 @@ final class CustodyShortageLossDecision
             $row = $existing ?? $this->record(self::APPROVED, $sessionId, $actor, $decision, $preimage,$permit);
             return ['created' => $existing === null, 'decision_id' => (int) $row->id,
                 'source_coverage_verified' => false] + $result;
-        });
+        },$verifier);
     }
 
     /** Rebuild the decision from the protected documents at a local cutoff.
@@ -170,12 +180,36 @@ final class CustodyShortageLossDecision
         return ['decision_id' => (int) $decision->id, 'approved_on' => $local($decision), 'evidence_hash' => $hash] + $result;
     }
 
-    private function execute(User $actor, int $sessionId, DateTimeImmutable $now, callable $action): array
+    private function permitGate(string $date,DateTimeImmutable $now,?int $verifier,callable $work): array
+    {
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            $context=FinancialWriteGate::currentContext();
+            if ($context['scope']!=='water' || $context['effective_on']!==$date) throw new DomainException('settlement_permit_context');
+            return $work($context);
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$work);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $a,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        $now=now()->toDateTimeImmutable();
+        $result=match($operation) {
+            'shortage_propose_loss'=>$this->proposeProcess($actor,$a['id'],$a['reason'],$a['evidence'],$now,null,$connection),
+            'shortage_approve_loss'=>$this->approveProcess($actor,$a['id'],$now,null,$connection),
+            default=>throw new DomainException('shortage_loss_permit_operation'),
+        };
+        return $result['permit']??throw new DomainException('shortage_loss_permit_source_invalid');
+    }
+
+    private function execute(User $actor, int $sessionId, DateTimeImmutable $now, callable $action,?int $verifier=null): array
     {
         CompletedCashRefundRequest::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now, function () use ($actor, $sessionId, $date, $action): array {
+        return $this->permitGate($date,$now,$verifier, function () use ($actor, $sessionId, $date, $action): array {
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()
                 || ! app(CustodyShortageDecisionProtection::class)->active()
                 || ! app(CustodyShortagePeriodProtection::class)->active()) {

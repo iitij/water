@@ -21,6 +21,8 @@ final class CustodyShortageRecoveryWriter
     public function approve(User $actor, int $sessionId, DateTimeImmutable $now, ?string $operationUuid = null,
         ?string $permit = null): array
     {
+        if ($operationUuid!==null) $permit=app(ReadingInvoiceAuthorityClient::class)->forNewOperation($actor,'custody_shortage_recovery',[
+            'id'=>$sessionId,'uuid'=>$operationUuid],$permit);
         return $this->process($actor,$sessionId,$now,$operationUuid,$permit,null);
     }
 
@@ -31,13 +33,32 @@ final class CustodyShortageRecoveryWriter
         return $this->process($actor,$sessionId,$now,$operationUuid,null,$connection)['permit'];
     }
 
+    private function permitGate(string $date,DateTimeImmutable $now,?int $verifier,callable $work): array
+    {
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            $context=FinancialWriteGate::currentContext();
+            if ($context['scope']!=='water' || $context['effective_on']!==$date) throw new DomainException('settlement_permit_context');
+            return $work($context);
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$work);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,array $a,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        return $this->process($actor,$a['id'],now()->toDateTimeImmutable(),$a['uuid'],null,$connection)['permit']
+            ??throw new DomainException('shortage_recovery_permit_source_invalid');
+    }
+
     private function process(User $actor,int $sessionId,DateTimeImmutable $now,?string $operationUuid,
         ?string $permit,?int $verifier): array
     {
         CompletedCashRefundRequest::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         $local = $now->setTimezone(new DateTimeZone('Asia/Aden'));
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $local->format('Y-m-d'), $now,
+        return $this->permitGate($local->format('Y-m-d'),$now,$verifier,
             function (array $context) use ($actor, $sessionId, $now, $local, $operationUuid,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $bound=FinancialCashControlRoutine::enabled();

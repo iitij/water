@@ -34,6 +34,12 @@ final class CustodyShortageRecoveryProposal
     public function propose(User $actor, int $sessionId, int $accountId, string $reference, string $evidence,
         string $uuid, DateTimeImmutable $now, ?int $recoveryMinor = null,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available()
+            && !self::forSession($sessionId)->where('after->operation_uuid',$uuid)->exists()) {
+            $permit=$client->financialOperation($actor,'shortage_propose_recover',['id'=>$sessionId,'account_id'=>$accountId,
+                'reference'=>$reference,'evidence'=>$evidence,'uuid'=>$uuid,'minor'=>$recoveryMinor]);
+        }
         return $this->process($actor,$sessionId,$accountId,$reference,$evidence,$uuid,$now,$recoveryMinor,$permit,null);
     }
 
@@ -43,6 +49,26 @@ final class CustodyShortageRecoveryProposal
         CompletedCashRefundRequest::authenticated($actor);
         $connection=app(RefundSourcePermitIssuer::class)->enter();
         return $this->process($actor,$sessionId,$accountId,$reference,$evidence,$uuid,$now,$recoveryMinor,null,$connection)['permit'];
+    }
+
+    private function permitGate(string $date,DateTimeImmutable $now,?int $verifier,callable $work): array
+    {
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            $context=FinancialWriteGate::currentContext();
+            if ($context['scope']!=='water' || $context['effective_on']!==$date) throw new DomainException('settlement_permit_context');
+            return $work($context);
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$work);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,array $a,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        return $this->process($actor,$a['id'],$a['account_id'],$a['reference'],$a['evidence'],$a['uuid'],
+            now()->toDateTimeImmutable(),$a['minor']??null,null,$connection)['permit']
+            ??throw new DomainException('shortage_recovery_permit_source_invalid');
     }
 
     private function process(User $actor,int $sessionId,int $accountId,string $reference,string $evidence,
@@ -59,7 +85,7 @@ final class CustodyShortageRecoveryProposal
         }
         $local = $now->setTimezone(new DateTimeZone('Asia/Aden'));
         $date = $local->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function () use ($actor, $sessionId, $accountId, $reference, $evidence, $uuid, $date, $local, $recoveryMinor,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()
