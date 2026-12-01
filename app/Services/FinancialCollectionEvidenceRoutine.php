@@ -384,11 +384,24 @@ final class FinancialCollectionEvidenceRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+        DB::unprepared('CREATE PROCEDURE financial_apply_collection_evidence'.strtr($sql, [
             '__USER_TYPE__'=>strtoupper(bin2hex(User::class)),
             '__SESSION_TYPE__'=>strtoupper(bin2hex(\App\Models\CashSession::class)),
             '__PAYMENT_TYPE__'=>strtoupper(bin2hex(\App\Models\Payment::class)),
         ]));
+        // Only the document submission and rejection boundary is exposed.
+        // A monetary approval or proof can run only through the atomic receipt.
+        $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                IF NOT COALESCE(BINARY p_action IN (BINARY 'submit',BINARY 'reject'),0) THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collection approval requires atomic receipt';
+                END IF;
+                CALL financial_apply_collection_evidence(p_period,p_day,p_family,p_action,p_actor,p_id,p_uuid,
+                    p_subscriber,p_invoice,p_session,p_meter,p_minor,p_method,p_source_day,p_reference,p_reason,
+                    p_notes,p_payment,p_settlement,p_evidence_reference,p_bank_reference,p_evidence,p_recorded,p_updated);
+            END
+            SQL);
     }
 
     public function submit(string $family, array $record): int
