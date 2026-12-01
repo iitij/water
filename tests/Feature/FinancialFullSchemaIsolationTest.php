@@ -782,6 +782,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $rawArgs=[$issuePeriod,$subscriber->id,$meter->id,$number,'2026-11-25',null,
                     json_encode($ids,JSON_THROW_ON_ERROR),$postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
                     $actor->id,$invoiceUuid,'null',null,$issueAuthority['permit'],$issueAuthority['payload']];
+                foreach ([[12=>null,13=>null],[12=>str_repeat('0',64)]] as $invalid) {
+                    try {
+                        $stmt->execute(array_replace($rawArgs,$invalid));
+                        $this->fail('Raw invoice issuance accepted missing or forged authority.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644,(int) $error->errorInfo[1]);
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                    $this->assertDatabaseCount('invoices',$invoiceBefore);
+                    $this->assertEquals($numbersBefore,DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all());
+                    $this->assertEquals($beforeIssueReadings,DB::table('readings')->orderBy('id')->get()->all());
+                }
                 try {
                     $stmt->execute(array_replace($rawArgs,[5=>'Changed invoice notes']));
                     $this->fail('Altered invoice issue request accepted.');
@@ -3282,8 +3295,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $batch = ['ids' => [(int) $reversalReading->id],
                     'operation_uuid' => '61111111-1111-4111-8111-111111111111'];
                 $this->postJson('/api/readings/bulk-invoice', ['ids' => $batch['ids']], $headers)->assertUnprocessable();
-                $reversalInvoiceId = $this->postJson('/api/readings/bulk-invoice', $batch, $headers)
+                $this->postJson('/api/readings/bulk-invoice',$batch,$headers)->assertUnprocessable()
+                    ->assertJsonPath('invoices_issued',0);
+                $this->assertDatabaseMissing('invoices',['subscriber_id'=>$reversalSubscriber->id]);
+                $batchOperation=\Ramsey\Uuid\Uuid::uuid5($batch['operation_uuid'],'water:reading-batch:meter:'.$reversalMeter->id)->toString();
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $issuerActor=\App\Models\User::findOrFail($actor->id);
+                    $this->actingAs($issuerActor,'sanctum');
+                    $batchPermit=app(\App\Services\InvoiceIssuePermitIssuer::class)->prepare(
+                        $issuerActor,(int) $reversalSubscriber->id,(int) $reversalMeter->id,$batchOperation,null,$batch['ids']);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+                $reversalInvoiceId = $this->postJson('/api/readings/bulk-invoice', $batch+['invoice_permits'=>[
+                    $reversalMeter->id=>$batchPermit]], $headers)
                     ->assertCreated()->assertJsonPath('invoices_issued', 1)->json('invoices.0.id');
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$batchPermit))->sole()->consumed_at);
                 $this->postJson('/api/readings/bulk-issue-invoices', $batch, $headers)->assertCreated()
                     ->assertJsonPath('invoices.0.id', $reversalInvoiceId);
                 $reversalInvoice = \App\Models\Invoice::findOrFail($reversalInvoiceId);
