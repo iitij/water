@@ -526,3 +526,8 @@ cd47761 passed all three workflows (46755435883/46755435880/46755435775), accept
 ## Signed incident HTTP fixture isolation correction (2026-12-02)
 
 b3b9d3e integration/review passed (46758073714/46758073717); full schema failed with HTTP 409 at the request submission helper, 3,337 assertions (46758073724). Laravel HTTP fake callbacks can accumulate across repeated incident operation URLs, so isolate each synthetic authority ticket by a unique test origin and move assertions outside the client exception-redaction boundary. Keep exact bearer, argument and consumption assertions and report the safe synthetic response message on failure. This is a test harness correction; the precise cause of the 409 is not yet confirmed. No production code, privileges or data changed. CI pending.
+
+
+## Restricted held release HTTP transport candidate (2026-12-02)
+
+82d646e passed all three workflows (46759891095/46759891113/46759891371), accepting the eight signed incident refund HTTP paths. Add exact staging/testing HTTP operations for release proposal, withdrawal and real activation on the restricted runtime only; require independent authority URL, current proof, no caller permit/actor override, strict minor units and UUIDs. No public manual shadow adoption or reinstatement endpoint; automatic allocation-linked reinstatement remains unchanged. In the existing MySQL scenario use actual independent permits with unique transport stubs, check exact forwarded arguments, consumption, unknown permit input rejection and replay with no additional authority call. No privilege expansion or production changes. Remaining held ownership/payout and admin/Flutter operational paths, live browser and host, close authority open. CI pending.

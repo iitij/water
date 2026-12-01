@@ -233,6 +233,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/cash-sessions/{id}/shortage/recovery-approval', [\App\Http\Controllers\Api\CustodyShortageController::class, 'approveRecovery'])->whereNumber('id');
     Route::post('/cash-sessions/{id}/shortage/loss-proposal', [\App\Http\Controllers\Api\CustodyShortageController::class, 'proposeLoss'])->whereNumber('id');
     Route::post('/cash-sessions/{id}/shortage/loss-approval', [\App\Http\Controllers\Api\CustodyShortageController::class, 'approveLoss'])->whereNumber('id');
+    // Prospective release: fixed operations, independent authority and current allocation evidence.
+    Route::post('/treasury/accounts/{id}/held-release-proposals', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'propose'])->whereNumber('id');
+    Route::post('/treasury/accounts/{id}/held-release-withdrawals', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'withdraw'])->whereNumber('id');
+    Route::post('/treasury/accounts/{id}/held-release-activations', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'activate'])->whereNumber('id');
     Route::get('/treasury/transfers', [\App\Http\Controllers\Api\TreasuryController::class, 'transfers']);
     Route::post('/treasury/transfers', [\App\Http\Controllers\Api\TreasuryController::class, 'dispatchTransfer']);
     Route::post('/treasury/transfers/{id}/receive', [\App\Http\Controllers\Api\TreasuryController::class, 'receiveTransfer'])->whereNumber('id');
