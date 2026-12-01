@@ -39,22 +39,24 @@ final class OrdinaryCashReceiptPermitIssuer
             $invoiceId, $meterId, $reference, $reason, $notes, $deferred, $issuer, $connection): string {
             $issuer->assertLocked($connection);
             $document = $this->locked($actor, $subscriberId, $amount, $uuid, $day, $sessionId,
-                $invoiceId, $meterId, $reference, $reason, $notes, $deferred);
+                $invoiceId, $meterId, $reference, $reason, $notes, $deferred, $connection);
             $issuer->assertLocked($connection);
             return $issuer->issueLocked($connection, $document['actor_id'], $document['period_id'],
                 self::payload($document), self::OPERATION);
         });
     }
 
-    private function locked(User $actor, int $subscriberId, string $amount, string $uuid, string $day,
+    public function locked(User $actor, int $subscriberId, string $amount, string $uuid, string $day,
         ?int $sessionId, ?int $invoiceId, ?int $meterId, ?string $reference, ?string $reason,
-        ?string $notes, bool $deferred): array
+        ?string $notes, bool $deferred, ?int $issuerConnection = null): array
     {
         if (DB::transactionLevel() !== 1 || ! DB::connection()->getPdo()->inTransaction()
             || ! preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid)
             || $day !== now('Asia/Aden')->toDateString() || ($deferred && $sessionId === null)) {
             throw new DomainException('cash_receipt_permit_context');
         }
+        if ($issuerConnection !== null) app(RefundSourcePermitIssuer::class)->assertLocked($issuerConnection);
+        else FinancialWriteGate::currentContext();
         $minor = FinancialAmount::validated($amount)->minor;
         if ($minor <= 0 || $subscriberId <= 0) throw new DomainException('cash_receipt_permit_amount');
         $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
