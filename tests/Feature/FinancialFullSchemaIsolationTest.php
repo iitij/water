@@ -3210,8 +3210,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp('/api/late-receipt-reviews',array_replace($claim,['amount'=>'1.00','evidence_permit'=>$latePermit]),$surplusToken)->assertStatus(409);
             $this->assertDatabaseMissing('late_receipt_reviews',['sync_uuid'=>$claim['sync_uuid']]);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$latePermit),'consumed_at'=>null]);
-            $submitted = $treasuryHttp('/api/late-receipt-reviews', $claim+['evidence_permit'=>$latePermit], $surplusToken)
-                ->assertOk()->assertJsonPath('review.status', 'pending')->json('review');
+            $submitted=$treasuryAuthority('collection_late_submit',$claim,$surplusToken,
+                fn()=>$treasuryHttp('/api/late-receipt-reviews',$claim,$surplusToken)
+                    ->assertOk()->assertJsonPath('review.status','pending')->json('review'),$claim['sync_uuid']);
             $treasuryHttp('/api/late-receipt-reviews', $claim, $surplusToken)
                 ->assertOk()->assertJsonPath('review.id', $submitted['id']);
             $treasuryHttp('/api/late-receipt-reviews', array_replace($claim, ['amount' => '1.00']), $surplusToken)
@@ -3257,9 +3258,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $signature = base64_encode(sodium_crypto_sign_detached(
                     \App\Services\CollectionSettlementSignature::statement($document, $countedIssuer),
                     sodium_crypto_sign_secretkey($countedKeys)));
-                $countedPermit = app(\App\Services\CollectionSettlementPermitIssuer::class)->prepare(
-                    $verifier, 'already_counted', (int) $submitted['id'], (int) $surplusSession->id, null,
-                    $date, $decisionPayload['evidence_reference'], null, $decisionPayload['evidence'], $countedIssuer, $signature);
+                $countedArgs=['kind'=>'already_counted','id'=>(int)$submitted['id'],'destination'=>(int)$surplusSession->id,
+                    'line_id'=>null,'day'=>$date,'reference'=>$decisionPayload['evidence_reference'],'bank_reference'=>null,
+                    'evidence'=>$decisionPayload['evidence'],'issuer'=>$countedIssuer,'signature'=>$signature,'uuid'=>$lateUuid];
+                app('auth')->forgetGuards();
+                $countedPermit=$this->postJson('/api/financial-authority/reading-invoice',[
+                    'financial_request'=>['operation'=>'collection_settlement','arguments'=>$countedArgs]],
+                    ['Authorization'=>'Bearer '.$treasuryReceiverToken])->assertOk()
+                    ->assertJsonPath('operation','collection_settlement')->assertJsonPath('operation_uuid',$lateUuid)->json('permit');
             } finally {
                 config($priorCountedSettings);
                 $use('runtime');
@@ -5313,7 +5319,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson('/api/noncash-claims', array_replace($claim, ['instrument_on' => '2027-02-01']),
                     $requestHeaders)->assertUnprocessable()->assertJsonValidationErrors('claim');
                 $this->assertDatabaseMissing('noncash_collection_claims', ['sync_uuid' => $claim['sync_uuid']]);
-                $claimId = $this->postJson('/api/noncash-claims', $claim+['evidence_permit'=>$issueCollectionSubmission($actor,'claim',$claim)], $requestHeaders)
+                $claimId = $this->postJson('/api/noncash-claims', $claim+['evidence_permit'=>$issueIndependentPermit($actor,function() use ($claim,$requestHeaders) {
+                    return $this->postJson('/api/financial-authority/reading-invoice',[
+                        'financial_request'=>['operation'=>'collection_claim_submit','arguments'=>$claim]],$requestHeaders)
+                        ->assertOk()->assertJsonPath('operation','collection_claim_submit')->assertJsonPath('subject',$claim['sync_uuid'])->json('permit');
+                })], $requestHeaders)
                     ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
                 $this->postJson('/api/noncash-claims', $claim, $requestHeaders)->assertCreated()->assertJsonPath('claim.id', $claimId);
                 $this->assertDatabaseMissing('payments', ['sync_uuid' => $claim['sync_uuid']]);
@@ -5709,8 +5719,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $rejectionPermit=$issueIndependentPermit($receiver,fn($principal)=>app($key==='claim'?\App\Services\NonCashClaimService::class:\App\Services\LateReceiptReviewService::class)->prepareRejection($principal,$id,$payload['evidence']));
                     $this->postJson($path,array_replace($payload,['evidence'=>'Altered independent rejection','evidence_permit'=>$rejectionPermit]),$reviewHeaders)->assertStatus(409);
                     $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$rejectionPermit),'consumed_at'=>null]);
-                    $this->postJson($path, $payload+['evidence_permit'=>$rejectionPermit], $reviewHeaders)->assertOk()->assertJsonPath($key.'.status', 'rejected');
-                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$rejectionPermit))->sole()->consumed_at);
+                    $treasuryAuthority($key==='claim'?'collection_claim_reject':'collection_late_reject',
+                        ['id'=>(int)$id,'evidence'=>$payload['evidence']],$reviewToken,
+                        fn()=>$this->postJson($path,$payload,$reviewHeaders)->assertOk()->assertJsonPath($key.'.status','rejected'),(string)$id);
                     $saved = DB::table($table)->where('id', $id)->sole();
                     $this->postJson($path, $payload, $reviewHeaders)->assertOk()->assertJsonPath($key.'.id', $id);
                     $this->postJson($path, array_replace($payload, ['evidence' => 'Different synthetic rejection evidence']),

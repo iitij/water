@@ -32,6 +32,18 @@ final class LateReceiptReviewService
 
     public function submit(User $collector, array $data): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if (($data['evidence_permit']??null)===null && $client->available()
+            && !DB::table('late_receipt_reviews')->where('sync_uuid',strtolower($data['sync_uuid']))->exists()) {
+            $args=array_intersect_key($data,array_flip(['sync_uuid','subscriber_id','invoice_id','meter_id','cash_session_id','amount','payment_date','payment_method','reference_number','reason','notes']));
+            $args['sync_uuid']=strtolower($args['sync_uuid']);
+            $args['amount']=(string)$args['amount'];
+            try {
+                $data['evidence_permit']=$client->evidenceOperation($collector,'collection_late_submit',$args,$args['sync_uuid'],null);
+            } catch (\DomainException $error) {
+                throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+            }
+        }
         return $this->submitProcess($collector,$data,null);
     }
 
@@ -40,6 +52,18 @@ final class LateReceiptReviewService
         CompletedCashRefundRequest::authenticated($collector);
         $connection=app(RefundSourcePermitIssuer::class)->enter();
         return $this->submitProcess($collector,$data,$connection)['permit'];
+    }
+
+    public function prepareWithinVerifierGate(User $collector,string $operation,array $args,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        $result=match($operation) {
+            'collection_late_submit'=>$this->submitProcess($collector,$args,$connection),
+            'collection_late_reject'=>$this->decideInternal($args['id'],$collector,['approve'=>false,'evidence'=>$args['evidence']],false,null,$connection),
+            default=>throw new \DomainException('collection_evidence_permit_operation'),
+        };
+        return $result['permit']??throw new \DomainException('collection_evidence_permit_source');
     }
 
     private function submitProcess(User $collector,array $data,?int $verifier): array
@@ -108,7 +132,7 @@ final class LateReceiptReviewService
             }
             FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', (int) $id, 'submitted');
             return (array) DB::table('late_receipt_reviews')->find($id);
-        });
+        },$verifier);
     }
 
     private function requiredAudit(string $event, array $context): void
@@ -170,6 +194,11 @@ final class LateReceiptReviewService
 
     public function decide(int $id, User $actor, array $data, ?GatedCountedCashWriter $gatedWriter = null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if (!(bool)$data['approve'] && ($data['evidence_permit']??null)===null && $client->available()
+            && DB::table('late_receipt_reviews')->where('id',$id)->where('status','pending')->exists()) {
+            $data['evidence_permit']=$client->evidenceOperation($actor,'collection_late_reject',['id'=>$id,'evidence'=>$data['evidence']],(string)$id,null);
+        }
         return $this->decideInternal($id, $actor, $data, false, $gatedWriter);
     }
 
@@ -283,7 +312,7 @@ final class LateReceiptReviewService
         };
         if (! $approve) {
             return app(CollectionEvidenceGate::class)->run($actor,
-                fn (User $current) => abort_unless($this->canDecide($current), 403), $work);
+                fn (User $current) => abort_unless($this->canDecide($current), 403), $work,$verifier);
         }
         return DB::transaction(fn () => $work($actor), 3);
     }

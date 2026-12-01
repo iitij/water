@@ -67,7 +67,7 @@ final class ReadingInvoiceAuthorityEndpoint
                     // Existing settlement planners also verify the Sanctum principal.
                     // Bind only the bearer principal already proved above; do not
                     // run Sanctum middleware or write token activity on this account.
-                    if (in_array($data['financial_request']['operation']??null,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval'],true)) {
+                    if (in_array($data['financial_request']['operation']??null,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval','collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject'],true)) {
                         auth('sanctum')->setUser($actor->withAccessToken($token));
                         try {
                             return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
@@ -109,9 +109,9 @@ final class ReadingInvoiceAuthorityEndpoint
                 return ['permit'=>$ticket,'operation_uuid'=>$document['operation_uuid']];
             };
             $operation=$data['financial_request']['operation']??null;
-            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation','shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval'],true)) {
+            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation','shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval','collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject'],true)) {
                 $arguments=$data['financial_request']['arguments']??[];
-                $date=in_array($operation,['collector_funding','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation','shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval'],true)?now('Asia/Aden')->toDateString():($arguments['day']??null);
+                $date=in_array($operation,['collector_funding','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation','shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval','collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject'],true)?now('Asia/Aden')->toDateString():($arguments['day']??null);
                 if (!is_string($date)) throw new DomainException('financial_authority_date');
                 $result=app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,now()->toDateTimeImmutable(),$authorize);
             } else {
@@ -128,11 +128,14 @@ final class ReadingInvoiceAuthorityEndpoint
     private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
     {
         $input=\Illuminate\Support\Facades\Validator::make($input,[
-            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation,shortage_propose_recover,custody_shortage_recovery,shortage_propose_loss,shortage_approve_loss,refund_doc_request,refund_doc_close_request,refund_doc_propose,refund_doc_revise,refund_doc_record_doc,refund_doc_review_doc,refund_source_attestation,refund_doc_revise_group,refund_batch_approval'],
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation,shortage_propose_recover,custody_shortage_recovery,shortage_propose_loss,shortage_approve_loss,refund_doc_request,refund_doc_close_request,refund_doc_propose,refund_doc_revise,refund_doc_record_doc,refund_doc_review_doc,refund_source_attestation,refund_doc_revise_group,refund_batch_approval,collection_claim_submit,collection_claim_reject,collection_late_submit,collection_late_reject,collection_settlement'],
             'arguments'=>['required','array'],
         ])->validate();
         $operation=$input['operation'];
-        if (in_array($operation,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval'],true)) {
+        if (in_array($operation,['collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject','collection_settlement'],true)) {
+            return $this->collectionPermit($actor,$operation,$input['arguments'],$connection);
+        }
+        if (in_array($operation,['shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','refund_doc_request','refund_doc_close_request','refund_doc_propose','refund_doc_revise','refund_doc_record_doc','refund_doc_review_doc','refund_source_attestation','refund_doc_revise_group','refund_batch_approval','collection_claim_submit','collection_claim_reject','collection_late_submit','collection_late_reject'],true)) {
             return $this->settlementPermit($actor,$operation,$input['arguments'],$connection);
         }
         if (in_array($operation,['held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)) {
@@ -360,5 +363,41 @@ final class ReadingInvoiceAuthorityEndpoint
             default=>(string)($a['id']??''),
         };
         return ['permit'=>$ticket,'operation'=>$operation]+(isset($a['uuid'])?['operation_uuid'=>$a['uuid']]:['subject'=>$subject]);
+    }
+
+    private function collectionPermit(User $actor,string $operation,array $args,int $connection): array
+    {
+        $id=['required','integer','min:1'];
+        $uuid=['required','string','regex:/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/'];
+        $day=['required','date_format:Y-m-d'];
+        $common=['sync_uuid'=>$uuid,'subscriber_id'=>$id,'invoice_id'=>['nullable','integer','min:1'],
+            'amount'=>['required','string','regex:/\A\d{1,10}(?:\.\d{1,2})?\z/'],'notes'=>['nullable','string','max:2000']];
+        $evidence=['required','string','min:10','max:2000'];
+        $rules=match($operation) {
+            'collection_claim_submit'=>$common+['payment_method'=>['required','in:bank_transfer,check'],
+                'instrument_reference'=>['required','string','min:3','max:150'],'instrument_on'=>$day],
+            'collection_late_submit'=>$common+['cash_session_id'=>$id,'meter_id'=>['nullable','integer','min:1'],
+                'payment_date'=>['required','date'],'payment_method'=>['required','in:cash,bank_transfer,check'],
+                'reference_number'=>['nullable','string','max:255'],'reason'=>['nullable','string','max:255']],
+            'collection_claim_reject','collection_late_reject'=>['id'=>$id,'evidence'=>$evidence],
+            'collection_settlement'=>['kind'=>['required','in:claim,late_bank,late_cash,already_counted'],'id'=>$id,
+                'destination'=>$id,'line_id'=>['nullable','integer','min:1'],'day'=>$day,
+                'reference'=>['required','string','min:3','max:150'],'bank_reference'=>['nullable','string','max:150'],
+                'evidence'=>$evidence,'issuer'=>['required','string','regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+                'signature'=>['required','string','size:88'],'uuid'=>$uuid],
+        };
+        if (array_diff(array_keys($args),array_keys($rules))!==[]) throw new DomainException('financial_authority_arguments_invalid');
+        $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
+        foreach (['id','destination','line_id','subscriber_id','invoice_id','cash_session_id','meter_id'] as $key)
+            if (isset($a[$key])) $a[$key]=(int)$a[$key];
+        if ($operation==='collection_settlement') {
+            $result=app(CollectionSettlementPermitIssuer::class)->locked($actor,$a['kind'],$a['id'],$a['destination'],$a['line_id']??null,
+                $a['day'],$a['reference'],$a['bank_reference']??null,$a['evidence'],$a['issuer'],$a['signature'],$connection);
+            if ($result['operation_uuid']!==$a['uuid']) throw new DomainException('collection_settlement_uuid');
+            return $result;
+        }
+        $service=str_starts_with($operation,'collection_claim_')?app(NonCashClaimService::class):app(LateReceiptReviewService::class);
+        $ticket=$service->prepareWithinVerifierGate($actor,$operation,$a,$connection);
+        return ['permit'=>$ticket,'operation'=>$operation,'subject'=>$a['sync_uuid']??(string)$a['id']];
     }
 }

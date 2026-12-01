@@ -25,14 +25,19 @@ final class CollectionSettlementPermitIssuer
 
         return DB::transaction(function () use ($actor, $kind, $id, $destination, $lineId, $day,
             $reference, $bankReference, $evidence, $issuer, $signature, $boundary, $connection): string {
-            $boundary->assertLocked($connection);
-            $document = app(CollectionSettlementDocument::class)->locked($actor, $kind, $id,
-                $destination, $lineId, $day, $reference, $bankReference, $evidence, $connection);
-            $proof = app(CollectionSettlementSignature::class)->verifyCurrent($document, $issuer, $signature);
-            $boundary->assertLocked($connection);
-            return $boundary->issueLocked($connection, $document['actor_id'], $document['period_id'],
-                self::payload($proof), self::OPERATION);
+            return $this->locked($actor,$kind,$id,$destination,$lineId,$day,$reference,$bankReference,$evidence,$issuer,$signature,$connection)['permit'];
         });
+    }
+
+    public function locked(User $actor,string $kind,int $id,int $destination,?int $lineId,string $day,
+        string $reference,?string $bankReference,string $evidence,string $issuer,string $signature,int $connection): array
+    {
+        $boundary=app(RefundSourcePermitIssuer::class);
+        $boundary->assertLocked($connection);
+        $document=app(CollectionSettlementDocument::class)->locked($actor,$kind,$id,$destination,$lineId,$day,$reference,$bankReference,$evidence,$connection);
+        $proof=app(CollectionSettlementSignature::class)->verifyCurrent($document,$issuer,$signature);
+        $ticket=$boundary->issueLocked($connection,$document['actor_id'],$document['period_id'],self::payload($proof),self::OPERATION);
+        return ['permit'=>$ticket,'operation'=>self::OPERATION,'operation_uuid'=>$document['source_uuid']];
     }
 
     public static function payload(array $proof): string

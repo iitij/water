@@ -15,9 +15,9 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
  */
 final class CollectionEvidenceGate
 {
-    public function run(User $actor, callable $authorize, callable $work): array
+    public function run(User $actor, callable $authorize, callable $work,?int $verifier=null): array
     {
-        $candidate = config('database.financial_http_write_worker') === true
+        $candidate = $verifier!==null || config('database.financial_http_write_worker') === true
             || config('financial_candidate.collection_evidence') === true;
         if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
             return DB::transaction(function () use ($actor, $work): array {
@@ -30,9 +30,8 @@ final class CollectionEvidenceGate
         abort_unless(app()->environment(['testing', 'staging']), 503);
         $now = now()->toDateTimeImmutable();
         try {
-            return app(FinancialWriteGate::class)->withinOpenPeriod('water',
-                $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'), $now,
-                function () use ($actor, $authorize, $work): array {
+            $day=$now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
+            $action=function () use ($actor,$authorize,$work): array {
                     try {
                         $active = app(CollectionEvidenceAuditProtection::class)->active()
                             && app(CollectionEvidencePeriodProtection::class)->active()
@@ -50,7 +49,15 @@ final class CollectionEvidenceGate
                     $current->setRelation('permissions', $current->permissions()->lockForUpdate()->get());
                     $authorize($current);
                     return $work($current);
-                });
+                };
+            if ($verifier!==null && DB::transactionLevel()===1) {
+                app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+                $context=FinancialWriteGate::currentContext();
+                if ($context['scope']!=='water' || $context['effective_on']!==$day)
+                    throw new DomainException('collection_evidence_permit_context');
+                return $action();
+            }
+            return app(FinancialWriteGate::class)->withinOpenPeriod('water',$day,$now,$action);
         } catch (DomainException $error) {
             throw new ConflictHttpException($error->getMessage(), $error);
         }

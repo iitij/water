@@ -26,6 +26,18 @@ final class NonCashClaimService
 
     public function submit(User $actor, array $data): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if (($data['evidence_permit']??null)===null && $client->available()
+            && !DB::table('noncash_collection_claims')->where('sync_uuid',strtolower($data['sync_uuid']))->exists()) {
+            $args=array_intersect_key($data,array_flip(['sync_uuid','subscriber_id','invoice_id','amount','payment_method','instrument_reference','instrument_on','notes']));
+            $args['sync_uuid']=strtolower($args['sync_uuid']);
+            $args['amount']=(string)$args['amount'];
+            try {
+                $data['evidence_permit']=$client->evidenceOperation($actor,'collection_claim_submit',$args,$args['sync_uuid'],null);
+            } catch (\DomainException $error) {
+                throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+            }
+        }
         return $this->submitProcess($actor,$data,null);
     }
 
@@ -34,6 +46,18 @@ final class NonCashClaimService
         CompletedCashRefundRequest::authenticated($actor);
         $connection=app(RefundSourcePermitIssuer::class)->enter();
         return $this->submitProcess($actor,$data,$connection)['permit'];
+    }
+
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $args,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        $result=match($operation) {
+            'collection_claim_submit'=>$this->submitProcess($actor,$args,$connection),
+            'collection_claim_reject'=>$this->rejectProcess($actor,$args['id'],$args['evidence'],null,$connection),
+            default=>throw new \DomainException('collection_evidence_permit_operation'),
+        };
+        return $result['permit']??throw new \DomainException('collection_evidence_permit_source');
     }
 
     private function submitProcess(User $actor,array $data,?int $verifier): array
@@ -97,7 +121,7 @@ final class NonCashClaimService
             }
             FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', (int) $id, 'submitted');
             return (array) DB::table('noncash_collection_claims')->find($id);
-        });
+        },$verifier);
     }
 
     public function index(User $actor): array
@@ -110,6 +134,14 @@ final class NonCashClaimService
 
     public function reject(User $actor,int $id,string $evidence,?string $permit=null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && DB::table('noncash_collection_claims')->where('id',$id)->where('status','pending')->exists()) {
+            try {
+                $permit=$client->evidenceOperation($actor,'collection_claim_reject',['id'=>$id,'evidence'=>$evidence],(string)$id,null);
+            } catch (\DomainException $error) {
+                throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+            }
+        }
         return $this->rejectProcess($actor,$id,$evidence,$permit,null);
     }
 
@@ -154,6 +186,6 @@ final class NonCashClaimService
             }
             FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', $id, 'rejected');
             return (array) DB::table('noncash_collection_claims')->find($id);
-        });
+        },$verifier);
     }
 }
