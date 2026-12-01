@@ -2483,7 +2483,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             null,$recognizedLot->operation_uuid,null,null,null,null,'2026-11-25','2026-11-25 08:30:00',null]);
                     } finally { $stmt->closeCursor(); }
                     $this->fail('Standalone held recognition accepted.');
-                } catch (\\PDOException $error) {
+                } catch (\PDOException $error) {
                     $this->assertSame(1644,(int)$error->errorInfo[1]);
                     $this->assertSame('Held cash request invalid',$error->errorInfo[2]);
                 }
@@ -5933,7 +5933,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                     $proofUuid,null,$incidentDate,'Completed refund proof',$confirmation,now()->utc()->format('Y-m-d H:i:s')]);
                             } finally { $stmt->closeCursor(); }
                             $this->fail('Standalone completed refund proof accepted.');
-                        } catch (\\PDOException $error) {
+                        } catch (\PDOException $error) {
                             $this->assertSame(1644,(int)$error->errorInfo[1]);
                             $this->assertSame('Receipt correction request invalid',$error->errorInfo[2]);
                         }
