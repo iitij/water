@@ -3561,10 +3561,60 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'sync_uuid' => '66666666-6666-4666-8666-666666666667'];
                 $this->postJson('/api/readings', array_diff_key($reading, ['sync_uuid' => true]), $requestHeaders)->assertUnprocessable();
                 $this->assertDatabaseMissing('readings', ['meter_id' => $autoMeter->id]);
-                $created = $this->postJson('/api/readings', $reading, $requestHeaders)
-                    ->assertCreated()->assertJsonPath('invoice_issued', true)->assertJsonPath('invoice_error', null);
-                $readingId = $created->json('reading.id');
-                $invoiceId = $created->json('reading.invoice_id');
+                $authorityUrl='https://authority.water.test/api/financial-authority/reading-invoice';
+                $priorAuthorityUrl=config('financial_candidate.reading_invoice_authority_url');
+                $authorityReply=null;
+                config(['financial_candidate.reading_invoice_authority_url'=>$authorityUrl]);
+                \Illuminate\Support\Facades\Http::fake([$authorityUrl=>function ($outbound) use (&$authorityReply,$requestHeaders) {
+                    $this->assertTrue($outbound->hasHeader('Authorization',$requestHeaders['Authorization']));
+                    return $authorityReply===null ? \Illuminate\Support\Facades\Http::response([],503)
+                        : \Illuminate\Support\Facades\Http::response($authorityReply,200);
+                }]);
+                try {
+                    $created=$this->postJson('/api/readings',$reading,$requestHeaders)->assertCreated()
+                        ->assertJsonPath('invoice_issued',false)->assertJsonPath('invoice_error','invoice_authority_request_rejected');
+                    $readingId=$created->json('reading.id');
+                    $this->assertNotNull($readingId);
+                    $this->assertDatabaseMissing('invoices',['subscriber_id'=>$autoSubscriber->id]);
+                    $this->assertDatabaseHas('readings',['id'=>$readingId,'invoice_id'=>null,'is_invoiced'=>false]);
+                    $endpoint='/api/financial-authority/reading-invoice';
+                    $this->postJson($endpoint,['reading_id'=>$readingId],$requestHeaders)->assertForbidden();
+                    $settings=array_replace($verifierSettings,[
+                        'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                        'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                        'database.financial_front_read_worker'=>false,
+                    ]);
+                    $prior=[];
+                    foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                    try {
+                        $db->setDefaultConnection('full_refund_verifier');
+                        config($settings);
+                        app('auth')->forgetGuards();
+                        $this->getJson('/api/me',$requestHeaders)->assertStatus(503);
+                        $this->postJson($endpoint,['reading_id'=>$readingId],['Authorization'=>'Bearer 1|invalid'])->assertUnauthorized();
+                        $this->postJson($endpoint,['reading_id'=>$readingId],$reviewHeaders)->assertForbidden();
+                        $authorityReply=$this->postJson($endpoint,['reading_id'=>$readingId],$requestHeaders)
+                            ->assertOk()->json();
+                        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/',$authorityReply['permit']);
+                        $this->assertDatabaseHas('financial_operation_permits',[
+                            'ticket_hash'=>hash('sha256',$authorityReply['permit']),'operation_type'=>'invoice_issue','consumed_at'=>null,
+                        ]);
+                    } finally {
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        config($prior);
+                        app('auth')->forgetGuards();
+                    }
+                    $retry=$this->postJson('/api/readings/sync-batch',['readings'=>[$reading]],$requestHeaders)->assertOk()
+                        ->assertJsonPath('success_count',1)->assertJsonPath('results.0.duplicate',true)
+                        ->assertJsonPath('results.0.invoice_issued',true);
+                    $invoiceId=$retry->json('results.0.reading.invoice_id');
+                    $this->assertNotNull(DB::table('financial_operation_permits')
+                        ->where('ticket_hash',hash('sha256',$authorityReply['permit']))->sole()->consumed_at);
+                } finally {
+                    config(['financial_candidate.reading_invoice_authority_url'=>$priorAuthorityUrl]);
+                    app('auth')->forgetGuards();
+                }
                 $this->assertNotNull($invoiceId);
                 $observationBefore = DB::table('readings')->where('id', $readingId)->sole();
                 try {
