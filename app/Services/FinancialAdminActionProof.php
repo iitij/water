@@ -19,6 +19,7 @@ final class FinancialAdminActionProof
     public static function intent(string $action,int $id,array $data): array
     {
         if ($id<=0) throw new DomainException('admin_action_id');
+        if ($action==='reading_observation') return self::readingIntent($id,$data);
         $keys=match($action) {
             'cash_count'=>['counted_amount','reference','evidence'],
             'cash_review'=>['accept','evidence'],
@@ -122,6 +123,40 @@ final class FinancialAdminActionProof
         return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$operation,'arguments'=>$args]]];
     }
 
+    private static function readingIntent(int $meterId,array $data): array
+    {
+        $keys=['sync_uuid','reading_date','current_reading','notes','image_base64'];
+        if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
+            throw new DomainException('admin_reading_fields');
+        $uuid=$data['sync_uuid'];
+        $date=$data['reading_date'];
+        $current=$data['current_reading'];
+        $notes=$data['notes'];
+        $image=$data['image_base64'];
+        if (!is_string($uuid) || !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/',$uuid)
+            || !is_string($date) || !preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/',$date)
+            || !is_string($current) || !preg_match('/\A\d{1,10}(?:\.\d{1,2})?\z/',$current)
+            || ($notes!==null && !is_string($notes)) || ($image!==null && !is_string($image)))
+            throw new DomainException('admin_reading_fields');
+        $notes=$notes===null?null:trim($notes);
+        if ($notes==='') $notes=null;
+        $path=null;
+        if ($image!==null) {
+            $bytes=strlen($image)<=6990508?base64_decode($image,true):false;
+            $format=is_string($bytes) && strlen($bytes)<=5*1024*1024?@getimagesizefromstring($bytes):false;
+            $ext=$format?(['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp','image/gif'=>'gif','image/bmp'=>'bmp'][$format['mime']]??null):null;
+            if ($ext===null || base64_encode($bytes)!==$image) throw new DomainException('admin_reading_image');
+            $path='readings/'.$uuid.'-'.hash('sha256',$bytes).'.'.$ext;
+        }
+        $current=\App\Support\ReadingQuantity::decimal(\App\Support\ReadingQuantity::validated($current,'current_reading'));
+        $body=['meter_id'=>$meterId,'reading_date'=>$date,'actual_reading_date'=>$date,'current_reading'=>$current,
+            'sync_uuid'=>$uuid,'notes'=>$notes,'image_base64'=>$image];
+        $observation=['meter_id'=>$meterId,'reading_date'=>$date,'actual_reading_date'=>$date,'current_reading'=>$current,
+            'submitted_period_start'=>null,'submitted_period_end'=>null,'sync_uuid'=>$uuid,'notes'=>$notes,'image_path'=>$path];
+        return ['path'=>'api/readings','body'=>$body,'authority'=>['observation'=>$observation],
+            'reading_continuation'=>self::hash($observation),'reading_sync_uuid'=>$uuid];
+    }
+
     private static function canonical(array $value): array
     {
         if (!array_is_list($value)) ksort($value,SORT_STRING);
@@ -160,9 +195,14 @@ final class FinancialAdminActionProof
         if (!hash_equals(self::key('admin_action_public_key',SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES),
             sodium_crypto_sign_publickey_from_secretkey($secret))) throw new DomainException('admin_action_key_pair');
         $now=now()->timestamp;
-        $payload=json_encode(['v'=>1,'aud'=>self::audience(),'actor'=>(int)$actor->id,'issued'=>$now,'expires'=>$now+60,
+        $claims=['v'=>1,'aud'=>self::audience(),'actor'=>(int)$actor->id,'issued'=>$now,'expires'=>$now+60,
             'nonce'=>bin2hex(random_bytes(16)),'runtime'=>self::hash(['path'=>$intent['path'],'body'=>$intent['body']]),
-            'authority'=>self::hash($intent['authority'])],JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES);
+            'authority'=>self::hash($intent['authority'])];
+        if (isset($intent['reading_sync_uuid'],$intent['reading_continuation'])) {
+            $claims['reading_sync_uuid']=$intent['reading_sync_uuid'];
+            $claims['reading_continuation']=$intent['reading_continuation'];
+        }
+        $payload=json_encode($claims,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES);
         return base64_encode($payload).'.'.base64_encode(sodium_crypto_sign_detached(self::DOMAIN.$payload,$secret));
     }
 
@@ -184,20 +224,46 @@ final class FinancialAdminActionProof
             throw new DomainException('admin_action_signature');
         $p=json_decode($payload,true,16,JSON_THROW_ON_ERROR);
         $now=now()->timestamp;
-        if (!is_array($p) || count($p)!==8 || ($p['v']??null)!==1 || ($p['aud']??null)!==self::audience()
+        if (!is_array($p) || !in_array(count($p),[8,10],true) || ($p['v']??null)!==1 || ($p['aud']??null)!==self::audience()
             || !is_int($p['actor']??null) || $p['actor']<=0 || !is_int($p['issued']??null) || !is_int($p['expires']??null)
             || $p['issued']>$now+2 || $p['expires']<=$now || $p['expires']-$p['issued']!==60
             || !is_string($p['nonce']??null) || !preg_match('/\A[0-9a-f]{32}\z/',$p['nonce'])
             || !is_string($p['runtime']??null) || !is_string($p['authority']??null))
             throw new DomainException('admin_action_expired_or_invalid');
+        if (count($p)===10 && (!is_string($p['reading_sync_uuid']??null) || !\Illuminate\Support\Str::isUuid($p['reading_sync_uuid'])
+            || !is_string($p['reading_continuation']??null) || !preg_match('/\A[0-9a-f]{64}\z/',$p['reading_continuation'])))
+            throw new DomainException('admin_reading_continuation');
         return $p;
+    }
+
+    /** A continuation can only refer to the exact observation already
+     * persisted by this actor, not an arbitrary reading ID. The invoice
+     * issuer independently validates its durable, original billing intent. */
+    private static function readingContinuation(array $p,array $body): bool
+    {
+        if (!isset($p['reading_sync_uuid'],$p['reading_continuation']) || array_keys($body)!==['reading_id']
+            || !is_int($body['reading_id']) || $body['reading_id']<=0) return false;
+        $reading=\App\Models\Reading::query()->find($body['reading_id']);
+        if (!$reading || (int)$reading->created_by!==$p['actor'] || $reading->sync_uuid!==$p['reading_sync_uuid']) return false;
+        $doc=['meter_id'=>(int)$reading->meter_id,'reading_date'=>$reading->reading_date->toDateString(),
+            'actual_reading_date'=>$reading->actual_reading_date->toDateString(),'current_reading'=>(string)$reading->current_reading,
+            'submitted_period_start'=>$reading->submitted_period_start===null?null:\Illuminate\Support\Carbon::parse($reading->submitted_period_start)->toDateString(),
+            'submitted_period_end'=>$reading->submitted_period_end===null?null:\Illuminate\Support\Carbon::parse($reading->submitted_period_end)->toDateString(),
+            'sync_uuid'=>$reading->sync_uuid,'notes'=>null,'image_path'=>$reading->image_path];
+        $intent=\App\Models\AuditEvent::query()->where('event','financial.reading_auto_invoice_intent')
+            ->where('entity_type',\App\Models\Reading::class)->where('entity_id',(string)$reading->id)->sole();
+        $doc['notes']=$intent->after['notes']??null;
+        // The persisted decimal can have a different scale from the
+        // submitted value; use a canonical quantity on both sides.
+        $doc['current_reading']=\App\Support\ReadingQuantity::decimal(\App\Support\ReadingQuantity::validated($doc['current_reading'],'current_reading'));
+        return hash_equals($p['reading_continuation'],self::hash($doc));
     }
 
     public static function runtimeActor(Request $request): int
     {
         if (config('database.financial_http_write_worker')!==true) throw new DomainException('admin_action_runtime_role');
         $p=self::decode($request);
-        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel)\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];
@@ -208,6 +274,13 @@ final class FinancialAdminActionProof
         if (config('database.financial_refund_verifier_worker')!==true || $request->path()!==ReadingInvoiceAuthorityEndpoint::PATH)
             throw new DomainException('admin_action_authority_role');
         $p=self::decode($request);
+        if (isset($p['reading_sync_uuid'])) {
+            $raw=$request->json()->all();
+            if (isset($body['observation']) && hash_equals($p['authority'],self::hash($body))
+                && hash_equals($p['authority'],self::hash($raw))) return $p['actor'];
+            if ($raw===$body && self::readingContinuation($p,$body)) return $p['actor'];
+            throw new DomainException('admin_reading_authority_binding');
+        }
         if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment','cash_session_decision','cash_handover',
                 'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject',
                 'receipt_void_request','receipt_void','receipt_void_reject','invoice_cancel','cash_refund','bank_refund','receipt_transfer','cash_receipt'],true)
@@ -216,11 +289,18 @@ final class FinancialAdminActionProof
         return $p['actor'];
     }
 
+    public static function assertReadingReplay(Request $request,\App\Models\Reading $reading): void
+    {
+        if (!self::readingContinuation(self::decode($request),['reading_id'=>(int)$reading->id]))
+            throw new DomainException('admin_reading_replay_mismatch');
+    }
+
     public static function forwardingProof(Request $request,User $actor,array $body): string
     {
         if (self::runtimeActor($request)!==(int)$actor->id) throw new DomainException('admin_action_actor');
         $p=self::decode($request);
-        if (!hash_equals($p['authority'],self::hash($body))) throw new DomainException('admin_action_authority_binding');
+        if (!hash_equals($p['authority'],self::hash($body)) && !self::readingContinuation($p,$body))
+            throw new DomainException('admin_action_authority_binding');
         return $request->header(self::HEADER);
     }
 }

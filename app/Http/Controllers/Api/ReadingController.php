@@ -410,6 +410,9 @@ class ReadingController extends ApiController
             }
         }
         abort_unless($sameOwner && $sameReading && $samePeriod, 409, 'معرّف المزامنة مستخدم مسبقاً لقراءة مختلفة أو لحساب آخر.');
+        if ($request->hasHeader(\App\Services\FinancialAdminActionProof::HEADER)) {
+            \App\Services\FinancialAdminActionProof::assertReadingReplay($request,$existing);
+        }
 
         return ['reading' => $existing->load(['meter.subscriber', 'invoice']), 'duplicate' => true, 'invoice_issued' => (bool) $existing->invoice_id, 'invoice_data' => $existing->invoice, 'invoice_error' => null];
     }

@@ -41,7 +41,9 @@ final class FinancialAdminBridge
                 'cash_receipt'=>201,
                 default=>200,
             };
-            if ($response->status()!==$expected || !is_array($response->json()))
+            if ($action==='reading_observation') $expected=201;
+            if (($response->status()!==$expected && !($action==='reading_observation' && $response->status()===200))
+                || !is_array($response->json()))
                 throw new DomainException('admin_bridge_action_rejected');
             return $response->json();
         } catch (\Throwable) {

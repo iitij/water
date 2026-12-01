@@ -4490,6 +4490,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $authorityUrl='https://authority.water.test/api/financial-authority/reading-invoice';
                 $priorAuthorityUrl=config('financial_candidate.reading_invoice_authority_url');
                 $authorityReply=null;
+                $adminReadingReply=null;
                 $png=base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=',true);
                 $imagePath='readings/'.$reading['sync_uuid'].'-'.hash('sha256',$png).'.png';
                 $reading['image_base64']=base64_encode($png);
@@ -4497,9 +4498,50 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'actual_reading_date'=>$reading['actual_reading_date'],'current_reading'=>'2.00',
                     'sync_uuid'=>$reading['sync_uuid'],'image_path'=>$imagePath];
                 $observationPermit=$issueIndependentPermit($actor,fn($principal)=>app(\App\Services\ReadingObservationPermitIssuer::class)->prepare($principal,$observationInput));
+                $pair=sodium_crypto_sign_keypair();
+                $bridgeSettings=['database.financial_admin_bridge_worker'=>true,'database.financial_http_write_worker'=>false,
+                    'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($pair)),
+                    'financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($pair)),
+                    'financial_candidate.admin_action_audience'=>'qa-reading-bridge'];
+                $priorBridge=[];
+                foreach ($bridgeSettings as $key=>$value) $priorBridge[$key]=config($key);
+                $adminIntent=\App\Services\FinancialAdminActionProof::intent('reading_observation',(int)$autoMeter->id,[
+                    'sync_uuid'=>$reading['sync_uuid'],'reading_date'=>$reading['reading_date'],
+                    'current_reading'=>$reading['current_reading'],'notes'=>null,'image_base64'=>$reading['image_base64']]);
+                config($bridgeSettings);
+                try {
+                    $adminProof=\App\Services\FinancialAdminActionProof::sign($actor,$adminIntent);
+                } finally {
+                    config($priorBridge);
+                }
+                $adminHeader=\App\Services\FinancialAdminActionProof::HEADER;
+                $adminHeaders=[$adminHeader=>$adminProof];
+                config(['financial_candidate.admin_action_public_key'=>$bridgeSettings['financial_candidate.admin_action_public_key'],
+                    'financial_candidate.admin_action_audience'=>$bridgeSettings['financial_candidate.admin_action_audience']]);
+                $adminReadingReply=$issueIndependentPermit($actor,function() use ($adminIntent,$adminHeaders) {
+                    app('auth')->forgetGuards();
+                    $tampered=$adminIntent['authority'];
+                    $tampered['observation']['current_reading']='3.00';
+                    $this->postJson('/api/financial-authority/reading-invoice',$tampered,$adminHeaders)->assertForbidden();
+                    return $this->postJson('/api/financial-authority/reading-invoice',$adminIntent['authority'],$adminHeaders)
+                        ->assertOk()->assertJsonPath('sync_uuid',$adminIntent['body']['sync_uuid'])->json();
+                });
+                $observationCalls=0;
+                $invoiceCalls=0;
                 config(['financial_candidate.reading_invoice_authority_url'=>$authorityUrl]);
-                \Illuminate\Support\Facades\Http::fake([$authorityUrl=>function ($outbound) use (&$authorityReply,$requestHeaders) {
-                    $this->assertTrue($outbound->hasHeader('Authorization',$requestHeaders['Authorization']));
+                \Illuminate\Support\Facades\Http::fake([$authorityUrl=>function ($outbound) use (&$authorityReply,&$observationCalls,&$invoiceCalls,$adminHeaders,$adminHeader,$adminIntent,$adminReadingReply,$requestHeaders) {
+                    if ($outbound->hasHeader($adminHeader,$adminHeaders[$adminHeader])) {
+                        $this->assertFalse($outbound->hasHeader('Authorization'));
+                        if (isset($outbound->data()['observation'])) {
+                            $observationCalls++;
+                            $this->assertEquals($adminIntent['authority'],$outbound->data());
+                            return \Illuminate\Support\Facades\Http::response($adminReadingReply,200);
+                        }
+                        $invoiceCalls++;
+                        $this->assertSame(['reading_id'],array_keys($outbound->data()));
+                    } else {
+                        $this->assertTrue($outbound->hasHeader('Authorization',$requestHeaders['Authorization']));
+                    }
                     return $authorityReply===null ? \Illuminate\Support\Facades\Http::response([],503)
                         : \Illuminate\Support\Facades\Http::response($authorityReply,200);
                 }]);
@@ -4509,11 +4551,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->postJson('/api/readings',array_replace($reading,['image_base64'=>null,'observation_permit'=>$observationPermit]),$requestHeaders)->assertStatus(409);
                     $this->assertDatabaseMissing('readings',['meter_id'=>$autoMeter->id]);
                     $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$observationPermit),'consumed_at'=>null]);
-                    $created=$this->postJson('/api/readings',$reading+['observation_permit'=>$observationPermit],$requestHeaders)->assertCreated()
+                    app('auth')->forgetGuards();
+                    $this->postJson('/api/readings',array_replace($adminIntent['body'],['image_base64'=>null]),$adminHeaders)->assertForbidden();
+                    app('auth')->forgetGuards();
+                    $created=$this->postJson('/api/readings',$adminIntent['body'],$adminHeaders)->assertCreated()
                         ->assertJsonPath('invoice_issued',false)->assertJsonPath('invoice_error','invoice_authority_request_rejected');
+                    $this->assertSame(1,$observationCalls);
+                    $this->assertSame(1,$invoiceCalls);
                     $readingId=$created->json('reading.id');
                     $this->assertNotNull($readingId);
-                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$observationPermit))->sole()->consumed_at);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$adminReadingReply['permit']))->sole()->consumed_at);
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$observationPermit),'consumed_at'=>null]);
                     $this->assertDatabaseHas('readings',['id'=>$readingId,'image_path'=>$imagePath]);
                     $this->assertSame($png,\Illuminate\Support\Facades\Storage::disk('public')->get($imagePath));
                     $this->assertDatabaseMissing('invoices',['subscriber_id'=>$autoSubscriber->id]);
@@ -4534,7 +4582,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->getJson('/api/me',$requestHeaders)->assertStatus(503);
                         $this->postJson($endpoint,['reading_id'=>$readingId],['Authorization'=>'Bearer 1|invalid'])->assertUnauthorized();
                         $this->postJson($endpoint,['reading_id'=>$readingId],$reviewHeaders)->assertForbidden();
-                        $authorityReply=$this->postJson($endpoint,['reading_id'=>$readingId],$requestHeaders)
+                        $this->postJson($endpoint,['reading_id'=>(int)$readingId+999999],$adminHeaders)->assertForbidden();
+                        $authorityReply=$this->postJson($endpoint,['reading_id'=>(int)$readingId],$adminHeaders)
                             ->assertOk()->json();
                         $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/',$authorityReply['permit']);
                         $this->assertDatabaseHas('financial_operation_permits',[
@@ -4546,13 +4595,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         config($prior);
                         app('auth')->forgetGuards();
                     }
-                    $retry=$this->postJson('/api/readings/sync-batch',['readings'=>[$reading]],$requestHeaders)->assertOk()
-                        ->assertJsonPath('success_count',1)->assertJsonPath('results.0.duplicate',true)
-                        ->assertJsonPath('results.0.invoice_issued',true);
-                    $invoiceId=$retry->json('results.0.reading.invoice_id');
+                    $retry=$this->postJson('/api/readings',$adminIntent['body'],$adminHeaders)->assertOk()
+                        ->assertJsonPath('duplicate',true)->assertJsonPath('invoice_issued',true);
+                    $invoiceId=$retry->json('reading.invoice_id');
+                    $this->assertSame(1,$observationCalls);
+                    $this->assertSame(2,$invoiceCalls);
+                    app('auth')->forgetGuards();
+                    $this->postJson('/api/readings',$adminIntent['body'],$adminHeaders)->assertOk()->assertJsonPath('duplicate',true);
+                    $this->assertSame(2,$invoiceCalls);
                     $this->assertNotNull(DB::table('financial_operation_permits')
                         ->where('ticket_hash',hash('sha256',$authorityReply['permit']))->sole()->consumed_at);
                 } finally {
+                    config($priorBridge);
                     config(['financial_candidate.reading_invoice_authority_url'=>$priorAuthorityUrl]);
                     app('auth')->forgetGuards();
                 }

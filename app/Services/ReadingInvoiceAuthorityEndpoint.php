@@ -65,13 +65,15 @@ final class ReadingInvoiceAuthorityEndpoint
                     abort_unless($actor && !$actor->isDisabled(),403);
                     $actor->setRelation('roles',$actor->roles()->lockForUpdate()->get());
                     abort_unless($actor->hasRole('super_admin'),403);
-                    auth('sanctum')->setUser($actor);
-                    try {
-                        return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
-                    } finally {
-                        app('auth')->forgetGuards();
+                    if (isset($data['financial_request'])) {
+                        auth('sanctum')->setUser($actor);
+                        try {
+                            return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
+                        } finally {
+                            app('auth')->forgetGuards();
+                        }
                     }
-                }
+                } else {
                 $token=PersonalAccessToken::query()->lockForUpdate()->find($id);
                 $expiration=config('sanctum.expiration');
                 abort_unless($token && hash_equals($token->token,hash('sha256',$secret))
@@ -99,6 +101,7 @@ final class ReadingInvoiceAuthorityEndpoint
                     }
                     return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
                 }
+                }
                 if (isset($data['subscriber'])) {
                     $doc=app(SubscriberBirthPermitIssuer::class)->locked($actor,$data['subscriber'],$connection);
                     $ticket=$issuer->issueLocked($connection,$doc['actor_id'],$doc['period_id'],
@@ -111,6 +114,7 @@ final class ReadingInvoiceAuthorityEndpoint
                         CashRefundPermitIssuer::payload($doc),ReadingObservationPermitIssuer::OPERATION);
                     return ['permit'=>$ticket,'sync_uuid'=>$doc['arguments'][10]];
                 }
+                if ($adminActor!==null) FinancialAdminActionProof::authorityActor($request,$data);
                 $reading=Reading::query()->findOrFail((int) $data['reading_id']);
                 abort_unless((int) $reading->created_by===(int) $actor->id,403);
                 $meter=$reading->meter;

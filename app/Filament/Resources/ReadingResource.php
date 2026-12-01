@@ -26,6 +26,11 @@ class ReadingResource extends Resource
     public static function form(\Filament\Schemas\Schema $form): \Filament\Schemas\Schema
     {
         return $form->schema([
+            Forms\Components\Hidden::make('sync_uuid')->default(fn()=>(string)\Illuminate\Support\Str::uuid())
+                ->dehydrated(fn()=>config('database.financial_admin_bridge_worker')===true),
+            Forms\Components\Textarea::make('notes')->label('ملاحظات القراءة')
+                ->visible(fn()=>config('database.financial_admin_bridge_worker')===true)
+                ->dehydrated(fn()=>config('database.financial_admin_bridge_worker')===true),
             Forms\Components\Select::make('subscriber_id')
                 ->label('المشترك')
                 ->searchable()
@@ -261,6 +266,7 @@ class ReadingResource extends Resource
                 \Filament\Actions\Action::make('resume_auto_invoice')
                     ->label('إعادة محاولة إصدار الفاتورة')
                     ->visible(fn (Reading $record): bool => auth()->user()?->can('create', \App\Models\Invoice::class)
+                        && config('database.financial_admin_bridge_worker')!==true
                         && app(\App\Services\ProspectiveReadingAutoInvoice::class)->canResume($record, auth()->user()))
                     ->requiresConfirmation()
                     ->action(function (Reading $record): void {
@@ -281,13 +287,14 @@ class ReadingResource extends Resource
                         }
                     }),
                 \Filament\Actions\EditAction::make()
-                    ->hidden(fn (Reading $record): bool => $record->is_invoiced || $record->period_basis !== 'observation'),
+                    ->hidden(fn (Reading $record): bool => config('database.financial_admin_bridge_worker')===true || $record->is_invoiced || $record->period_basis !== 'observation'),
                 \Filament\Actions\DeleteAction::make()
-                    ->hidden(fn (Reading $record): bool => $record->is_invoiced),
+                    ->hidden(fn (Reading $record): bool => config('database.financial_admin_bridge_worker')===true || $record->is_invoiced),
             ])
             ->bulkActions([
                 \Filament\Actions\BulkActionGroup::make([
                     \Filament\Actions\BulkAction::make('issue_invoices')
+                        ->visible(fn()=>config('database.financial_admin_bridge_worker')!==true)
                         ->label('إصدار الفواتير')
                         ->icon('heroicon-o-document-currency-dollar')
                         ->color('success')
@@ -304,6 +311,7 @@ class ReadingResource extends Resource
                         ->visible(fn () => auth()->user()?->can('create', \App\Models\Invoice::class))
                         ->form([\App\Filament\Actions\ProspectiveInvoiceAction::identity()])
                         ->action(function (\Illuminate\Database\Eloquent\Collection $records, array $data) {
+                            abort_if(config('database.financial_admin_bridge_worker')===true,403);
                             \Illuminate\Support\Facades\Gate::authorize('create', \App\Models\Invoice::class);
                             if (app(\App\Services\ProspectiveInvoiceEntry::class)->enabled() || isset($data['operation_uuid'])) {
                                 $result = app(\App\Services\ProspectiveReadingBatchInvoices::class)->issue(
@@ -370,7 +378,9 @@ class ReadingResource extends Resource
                         }),
 
                     \Filament\Actions\DeleteBulkAction::make()
+                        ->visible(fn()=>config('database.financial_admin_bridge_worker')!==true)
                         ->action(function (\Illuminate\Database\Eloquent\Collection $records) {
+                            abort_if(config('database.financial_admin_bridge_worker')===true,403);
                             $deletedCount = 0;
                             $skippedCount = 0;
                             foreach ($records as $record) {

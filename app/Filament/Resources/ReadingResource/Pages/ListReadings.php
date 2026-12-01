@@ -28,6 +28,7 @@ class ListReadings extends ListRecords
                 })
                 ->using(function (array $data): Reading {
                     Gate::authorize('create', Reading::class);
+                    if (config('database.financial_admin_bridge_worker')===true) return CreateReading::delegate($data);
                     $actor = auth()->user();
                     return DB::transaction(function () use ($data, $actor): Reading {
                         app(\App\Services\ReadingObservationFence::class)->lock();
@@ -42,6 +43,7 @@ class ListReadings extends ListRecords
                     }, 3);
                 })
                 ->after(function (Reading $record) {
+                    if (config('database.financial_admin_bridge_worker')===true) return;
                     $actorId = (int) auth()->id();
                     $readingId = (int) $record->id;
                     $issue = static function () use ($actorId, $readingId): void {
