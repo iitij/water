@@ -2076,8 +2076,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $shortagePath = '/api/cash-sessions/'.$shortSession->id.'/shortage';
             $recoveryPayload = ['account_id' => $fromId, 'amount' => '2.00', 'reference' => 'QA-SHORT-RECOVERY',
                 'evidence' => 'Synthetic physical recovery evidence', 'operation_uuid' => $recoveryUuid];
-            $treasuryHttp($shortagePath.'/recovery-proposals', $recoveryPayload, $issued->plainTextToken)
+            $treasuryHttp($shortagePath.'/recovery-proposals',$recoveryPayload,$issued->plainTextToken)->assertStatus(409);
+            $proposalPermit=$issueIndependentPermit($runtimeActor,fn($principal)=>$recoveryProposal->prepare(
+                $principal,(int)$shortSession->id,$fromId,$recoveryPayload['reference'],$recoveryPayload['evidence'],
+                $recoveryUuid,$postingNow,200));
+            $treasuryHttp($shortagePath.'/recovery-proposals',array_replace($recoveryPayload,[
+                'amount'=>'1.00','decision_permit'=>$proposalPermit]),$issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$proposalPermit),'consumed_at'=>null]);
+            $treasuryHttp($shortagePath.'/recovery-proposals', $recoveryPayload+['decision_permit'=>$proposalPermit], $issued->plainTextToken)
                 ->assertOk()->assertJsonPath('created', true);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$proposalPermit))->sole()->consumed_at);
             $treasuryHttp($shortagePath.'/recovery-proposals', $recoveryPayload, $issued->plainTextToken)
                 ->assertOk()->assertJsonPath('created', false);
             $this->assertDatabaseCount('custody_shortage_recoveries', 0);
@@ -4635,7 +4643,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $partial = ['account_id' => $lossAccountId, 'amount' => '0.20',
                     'reference' => '00012345', 'evidence' => '000000012345',
                     'operation_uuid' => '71000000-0000-4000-8000-000000000004'];
-                $recoveryProposalId = $this->postJson($lossPath.'/recovery-proposals', $partial, $requestHeaders)
+                $partialProposalPermit=$issueIndependentPermit($actor,fn($principal)=>app(\App\Services\CustodyShortageRecoveryProposal::class)->prepare(
+                    $principal,(int)$lossSessionId,(int)$lossAccountId,$partial['reference'],$partial['evidence'],
+                    $partial['operation_uuid'],now()->toDateTimeImmutable(),20));
+                $recoveryProposalId = $this->postJson($lossPath.'/recovery-proposals', $partial+['decision_permit'=>$partialProposalPermit], $requestHeaders)
                     ->assertOk()->assertJsonPath('created', true)->json('proposal_id');
                 $this->postJson($lossPath.'/recovery-proposals', $partial, $requestHeaders)
                     ->assertOk()->assertJsonPath('created', false)->assertJsonPath('proposal_id', $recoveryProposalId)
@@ -4660,8 +4671,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'evidence' => '000000012345'];
                 $this->postJson($lossPath.'/loss-proposal', $lossPayload + ['amount' => '0.01'], $requestHeaders)
                     ->assertUnprocessable();
-                $proposalId = $this->postJson($lossPath.'/loss-proposal', $lossPayload, $requestHeaders)
+                $this->postJson($lossPath.'/loss-proposal',$lossPayload,$requestHeaders)->assertStatus(409);
+                $lossProposalPermit=$issueIndependentPermit($actor,fn($principal)=>app(\App\Services\CustodyShortageLossDecision::class)->prepareProposal(
+                    $principal,(int)$lossSessionId,$lossPayload['reason'],$lossPayload['evidence'],now()->toDateTimeImmutable()));
+                $this->postJson($lossPath.'/loss-proposal',array_replace($lossPayload,[
+                    'evidence'=>'00000012345','decision_permit'=>$lossProposalPermit]),$requestHeaders)->assertStatus(409);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$lossProposalPermit),'consumed_at'=>null]);
+                $proposalId = $this->postJson($lossPath.'/loss-proposal', $lossPayload+['decision_permit'=>$lossProposalPermit], $requestHeaders)
                     ->assertOk()->assertJsonPath('created', true)->json('proposal_id');
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$lossProposalPermit))->sole()->consumed_at);
                 $this->postJson($lossPath.'/loss-proposal', $lossPayload, $requestHeaders)
                     ->assertOk()->assertJsonPath('created', false)->assertJsonPath('proposal_id', $proposalId);
                 $this->postJson($lossPath.'/loss-proposal', array_replace($lossPayload, [
@@ -4675,10 +4693,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('treasury_postings', $treasuryBeforeLoss);
                 $this->assertDatabaseCount('transactions', $ledgerBeforeLoss);
                 app('auth')->forgetGuards();
-                $lossDecisionId = $this->postJson($lossPath.'/loss-approval', [], $reviewHeaders)->assertOk()
+                $this->postJson($lossPath.'/loss-approval',[],$reviewHeaders)->assertStatus(409);
+                $lossApprovalPermit=$issueIndependentPermit($receiver,fn($principal)=>app(\App\Services\CustodyShortageLossDecision::class)->prepareApproval(
+                    $principal,(int)$lossSessionId,now()->toDateTimeImmutable()));
+                $this->postJson($lossPath.'/loss-approval',['decision_permit'=>$lossProposalPermit],$reviewHeaders)->assertStatus(409);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$lossApprovalPermit),'consumed_at'=>null]);
+                $lossDecisionId = $this->postJson($lossPath.'/loss-approval', ['decision_permit'=>$lossApprovalPermit], $reviewHeaders)->assertOk()
                     ->assertJsonPath('confirmed_loss_minor', 40)->assertJsonPath('remaining_minor', 0)
                     ->assertJsonPath('receivable_created', false)->assertJsonPath('closure_authorized', false)
                     ->json('decision_id');
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$lossApprovalPermit))->sole()->consumed_at);
                 $this->postJson($lossPath.'/loss-approval', [], $reviewHeaders)->assertOk()
                     ->assertJsonPath('created', false)->assertJsonPath('decision_id', $lossDecisionId);
                 app('auth')->forgetGuards();

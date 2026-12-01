@@ -26,10 +26,11 @@ final class CustodyShortageController extends ApiController
             'reference' => ['required', 'string', 'min:3', 'max:150'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['required', 'uuid'],
+            'decision_permit' => ['sometimes','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         $minor = CashCustodyAmounts::input($data['amount'], 'amount', minimum: 1, digitsOnly: true);
         return $this->respond(fn () => $service->propose($request->user(), $id, (int) $data['account_id'],
-            $data['reference'], $data['evidence'], strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $minor));
+            $data['reference'], $data['evidence'], strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $minor,$data['decision_permit']??null));
     }
 
     public function approveRecovery(Request $request, int $id, CustodyShortageRecoveryWriter $service)
@@ -45,15 +46,16 @@ final class CustodyShortageController extends ApiController
         $data = $this->input($request, [
             'reason' => ['required', 'string', 'min:10', 'max:1000'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
+            'decision_permit' => ['sometimes','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         return $this->respond(fn () => $service->propose($request->user(), $id, $data['reason'],
-            $data['evidence'], now()->toDateTimeImmutable()));
+            $data['evidence'], now()->toDateTimeImmutable(),$data['decision_permit']??null));
     }
 
     public function approveLoss(Request $request, int $id, CustodyShortageLossDecision $service)
     {
-        $this->input($request, []);
-        return $this->respond(fn () => $service->approve($request->user(), $id, now()->toDateTimeImmutable()));
+        $data=$this->input($request, ['decision_permit'=>['sometimes','string','regex:/\A[0-9a-f]{64}\z/']]);
+        return $this->respond(fn () => $service->approve($request->user(), $id, now()->toDateTimeImmutable(),$data['decision_permit']??null));
     }
 
     private function input(Request $request, array $rules): array

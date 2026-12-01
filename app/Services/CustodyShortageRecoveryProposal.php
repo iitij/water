@@ -32,7 +32,21 @@ final class CustodyShortageRecoveryProposal
     }
 
     public function propose(User $actor, int $sessionId, int $accountId, string $reference, string $evidence,
-        string $uuid, DateTimeImmutable $now, ?int $recoveryMinor = null): array
+        string $uuid, DateTimeImmutable $now, ?int $recoveryMinor = null,?string $permit=null): array
+    {
+        return $this->process($actor,$sessionId,$accountId,$reference,$evidence,$uuid,$now,$recoveryMinor,$permit,null);
+    }
+
+    public function prepare(User $actor,int $sessionId,int $accountId,string $reference,string $evidence,
+        string $uuid,DateTimeImmutable $now,?int $recoveryMinor=null): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->process($actor,$sessionId,$accountId,$reference,$evidence,$uuid,$now,$recoveryMinor,null,$connection)['permit'];
+    }
+
+    private function process(User $actor,int $sessionId,int $accountId,string $reference,string $evidence,
+        string $uuid,DateTimeImmutable $now,?int $recoveryMinor,?string $permit,?int $verifier): array
     {
         CompletedCashRefundRequest::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -46,7 +60,8 @@ final class CustodyShortageRecoveryProposal
         $local = $now->setTimezone(new DateTimeZone('Asia/Aden'));
         $date = $local->format('Y-m-d');
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function () use ($actor, $sessionId, $accountId, $reference, $evidence, $uuid, $date, $local, $recoveryMinor): array {
+            function () use ($actor, $sessionId, $accountId, $reference, $evidence, $uuid, $date, $local, $recoveryMinor,$permit,$verifier): array {
+                if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()
                     || ! app(CustodyShortageRecoveryProposalProtection::class)->active()
                 || ! app(CustodyShortagePeriodProtection::class)->active()) {
@@ -81,6 +96,7 @@ final class CustodyShortageRecoveryProposal
                     $p = $row->after;
                     if (! is_array($p)) throw new DomainException('shortage_recovery_proposal_conflict');
                     if (($p['operation_uuid'] ?? null) === $uuid) {
+                        if ($verifier!==null) throw new DomainException('shortage_decision_permit_source_invalid');
                         if ($recoveryMinor === null) $intent['recovery_minor'] = $p['recovery_minor'] ?? $p['shortage_minor'];
                         ksort($p);
                         ksort($intent);
@@ -103,8 +119,10 @@ final class CustodyShortageRecoveryProposal
                     || DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->exists()) {
                     throw new DomainException('shortage_recovery_proposal_conflict');
                 }
-                if (FinancialCashControlRoutine::enabled()) {
-                    $row = app(FinancialCashControlRoutine::class)->proposeRecovery($intent);
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialCashControlRoutine::authorizeDecision('propose_recover',$sessionId,(int)$actor->id,$intent,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                    $row = app(FinancialCashControlRoutine::class)->proposeRecovery($intent,$permit,$authority);
                     $actual = $row->after;
                     ksort($actual);
                     ksort($intent);

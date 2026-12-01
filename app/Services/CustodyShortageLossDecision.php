@@ -23,7 +23,20 @@ final class CustodyShortageLossDecision
     public const PROPOSED = 'financial.custody_shortage_loss_proposed';
     public const APPROVED = 'financial.custody_shortage_loss_approved';
 
-    public function propose(User $actor, int $sessionId, string $reason, string $evidence, DateTimeImmutable $now): array
+    public function propose(User $actor, int $sessionId, string $reason, string $evidence, DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->proposeProcess($actor,$sessionId,$reason,$evidence,$now,$permit,null);
+    }
+
+    public function prepareProposal(User $actor,int $sessionId,string $reason,string $evidence,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->proposeProcess($actor,$sessionId,$reason,$evidence,$now,null,$connection)['permit'];
+    }
+
+    private function proposeProcess(User $actor,int $sessionId,string $reason,string $evidence,DateTimeImmutable $now,
+        ?string $permit,?int $verifier): array
     {
         $reason = trim($reason);
         $evidence = trim($evidence);
@@ -31,24 +44,41 @@ final class CustodyShortageLossDecision
             || mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000) {
             throw new DomainException('shortage_loss_input');
         }
-        return $this->execute($actor, $sessionId, $now, function ($actor, $source, $date, $recovery) use ($sessionId, $reason, $evidence): array {
+        return $this->execute($actor, $sessionId, $now, function ($actor, $source, $date, $recovery) use ($sessionId, $reason, $evidence,$permit,$verifier): array {
+            if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
             $intent = $source + ['prior_recovery' => $recovery, 'proposed_by' => (int) $actor->id, 'proposed_on' => $date,
                 'reason' => $reason, 'evidence' => $evidence];
             $existing = $this->find(self::PROPOSED, $sessionId);
             if ($existing) {
+                if ($verifier!==null) throw new DomainException('shortage_decision_permit_source_invalid');
                 if (! $this->sameDocument($existing->after, $intent) || (int) $existing->actor_user_id !== (int) $actor->id) {
                     throw new DomainException('shortage_loss_proposal_conflict');
                 }
                 return ['created' => false, 'proposal_id' => (int) $existing->id, 'closure_authorized' => false];
             }
-            $row = $this->record(self::PROPOSED, $sessionId, $actor, $intent);
+            if ($verifier!==null) return ['permit'=>FinancialCashControlRoutine::authorizeDecision(
+                'propose_loss',$sessionId,(int)$actor->id,$intent,null,$verifier)];
+            $row = $this->record(self::PROPOSED, $sessionId, $actor, $intent,null,$permit);
             return ['created' => true, 'proposal_id' => (int) $row->id, 'closure_authorized' => false];
         });
     }
 
-    public function approve(User $actor, int $sessionId, DateTimeImmutable $now): array
+    public function approve(User $actor, int $sessionId, DateTimeImmutable $now,?string $permit=null): array
     {
-        return $this->execute($actor, $sessionId, $now, function ($actor, $source, $date, $recovery) use ($sessionId): array {
+        return $this->approveProcess($actor,$sessionId,$now,$permit,null);
+    }
+
+    public function prepareApproval(User $actor,int $sessionId,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->approveProcess($actor,$sessionId,$now,null,$connection)['permit'];
+    }
+
+    private function approveProcess(User $actor,int $sessionId,DateTimeImmutable $now,?string $permit,?int $verifier): array
+    {
+        return $this->execute($actor, $sessionId, $now, function ($actor, $source, $date, $recovery) use ($sessionId,$permit,$verifier): array {
+            if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
             $proposal = $this->find(self::PROPOSED, $sessionId);
             if (! $proposal || ! is_array($proposal->after)) throw new DomainException('shortage_loss_proposal_missing');
             $p = $proposal->after;
@@ -74,7 +104,12 @@ final class CustodyShortageLossDecision
             }
             $preimage = [$source, $p['proposed_by'], $p['proposed_on'], $p['reason'], $p['evidence']];
             if ($recovery !== null) $preimage[] = $recovery;
-            $row = $existing ?? $this->record(self::APPROVED, $sessionId, $actor, $decision, $preimage);
+            if ($verifier!==null) {
+                if ($existing!==null) throw new DomainException('shortage_decision_permit_source_invalid');
+                return ['permit'=>FinancialCashControlRoutine::authorizeDecision('approve_loss',$sessionId,
+                    (int)$actor->id,$decision,null,$verifier)];
+            }
+            $row = $existing ?? $this->record(self::APPROVED, $sessionId, $actor, $decision, $preimage,$permit);
             return ['created' => $existing === null, 'decision_id' => (int) $row->id,
                 'source_coverage_verified' => false] + $result;
         });
@@ -227,7 +262,7 @@ final class CustodyShortageLossDecision
             ->where('entity_id', (string) $id)->lockForUpdate()->first();
     }
 
-    private function record(string $event, int $id, User $actor, array $payload, ?array $preimage = null): AuditEvent
+    private function record(string $event, int $id, User $actor, array $payload, ?array $preimage = null,?string $permit=null): AuditEvent
     {
         if (FinancialCashControlRoutine::enabled()) {
             if ($event === self::PROPOSED) {
@@ -239,7 +274,8 @@ final class CustodyShortageLossDecision
                 $binding = ['payload' => json_encode($preimage, JSON_THROW_ON_ERROR)];
                 $kind = 'approve_loss';
             }
-            $row = app(FinancialCashControlRoutine::class)->shortageLoss($kind, $id, (int) $actor->id, $binding);
+            $authority=FinancialCashControlRoutine::authorizeDecision($kind,$id,(int)$actor->id,$payload,$permit,null);
+            $row = app(FinancialCashControlRoutine::class)->shortageLoss($kind, $id, (int) $actor->id, $binding,$permit,$authority);
             if (! $this->sameDocument($row->after, $payload)) {
                 throw new DomainException('shortage_loss_document_mismatch');
             }

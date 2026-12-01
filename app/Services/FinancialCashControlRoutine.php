@@ -68,6 +68,11 @@ final class FinancialCashControlRoutine
                 DECLARE v_loss_payload TEXT;
                 DECLARE v_loss_proposal BIGINT UNSIGNED;
                 DECLARE v_recovery_count INT;
+                DECLARE decision_ticket VARCHAR(64);
+                DECLARE decision_payload LONGTEXT;
+                DECLARE decision_doc JSON;
+                DECLARE decision_epoch BIGINT UNSIGNED;
+                DECLARE decision_version BIGINT UNSIGNED;
                 DECLARE recovery_ticket VARCHAR(64);
                 DECLARE recovery_payload LONGTEXT;
                 DECLARE recovery_doc JSON;
@@ -119,6 +124,34 @@ final class FinancialCashControlRoutine
                             WHERE m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__'
                             AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web') THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash control authority invalid';
+                    END IF;
+                    IF BINARY p_kind IN (BINARY 'propose_recover',BINARY 'propose_loss',BINARY 'approve_loss') THEN
+                        IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=3,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage decision independent permit required';
+                        END IF;
+                        SET decision_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                        SET decision_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(decision_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(decision_payload)
+                            AND JSON_TYPE(JSON_EXTRACT(p_evidence,'$.binding'))='STRING',0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage decision independent permit required';
+                        END IF;
+                        SET decision_doc=CAST(decision_payload AS JSON);
+                        SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.binding'));
+                        SELECT fence_epoch INTO decision_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO decision_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        IF NOT COALESCE(JSON_LENGTH(decision_doc)=10
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.operation'))=BINARY CONCAT('shortage_',p_kind)
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.scope'))=BINARY 'water'
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.currency'))=BINARY 'YER'
+                            AND JSON_EXTRACT(decision_doc,'$.actor_id')=p_actor
+                            AND JSON_EXTRACT(decision_doc,'$.session_id')=p_target
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.effective_on'))=BINARY CAST(p_day AS CHAR)
+                            AND JSON_EXTRACT(decision_doc,'$.period_id')=p_period
+                            AND JSON_EXTRACT(decision_doc,'$.period_version')=decision_version
+                            AND JSON_EXTRACT(decision_doc,'$.fence_epoch')=decision_epoch
+                            AND JSON_TYPE(JSON_EXTRACT(decision_doc,'$.document'))='OBJECT',0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage decision permit state invalid';
+                        END IF;
                     END IF;
                     IF BINARY p_kind IN (BINARY 'propose_loss',BINARY 'approve_loss') THEN
                         IF NOT COALESCE(p_minor IS NULL AND p_balance IS NULL AND p_hash IS NULL
@@ -201,6 +234,10 @@ final class FinancialCashControlRoutine
                                 'collector_id',v_collector,'evidence_hash',SHA2(v_loss_payload,256),
                                 'proposal_id',v_loss_proposal,'approved_on',CAST(p_day AS CHAR));
                         END IF;
+                        IF NOT COALESCE(CAST(JSON_EXTRACT(decision_doc,'$.document') AS JSON)=v_proposal,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage decision permit document mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(decision_ticket,CONCAT('shortage_',p_kind),p_actor,p_period,SHA2(decision_payload,256));
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                         VALUES (p_actor,IF(BINARY p_kind=BINARY 'propose_loss','financial.custody_shortage_loss_proposed','financial.custody_shortage_loss_approved'),
                             'custody_shortage_loss',CAST(v_session AS CHAR),v_proposal,'internal',p_recorded,p_recorded,p_recorded);
@@ -255,6 +292,10 @@ final class FinancialCashControlRoutine
                             'count_approval_id',v_approval,'shortage_minor',v_shortage,'original_source_hash',p_hash,
                             'recovery_minor',p_minor,'account_id',v_account,'reference',p_reference,'evidence',p_evidence,
                             'operation_uuid',p_classification,'proposed_on',CAST(p_day AS CHAR),'proposed_by',p_actor);
+                        IF NOT COALESCE(CAST(JSON_EXTRACT(decision_doc,'$.document') AS JSON)=v_proposal,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Shortage decision permit document mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(decision_ticket,CONCAT('shortage_',p_kind),p_actor,p_period,SHA2(decision_payload,256));
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                         VALUES (p_actor,'financial.custody_shortage_recovery_proposed','custody_shortage_recovery',v_entity,
                             v_proposal,'internal',p_recorded,p_recorded,p_recorded);
@@ -575,20 +616,54 @@ final class FinancialCashControlRoutine
         return [$id, $posting];
     }
 
-    public function shortageLoss(string $kind, int $session, int $actor, array $binding): \App\Models\AuditEvent
+    /** Canonical authority for exactly one immutable shortage decision. The verifier
+     * reconstructs the whole document from the same locked service prerequisites. */
+    public static function decisionPayload(string $kind,int $session,int $actor,array $document): string
+    {
+        $context=FinancialWriteGate::currentContext();
+        return CashRefundPermitIssuer::payload(['operation'=>'shortage_'.$kind,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>$actor,'session_id'=>$session,'effective_on'=>$context['effective_on'],
+            'period_id'=>$context['period_id'],'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],
+            'document'=>$document]);
+    }
+
+    public static function authorizeDecision(string $kind,int $session,int $actor,array $document,?string $permit,?int $verifier): string
+    {
+        $payload=self::decisionPayload($kind,$session,$actor,$document);
+        if ($verifier!==null) {
+            return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,$actor,
+                FinancialWriteGate::currentContext()['period_id'],$payload,'shortage_'.$kind);
+        }
+        if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('shortage_decision_independent_permit_required');
+        }
+        return $payload;
+    }
+
+    public function shortageLoss(string $kind, int $session, int $actor, array $binding,string $permit,string $payload): \App\Models\AuditEvent
     {
         if (! in_array($kind, ['propose_loss', 'approve_loss'], true)) {
             throw new \DomainException('shortage_loss_input');
         }
-        [$id] = $this->call($kind, $actor, $session, evidence: json_encode($binding, JSON_THROW_ON_ERROR));
+        try {
+            [$id]=$this->call($kind,$actor,$session,evidence:json_encode(['permit'=>$permit,'payload'=>$payload,
+                'binding'=>json_encode($binding,JSON_THROW_ON_ERROR)],JSON_THROW_ON_ERROR));
+        } catch (\Throwable $error) {
+            throw new \DomainException('shortage_decision_permit_rejected',0,$error);
+        }
         return \App\Models\AuditEvent::query()->findOrFail($id);
     }
 
-    public function proposeRecovery(array $intent): \App\Models\AuditEvent
+    public function proposeRecovery(array $intent,string $permit,string $payload): \App\Models\AuditEvent
     {
-        [$id] = $this->call('propose_recover', $intent['proposed_by'], $intent['session_id'],
-            $intent['recovery_minor'], $intent['account_id'], $intent['original_source_hash'],
-            $intent['reference'], $intent['evidence'], classification: $intent['operation_uuid'], date: $intent['proposed_on']);
+        try {
+            [$id]=$this->call('propose_recover',$intent['proposed_by'],$intent['session_id'],
+                $intent['recovery_minor'],$intent['account_id'],$intent['original_source_hash'],$intent['reference'],
+                json_encode(['permit'=>$permit,'payload'=>$payload,'binding'=>$intent['evidence']],JSON_THROW_ON_ERROR),
+                classification:$intent['operation_uuid'],date:$intent['proposed_on']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('shortage_decision_permit_rejected',0,$error);
+        }
         return \App\Models\AuditEvent::query()->findOrFail($id);
     }
 
