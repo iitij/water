@@ -40,6 +40,7 @@ final class ProspectiveRefundEntry
             'disbursement_confirmed' => ['required', 'accepted'],
             'treasury_account_id' => ['nullable', 'integer', 'min:1'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'refund_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ])->validate();
         try {
             if ($this->enabled()) {
@@ -50,7 +51,7 @@ final class ProspectiveRefundEntry
                 $result = app(GatedRefundWriter::class)->record($actor, (int) $payment->id,
                     (int) $data['treasury_account_id'], (string) $data['amount'], $data['disbursement_reference'],
                     $data['method'], $data['disbursed_on'], $data['reason'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $data['refund_permit'] ?? null);
                 return ['refund' => $result['refund'], 'posting' => $result['posting']];
             }
             if (isset($data['treasury_account_id']) || isset($data['operation_uuid'])) {

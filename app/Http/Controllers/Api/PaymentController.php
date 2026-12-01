@@ -318,6 +318,7 @@ class PaymentController extends ApiController
             'disbursement_confirmed' => ['required', 'accepted'],
             'treasury_account_id' => ['nullable', 'integer', 'min:1'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'refund_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         return response()->json(app(\App\Services\ProspectiveRefundEntry::class)->record(
             $request->user(), Payment::findOrFail($id), $data));

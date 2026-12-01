@@ -141,3 +141,8 @@ e546c1f03faa0edfb842685fc7be4ab0ac232059 passed all three workflows (46587872790
 ### Bank refund CI correction
 
 714e0d5ebb000ffd605df17483ad48bc6773072a: integration (46589660465, both engines) and review isolation (46589660485) passed. Full schema (46589660464) reached 1943 assertions before MySQL 1267 (utf8mb4_unicode_ci vs utf8mb4_0900_ai_ci) on the new bank refund procedure. Use binary comparisons for operation UUID joins, UUID parameter and event source IDs in this branch; preserve exact identity, no changes to accounting logic or existing tests. Acceptance pending at corrected revision.
+
+
+## Bank refund atomic acceptance and independent authority (2026-12-01)
+
+4cc5b51f015e5b182c777caaea5a772bbf27fba8 passed all three workflows (46590651207, 46590651168, 46590651081). This candidate requires an independently issued one-use bank_refund permit, bound to actor, receipt, subscriber, treasury account, amount, source UUID, reference, effective date, reason, evidence and period/epoch/version. The existing SQL savepoint consumes the permit before any refund document/ledger/treasury effects. Completed exact replay remains permit-free. Raw SQL and API negative scenarios cover forged authority and changed amount; CI pending. Cash refund and held-cash incident paths remain unchanged. This is not authorization to send money, or evidence of production hosting isolation.

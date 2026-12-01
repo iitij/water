@@ -170,12 +170,17 @@ final class FinancialReceiptCorrectionRoutine
                         IF NOT COALESCE(JSON_VALID(p_reason),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
                         END IF;
-                        SET refund_audit=CAST(p_reason AS JSON);
-                        SET refund_uuid=JSON_UNQUOTE(JSON_EXTRACT(refund_audit,'$.uuid'));
+                        SET source_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.permit'));
+                        SET source_payload=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.payload'));
+                        IF NOT COALESCE(JSON_LENGTH(p_reason)=2 AND REGEXP_LIKE(source_ticket,'^[0-9a-f]{64}$','c')
+                            AND JSON_VALID(source_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund independent permit mismatch';
+                        END IF;
+                        SET refund_audit=CAST(source_payload AS JSON);
+                        SET refund_uuid=JSON_UNQUOTE(JSON_EXTRACT(refund_audit,'$.operation_uuid'));
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(refund_audit,'$.reason'));
-                        IF NOT COALESCE(JSON_LENGTH(refund_audit)=2
-                            AND REGEXP_LIKE(refund_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0) THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
+                        IF NOT COALESCE(REGEXP_LIKE(refund_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund independent permit mismatch';
                         END IF;
                     END IF;
                     IF BINARY p_kind=BINARY 'transfer' THEN
@@ -857,6 +862,19 @@ final class FinancialReceiptCorrectionRoutine
                                         AND b.amount_minor=-r.amount*100 AND e.amount_minor=b.amount_minor AND f.amount_minor=b.amount_minor) FOR UPDATE) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund atomic authority invalid';
                             END IF;
+                            SELECT sync_uuid INTO transfer_source_uuid FROM payments WHERE id=p_payment FOR UPDATE;
+                            SELECT fence_epoch INTO transfer_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO transfer_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(refund_audit)=18 AND JSON_CONTAINS(refund_audit,JSON_OBJECT(
+                                'operation','bank_refund','scope','water','currency','YER','actor_id',p_actor,
+                                'receipt_id',p_payment,'subscriber_id',subscriber_value,'treasury_account_id',p_destination,
+                                'amount_minor',p_minor,'source_uuid',transfer_source_uuid,'operation_uuid',refund_uuid,
+                                'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'method','bank_transfer',
+                                'reason',p_reason,'evidence',p_evidence,'period_id',p_period,'period_version',transfer_version,
+                                'fence_epoch',transfer_epoch)),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund independent permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(source_ticket,'bank_refund',p_actor,p_period,SHA2(source_payload,256));
                         END IF;
                         INSERT INTO payment_refunds (payment_id, subscriber_id, recorded_by, amount, disbursement_reference,
                             method, disbursed_on, reason, evidence, created_at, updated_at)
@@ -1214,25 +1232,39 @@ final class FinancialReceiptCorrectionRoutine
         ]));
     }
 
-    public function refund(PaymentRefund $expected, GatedRefundWriter $writer, ?int $accountId=null, ?string $uuid=null): PaymentRefund
+    public function refund(PaymentRefund $expected, GatedRefundWriter $writer, ?int $accountId=null, ?string $uuid=null, ?string $permit=null): PaymentRefund
     {
         $expected->assertGatedWriter($writer);
         $context = FinancialWriteGate::currentContext();
         if ($expected->method==='bank_transfer') {
             FinancialWriteGate::requireConfiguredRuntimeContext();
             if ($accountId===null || $uuid===null) throw new \DomainException('bank_refund_atomic_context_required');
+            if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+                throw new \DomainException('bank_refund_independent_permit_required');
+            }
+            $document=app(BankRefundPermitIssuer::class)->locked(
+                \App\Models\User::query()->findOrFail($expected->recorded_by),(int) $expected->payment_id,
+                $accountId,\App\Support\FinancialAmount::parse($expected->amount)->minor,$expected->disbursement_reference,
+                $expected->disbursed_on->toDateString(),$uuid,$expected->reason,$expected->evidence);
+            $envelope=json_encode(['permit'=>$permit,'payload'=>BankRefundPermitIssuer::payload($document)],JSON_THROW_ON_ERROR);
             $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
             $result=null;
             try {
                 $statement->execute([$context['period_id'],'refund',$expected->payment_id,$expected->recorded_by,$accountId,
                     \App\Support\FinancialAmount::parse($expected->amount)->minor,$expected->disbursement_reference,$expected->method,
-                    $expected->disbursed_on->toDateString(),json_encode(['uuid'=>$uuid,'reason'=>$expected->reason],JSON_THROW_ON_ERROR),
+                    $expected->disbursed_on->toDateString(),$envelope,
                     $expected->evidence,now()->utc()->format('Y-m-d H:i:s')]);
                 do {
                     if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
                         if (array_key_exists('atomic_refund_id',$row)) $result=$row;
                     }
                 } while ($statement->nextRowset());
+            } catch (\PDOException $error) {
+                if ((int) ($error->errorInfo[1] ?? 0)===1644 && in_array($error->errorInfo[2] ?? '',[
+                    'Bank refund independent permit mismatch','Financial permit missing, expired, used or mismatched'],true)) {
+                    throw new \DomainException('bank_refund_independent_permit_rejected',0,$error);
+                }
+                throw $error;
             } finally {
                 $statement->closeCursor();
             }

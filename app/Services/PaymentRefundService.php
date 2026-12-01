@@ -23,7 +23,7 @@ use Illuminate\Validation\ValidationException;
 final class PaymentRefundService
 {
     public function record(Payment $payment, User $actor, string $amount, string $reference,
-        string $method, string $date, string $reason, string $evidence, ?GatedRefundWriter $gatedWriter = null, ?int $accountId=null, ?string $uuid=null): PaymentRefund
+        string $method, string $date, string $reason, string $evidence, ?GatedRefundWriter $gatedWriter = null, ?int $accountId=null, ?string $uuid=null, ?string $permit=null): PaymentRefund
     {
         abort_unless($actor->hasRole('super_admin') ||
             ($actor->can('cash_sessions.approve') && $actor->can('payments.void.approve')), 403);
@@ -47,7 +47,7 @@ final class PaymentRefundService
         }
         $amount = $money->decimal();
 
-        return DB::transaction(function () use ($payment, $actor, $amount, $money, $reference, $method, $date, $reason, $evidence, $gatedWriter, $accountId, $uuid) {
+        return DB::transaction(function () use ($payment, $actor, $amount, $money, $reference, $method, $date, $reason, $evidence, $gatedWriter, $accountId, $uuid, $permit) {
             if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                 throw new \DomainException('gated_refund_writer_required');
             }
@@ -138,7 +138,7 @@ final class PaymentRefundService
             ]);
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
                 if ($gatedWriter === null) throw new \DomainException('gated_refund_writer_required');
-                $refund = app(FinancialReceiptCorrectionRoutine::class)->refund($refund, $gatedWriter, $accountId, $uuid);
+                $refund = app(FinancialReceiptCorrectionRoutine::class)->refund($refund, $gatedWriter, $accountId, $uuid, $permit);
                 if ($method==='bank_transfer') return $refund;
             } elseif (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Refund document was not persisted.');

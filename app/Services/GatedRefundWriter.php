@@ -39,10 +39,10 @@ final class GatedRefundWriter
 
     public function record(User $actor, int $paymentId, int $accountId, string $amount,
         string $reference, string $method, string $date, string $reason, string $evidence,
-        string $uuid, DateTimeImmutable $now): array
+        string $uuid, DateTimeImmutable $now, ?string $permit=null): array
     {
         return $this->execute($actor, $paymentId, $accountId, $amount, $reference, $method, $date,
-            $reason, $evidence, $uuid, $now, null, null);
+            $reason, $evidence, $uuid, $now, null, null, permit: $permit);
     }
 
     /** Internal candidate: record a supported, already completed cash refund.
@@ -128,10 +128,10 @@ final class GatedRefundWriter
 
     private function execute(User $actor, int $paymentId, int $accountId, string $amount,
         string $reference, string $method, string $date, string $reason, string $evidence,
-        string $uuid, DateTimeImmutable $now, ?User $reviewer, ?string $confirmation, bool $resolution = false, ?int $expectedProposalId = null, bool $batch = false): array
+        string $uuid, DateTimeImmutable $now, ?User $reviewer, ?string $confirmation, bool $resolution = false, ?int $expectedProposalId = null, bool $batch = false, ?string $permit=null): array
     {
         $reference = mb_strtoupper(trim($reference));
-        $write = function (array $context) use ($actor, $paymentId, $accountId, $amount, $reference, $method, $date, $reason, $evidence, $uuid, $now, $reviewer, $confirmation, $resolution, $expectedProposalId, $batch): array {
+        $write = function (array $context) use ($actor, $paymentId, $accountId, $amount, $reference, $method, $date, $reason, $evidence, $uuid, $now, $reviewer, $confirmation, $resolution, $expectedProposalId, $batch, $permit): array {
                 $this->requireWriteProtection();
                 $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
@@ -231,7 +231,7 @@ final class GatedRefundWriter
                 $this->mutationIdentity = [$paymentId, $reference, $accountId, (int) $actor->id];
                 $this->completedCashReviewer = $reviewer === null ? null : (int) $reviewer->id;
                 try {
-                    $refund = $this->refunds->record($payment, $actor, $amount, $reference, $method, $date, $reason, $evidence, $this, $accountId, $uuid);
+                    $refund = $this->refunds->record($payment, $actor, $amount, $reference, $method, $date, $reason, $evidence, $this, $accountId, $uuid, $permit);
                     $posting = $this->treasury->post($actor, $accountId, 'payment_refund', (int) $refund->id, $this);
                 } finally {
                     $this->mutationIdentity = null;

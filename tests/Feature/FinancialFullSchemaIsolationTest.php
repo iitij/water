@@ -3880,7 +3880,58 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertStringContainsString('Bank refund requires atomic operation',$error->getMessage());
                 }
                 $this->assertSame($beforeBankRefund,$bankRefundState());
-                $refundResult = $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()->json();
+                $this->postJson($refundPath,$refundPayload,$reviewHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $refundApprover=\App\Models\User::findOrFail($receiver->id);
+                    $this->actingAs($refundApprover,'sanctum');
+                    $refundIssuer=app(\App\Services\BankRefundPermitIssuer::class);
+                    $refundArgs=[$refundApprover,(int)$creditReceiptId,(int)$bankId,10,
+                        $refundPayload['disbursement_reference'],$refundPayload['disbursed_on'],
+                        $refundPayload['operation_uuid'],$refundPayload['reason'],$refundPayload['evidence']];
+                    $refundConnection=app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                    $refundDocument=DB::transaction(fn()=>$refundIssuer->locked(...[...$refundArgs,$refundConnection]));
+                    $refundTicket=$refundIssuer->prepare(...$refundArgs);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+                $beforeBankRefund=$bankRefundState();
+                foreach ([str_repeat('0',64),$refundTicket] as $ticket) {
+                    $badPayload=$refundPayload+['refund_permit'=>$ticket];
+                    if ($ticket===$refundTicket) $badPayload['amount']='0.11';
+                    $this->postJson($refundPath,$badPayload,$reviewHeaders)->assertStatus(409);
+                    app('auth')->forgetGuards();
+                    $this->assertSame($beforeBankRefund,$bankRefundState());
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$refundTicket),'consumed_at'=>null]);
+                }
+                try {
+                    DB::transaction(fn()=>DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',[
+                        $bankRefundPeriod,'refund',$creditReceiptId,$receiver->id,$bankId,10,
+                        $refundPayload['disbursement_reference'],'bank_transfer',$refundPayload['disbursed_on'],
+                        json_encode(['permit'=>str_repeat('0',64),'payload'=>\App\Services\BankRefundPermitIssuer::payload($refundDocument)],JSON_THROW_ON_ERROR),
+                        $refundPayload['evidence'],now()->utc()->format('Y-m-d H:i:s'),
+                    ]));
+                    $this->fail('Forged bank refund authority accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertStringContainsString('Financial permit missing, expired, used or mismatched',$error->getMessage());
+                }
+                $this->assertSame($beforeBankRefund,$bankRefundState());
+                $refundResult = $this->postJson($refundPath, $refundPayload+['refund_permit'=>$refundTicket], $reviewHeaders)->assertOk()->json();
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$refundTicket))->sole()->consumed_at);
                 $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$refundPayload['operation_uuid'])->count());
                 $this->assertDatabaseHas('audit_events',['event'=>'payment.refunded','entity_id'=>(string)$refundResult['refund']['id']]);
                 $this->assertDatabaseHas('audit_events',['event'=>'treasury.posted','entity_id'=>(string)$refundResult['posting']['id']]);
