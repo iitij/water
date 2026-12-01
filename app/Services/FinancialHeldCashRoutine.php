@@ -58,6 +58,15 @@ final class FinancialHeldCashRoutine
                 DECLARE v_used DECIMAL(65,0) DEFAULT 0;
                 DECLARE v_cash DECIMAL(65,0) DEFAULT NULL;
                 DECLARE v_result BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE authority_ticket VARCHAR(64);
+                DECLARE authority_payload LONGTEXT;
+                DECLARE authority_doc JSON;
+                DECLARE authority_kind VARCHAR(32);
+                DECLARE authority_epoch BIGINT UNSIGNED;
+                DECLARE authority_version BIGINT UNSIGNED;
+                DECLARE assignment_source LONGTEXT;
+                DECLARE assignment_hash VARCHAR(64);
+                DECLARE registry_bytes LONGTEXT;
                 DECLARE release_credit BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE release_revision BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE release_proposer BIGINT UNSIGNED DEFAULT NULL;
@@ -344,6 +353,19 @@ final class FinancialHeldCashRoutine
                             operation_uuid,amount_minor,source_hash) VALUES (v_adjustment,v_posting,p_uuid,v_total,v_hash);
                         SET v_result = LAST_INSERT_ID();
                     ELSE
+                        IF BINARY p_kind IN (BINARY 'assign', BINARY 'authorize', BINARY 'cancel') THEN
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Independent held authority permit required';
+                            END IF;
+                            SET authority_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET authority_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(authority_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(authority_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Independent held authority permit required';
+                            END IF;
+                            SET authority_doc=CAST(authority_payload AS JSON);
+                            SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.evidence'));
+                            SET authority_kind=CONCAT('held_',p_kind);
+                        END IF;
                         IF NOT COALESCE(p_actor > 0 AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 4000,0)
                             OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_actor AND disabled_at IS NULL FOR UPDATE)
                             OR NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
@@ -382,8 +404,8 @@ final class FinancialHeldCashRoutine
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash assignment missing';
                             END IF;
                         END IF;
-                        SELECT l.amount_minor,t.treasury_account_id,t.effective_on,a.approved_by,c.counted_by
-                            INTO v_total,v_account,v_source_day,v_adjuster,v_counter
+                        SELECT l.amount_minor,t.treasury_account_id,t.effective_on,a.approved_by,c.counted_by,l.source_hash
+                            INTO v_total,v_account,v_source_day,v_adjuster,v_counter,v_hash
                             FROM treasury_held_cash_liabilities l JOIN treasury_cash_adjustments a ON a.id = l.treasury_cash_adjustment_id
                             JOIN treasury_cash_counts c ON c.id = a.treasury_cash_count_id
                             JOIN treasury_postings t ON t.id = l.treasury_posting_id AND t.treasury_cash_adjustment_id = a.id
@@ -392,6 +414,21 @@ final class FinancialHeldCashRoutine
                             AND t.kind = 'cash_count_adjustment' AND t.treasury_account_id = a.treasury_account_id FOR UPDATE;
                         IF NOT COALESCE(v_total > 0 AND p_day >= v_source_day,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash lot invalid';
+                        END IF;
+                        IF BINARY p_kind IN (BINARY 'assign',BINARY 'authorize',BINARY 'cancel') THEN
+                            SELECT fence_epoch INTO authority_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO authority_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(authority_doc)=18
+                                AND JSON_CONTAINS(authority_doc,JSON_OBJECT('operation',authority_kind,'scope','water','currency','YER',
+                                    'actor_id',p_actor,'operation_uuid',p_uuid,'effective_on',CAST(p_day AS CHAR),'period_id',p_period,
+                                    'period_version',authority_version,'fence_epoch',authority_epoch,'lot_id',v_lot,'original_hash',v_hash,
+                                    'target_id',p_target,'assignment_uuid',p_assignment,'other_id',p_other,'amount_minor',p_minor,
+                                    'reference',p_reference,'evidence',p_evidence))
+                                AND BINARY CAST(JSON_EXTRACT(authority_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held authority permit state invalid';
+                            END IF;
+                            CALL financial_consume_operation_permit(authority_ticket,authority_kind,p_actor,p_period,SHA2(authority_payload,256));
                         END IF;
                         IF BINARY p_kind = BINARY 'cancel' THEN
                             IF p_assignment IS NOT NULL OR p_other IS NOT NULL OR p_minor IS NOT NULL OR p_reference IS NOT NULL
@@ -435,6 +472,19 @@ final class FinancialHeldCashRoutine
                                 END IF;
                                 INSERT INTO treasury_held_cash_assignments (operation_uuid,liability_id,subscriber_id,approved_by,
                                     amount_minor,effective_on,reference,evidence) VALUES (p_uuid,v_lot,p_other,p_actor,p_minor,p_day,p_reference,p_evidence);
+                                SET assignment_source=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","liability_id":"',v_lot,
+                                    '","original_hash":"',v_hash,'","subscriber_id":"',p_other,'","approved_by":"',p_actor,
+                                    '","amount_minor":"',p_minor,'","effective_on":"',p_day,'","reference":',JSON_QUOTE(p_reference),
+                                    ',"evidence":',JSON_QUOTE(p_evidence),',"currency":"YER"}');
+                                SET assignment_hash=SHA2(assignment_source,256);
+                                SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","scope":"water","period_id":',p_period,
+                                    ',"effective_on":"',p_day,'","epoch":',authority_epoch,',"version":',authority_version,
+                                    ',"legs":[{"source_type":"held_cash_assignment","source_id":"',p_uuid,
+                                    '","leg":"identified_liability","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',assignment_hash,
+                                    '"},{"source_type":"held_cash_assignment","source_id":"',p_uuid,'","leg":"unidentified_liability","amount_minor":"',-p_minor,
+                                    '","currency":"YER","source_hash":"',assignment_hash,'"}]}');
+                                CALL financial_record_operation(p_uuid,'water',p_period,p_day,authority_epoch,authority_version,
+                                    DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                             ELSE
                                 SELECT COALESCE(SUM(amount_minor),0) INTO v_paid FROM treasury_held_cash_payouts
                                     WHERE BINARY assignment_uuid = BINARY v_assignment FOR UPDATE;
@@ -517,7 +567,7 @@ final class FinancialHeldCashRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__',strtoupper(bin2hex(User::class)), $sql));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace(['__USER_TYPE__','__SOURCE_WATERMARK__'],[strtoupper(bin2hex(User::class)),CashRefundPermitIssuer::watermarkSql()],$sql));
     }
 
     public static function activationPayload(array $row, array $proof): string
@@ -583,25 +633,50 @@ final class FinancialHeldCashRoutine
         return (int) $this->verify('treasury_held_cash_liabilities', $record, $id)->id;
     }
 
-    public function assign(array $row): void
+    public function assign(array $row,?string $permit=null,?string $payload=null): void
     {
-        $this->call('assign', $row['operation_uuid'], $row['approved_by'], $row['liability_id'],
-            other: $row['subscriber_id'], minor: $row['amount_minor'], reference: $row['reference'], evidence: $row['evidence'], date: $row['effective_on']);
-        $this->verify('treasury_held_cash_assignments', $row);
+        $envelope=$this->authorityEnvelope($permit,$payload);
+        try {
+            $this->call('assign',$row['operation_uuid'],$row['approved_by'],$row['liability_id'],
+                other:$row['subscriber_id'],minor:$row['amount_minor'],reference:$row['reference'],evidence:$envelope,date:$row['effective_on']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('held_authority_permit_rejected',0,$error);
+        }
+        $this->verify('treasury_held_cash_assignments',$row);
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$row['operation_uuid'])->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$row['operation_uuid'],$operation->payload_hash,2);
     }
 
-    public function authorize(array $row, \DateTimeImmutable $now): void
+    public function authorize(array $row,\DateTimeImmutable $now,?string $permit=null,?string $payload=null): void
     {
-        $this->call('authorize', $row['operation_uuid'], $row['authorized_by'], assignment: $row['assignment_uuid'],
-            other: $row['executor_id'], minor: $row['amount_minor'], reference: $row['reference'], evidence: $row['evidence'],
-            date: $row['effective_on'], now: $now, stamp: $row['authorized_at_utc']);
-        $this->verify('treasury_held_cash_payout_authorizations', $row);
+        $envelope=$this->authorityEnvelope($permit,$payload);
+        try {
+            $this->call('authorize',$row['operation_uuid'],$row['authorized_by'],assignment:$row['assignment_uuid'],
+                other:$row['executor_id'],minor:$row['amount_minor'],reference:$row['reference'],evidence:$envelope,
+                date:$row['effective_on'],now:$now,stamp:$row['authorized_at_utc']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('held_authority_permit_rejected',0,$error);
+        }
+        $this->verify('treasury_held_cash_payout_authorizations',$row);
     }
 
-    public function cancel(array $row): void
+    public function cancel(array $row,?string $permit=null,?string $payload=null): void
     {
-        $this->call('cancel', $row['operation_uuid'], $row['cancelled_by'], evidence: $row['evidence'], date: $row['effective_on']);
-        $this->verify('treasury_held_cash_payout_cancellations', $row);
+        $envelope=$this->authorityEnvelope($permit,$payload);
+        try {
+            $this->call('cancel',$row['operation_uuid'],$row['cancelled_by'],evidence:$envelope,date:$row['effective_on']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('held_authority_permit_rejected',0,$error);
+        }
+        $this->verify('treasury_held_cash_payout_cancellations',$row);
+    }
+
+    private function authorityEnvelope(?string $permit,?string $payload): string
+    {
+        if (! is_string($permit)||preg_match('/\A[0-9a-f]{64}\z/',$permit)!==1||!is_string($payload)) {
+            throw new \DomainException('held_independent_permit_required');
+        }
+        return json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
     }
 
     public function payout(array $row, int $account, \DateTimeImmutable $now): void
@@ -635,9 +710,14 @@ final class FinancialHeldCashRoutine
         try {
             $statement->execute([$context['period_id'],$kind,$actor,$target,$assignment,$uuid,$other,$minor,
                 $reference,$evidence,$context['effective_on'],$recorded,$stamp]);
-            $row = $statement->fetch(\PDO::FETCH_ASSOC);
-            if (! $row) throw new \DomainException('held_cash_routine_result_missing');
-            return $row['id'] === null ? null : (int) $row['id'];
+            $result=null;
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    if (array_key_exists('id',$row)) $result=$row;
+                }
+            } while ($statement->nextRowset());
+            if ($result===null) throw new \DomainException('held_cash_routine_result_missing');
+            return $result['id']===null?null:(int)$result['id'];
         } finally {
             $statement->closeCursor();
         }

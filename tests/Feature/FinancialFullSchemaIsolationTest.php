@@ -2318,9 +2318,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $assignmentUuid = '10000007-1111-4111-8111-111111111111';
             $payoutUuid = '10000008-1111-4111-8111-111111111111';
             $creditUuid = '10000009-1111-4111-8111-111111111111';
-            $assign = fn () => $held->assign($collector, $lotId, (int) $subscriber->id, 500,
+            $issueHeldPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    return $action($principal);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
+            $assign = fn (?string $permit=null) => $held->assign($collector, $lotId, (int) $subscriber->id, 500,
                 'QA-FULL-HELD-OWNER', 'Synthetic independently documented ownership of funds',
-                $assignmentUuid, $date, $postingNow);
+                $assignmentUuid, $date, $postingNow,$permit);
             // A structurally valid assignment can still carry a false
             // fingerprint. The actual source must be reconstructed before commit.
             $forgedAssignmentUuid = '10000022-1111-4111-8111-111111111111';
@@ -2345,7 +2367,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     });
                 $this->fail('Incorrect held assignment fingerprint accepted.');
             } catch (DomainException $error) {
-                $this->assertSame('held_cash_registry_mismatch', $error->getMessage());
+                $this->assertSame('held_independent_permit_required', $error->getMessage());
             }
             $this->assertDatabaseMissing('treasury_held_cash_assignments', ['operation_uuid' => $forgedAssignmentUuid]);
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $forgedAssignmentUuid]);
@@ -2353,7 +2375,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', $heldEventsBefore);
             $this->assertDatabaseCount('treasury_held_cash_assignments', 0);
             $this->assertSame(0, DB::transactionLevel());
-            $assigned = $assign();
+            try {
+                $assign();
+                $this->fail('Assignment without independent permit.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_independent_permit_required',$error->getMessage());
+            }
+            $assignmentPermit=$issueHeldPermit($collector,fn($principal)=>$held->prepareAssignment($principal,$lotId,(int)$subscriber->id,500,
+                'QA-FULL-HELD-OWNER','Synthetic independently documented ownership of funds',$assignmentUuid,$date,$postingNow));
+            try {
+                $held->assign($collector,$lotId,(int)$subscriber->id,499,'QA-FULL-HELD-OWNER',
+                    'Synthetic independently documented ownership of funds',$assignmentUuid,$date,$postingNow,$assignmentPermit);
+                $this->fail('Changed assignment accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_authority_permit_rejected',$error->getMessage());
+            }
+            $this->assertDatabaseCount('treasury_held_cash_assignments',0);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$assignmentPermit),'consumed_at'=>null]);
+            $assigned = $assign($assignmentPermit);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$assignmentPermit))->sole()->consumed_at);
             $this->assertTrue($assigned['created']);
             $this->assertSame(500, $assigned['identified_minor']);
             $this->assertSame(0, $assigned['unidentified_minor']);
@@ -2394,9 +2434,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_cash_payout_authorization_required', $error->getMessage());
             }
-            $authorize = fn () => $held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
+            $authorize = fn (?string $permit=null) => $held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
                 'QA-FULL-HELD-AUTH', 'Synthetic independent prior cash return authorization',
-                $payoutUuid, $date, $postingNow);
+                $payoutUuid, $date, $postingNow,$permit);
             // Cancellation releases only reserved payout authority. It
             // must never discharge the actual identified liability.
             $cancelUuid = '10000029-1111-4111-8111-111111111111';
@@ -2406,9 +2446,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $cancelTreasury = DB::table('treasury_postings')->count();
             $cancelOps = DB::table('financial_posting_operations')->count();
             $cancelEvents = DB::table('financial_posting_events')->count();
+            $cancelAuthPermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
+                $principal,$surplusCollector,$assignmentUuid,200,'QA-FULL-HELD-CANCEL-AUTH',
+                'Synthetic prior authorization to be withdrawn independently',$cancelUuid,$date,$postingNow));
             $this->assertTrue($held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
                 'QA-FULL-HELD-CANCEL-AUTH', 'Synthetic prior authorization to be withdrawn independently',
-                $cancelUuid, $date, $postingNow)['created']);
+                $cancelUuid, $date, $postingNow,$cancelAuthPermit)['created']);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelAuthPermit))->sole()->consumed_at);
             $this->assertSame(200, $inspectHeld()['pending_authorized_minor']);
             // Even within the transaction gate, raw authority document
             // insertion cannot silently bypass the reviewed writer.
@@ -2427,7 +2471,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         fn () => $rawAuthorityWrite());
                     $this->fail('Untracked held authority write committed.');
                 } catch (DomainException $error) {
-                    $this->assertSame('financial_gate_held_authority_mismatch', $error->getMessage());
+                    $this->assertSame('held_independent_permit_required', $error->getMessage());
                 }
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertDatabaseMissing('treasury_held_cash_payout_authorizations', [
@@ -2441,8 +2485,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_cash_cancel_independence', $error->getMessage());
             }
+            $cancelPermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->preparePayoutCancellation($principal,$cancelUuid,$cancelEvidence,$date,$postingNow));
             $this->assertTrue($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
-                $date, $postingNow)['created']);
+                $date, $postingNow,$cancelPermit)['created']);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelPermit))->sole()->consumed_at);
             $this->assertFalse($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
                 $date, $postingNow)['created']);
             try {
@@ -2468,7 +2514,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'operation_uuid' => $cancelUuid, 'cancelled_by' => $shortCollector->id, 'evidence' => $cancelEvidence]);
             $this->assertSame(1, DB::table('audit_events')->where('event', 'treasury.held_cash_payout_cancelled')
                 ->where('entity_id', $cancelUuid)->count());
-            $this->assertTrue($authorize()['created']);
+            $authorizePermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
+                $principal,$surplusCollector,$assignmentUuid,200,'QA-FULL-HELD-AUTH','Synthetic independent prior cash return authorization',
+                $payoutUuid,$date,$postingNow));
+            $this->assertTrue($authorize($authorizePermit)['created']);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$authorizePermit))->sole()->consumed_at);
             $this->assertFalse($authorize()['created']);
             $paid = $pay();
             $this->assertTrue($paid['created']);
