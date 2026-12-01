@@ -48,6 +48,11 @@ final class FinancialReceiptDocumentRoutine
                 DECLARE registry_stamp VARCHAR(32);
                 DECLARE counted_actor BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE counted_reference VARCHAR(150) DEFAULT NULL;
+                DECLARE settlement_kind VARCHAR(24);
+                DECLARE destination_value BIGINT UNSIGNED;
+                DECLARE treasury_value BIGINT UNSIGNED;
+                DECLARE treasury_bytes LONGTEXT;
+                DECLARE treasury_leg LONGTEXT;
                 SAVEPOINT water_receipt_document;
                 ROLLBACK TO SAVEPOINT water_receipt_document;
                 BEGIN
@@ -250,15 +255,18 @@ final class FinancialReceiptDocumentRoutine
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit binding failed';
                         END IF;
                     END IF;
-                    IF JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='already_counted' THEN
+                    SET settlement_kind=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'));
+                    IF settlement_kind IN ('already_counted','late_cash') THEN
                         SET counted_actor=CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED);
                         SET counted_reference=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference'));
                         IF NOT COALESCE(CHAR_LENGTH(TRIM(p_decision_evidence)) BETWEEN 10 AND 2000
                             AND BINARY SHA2(p_decision_evidence,256)=BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.evidence_hash')),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Counted receipt decision evidence mismatch';
                         END IF;
-                        CALL financial_consume_operation_permit(p_permit,'collection_settlement',
-                            counted_actor,p_period,SHA2(p_payload,256));
+                        IF settlement_kind='already_counted' THEN
+                            CALL financial_consume_operation_permit(p_permit,'collection_settlement',
+                                counted_actor,p_period,SHA2(p_payload,256));
+                        END IF;
                     ELSEIF p_decision_evidence IS NOT NULL THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Unexpected counted receipt evidence';
                     END IF;
@@ -307,13 +315,40 @@ final class FinancialReceiptDocumentRoutine
                         SET registry_stamp=DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z');
                         IF counted_actor IS NOT NULL THEN
                             CALL financial_record_collection_evidence(p_period,p_date,'late','approve',counted_actor,p_review,
-                                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,receipt_id,'already_counted',
+                                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,receipt_id,IF(settlement_kind='already_counted','already_counted','separate_handover'),
                                 counted_reference,NULL,p_decision_evidence,p_recorded,p_recorded);
+                        END IF;
+                        IF settlement_kind='late_cash' THEN
+                            SET destination_value=CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.destination_id')) AS UNSIGNED);
+                            CALL financial_append_collection_treasury('cash',p_period,p_review,destination_value,counted_actor,
+                                counted_reference,p_decision_evidence,p_date,p_recorded,p_permit,p_payload);
+                            SELECT x.id,CONCAT('{"format":1,"posting_id":"',x.id,
+                                '","kind":"late_cash_receipt","account_id":"',x.treasury_account_id,
+                                '","amount_minor":"',p_minor,'","effective_on":"',x.effective_on,
+                                '","reference":',JSON_QUOTE(x.evidence_reference),
+                                ',"actor_id":"',x.posted_by,'","payment_id":"',receipt_id,
+                                '","subscriber_id":"',p_subscriber,'","ledger_hash":"',SHA2(ledger_bytes,256),
+                                '","source":{"receipt_id":"',d.id,'","review_id":"',r.id,
+                                '","session_id":"',r.cash_session_id,'","collector_id":"',r.collector_id,
+                                '","sync_uuid":',JSON_QUOTE(r.sync_uuid),',"payment_date":',JSON_QUOTE(CAST(r.payment_date AS CHAR)),
+                                ',"settlement_method":',JSON_QUOTE(r.settlement_method),',"evidence":',JSON_QUOTE(d.evidence),
+                                '},"currency":"YER"}')
+                                INTO treasury_value,treasury_bytes
+                                FROM treasury_late_cash_receipts d JOIN treasury_postings x ON x.treasury_late_cash_receipt_id=d.id
+                                JOIN late_receipt_reviews r ON r.id=d.late_receipt_review_id
+                                WHERE d.late_receipt_review_id=p_review FOR UPDATE;
+                            IF treasury_value IS NULL OR treasury_bytes IS NULL THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic late cash treasury missing';
+                            END IF;
+                            SET treasury_leg=CONCAT('{"source_type":"treasury_posting","source_id":"',treasury_value,
+                                '","leg":"treasury","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',
+                                SHA2(treasury_bytes,256),'"}');
+                            SET registry_bytes=CONCAT(LEFT(registry_bytes,CHAR_LENGTH(registry_bytes)-2),',',treasury_leg,']}');
                         END IF;
                         CALL financial_record_operation(p_uuid,'water',p_period,p_date,epoch_value,version_value,
                             registry_stamp,SHA2(registry_bytes,256),registry_bytes);
 
-                        IF counted_actor IS NOT NULL THEN
+                        IF settlement_kind='already_counted' THEN
                             CALL financial_record_collection_evidence(p_period,p_date,'late','prove',counted_actor,p_review,
                                 NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,p_recorded,p_recorded);
                         END IF;
@@ -383,7 +418,8 @@ final class FinancialReceiptDocumentRoutine
             }
             FinancialWriteGate::recordAllocationRevision($revisionId);
             $operation = DB::table('financial_posting_operations')->where('operation_uuid', $actual->sync_uuid)->lockForUpdate()->sole();
-            FinancialWriteGate::recordRegistryWrite($context, $actual->sync_uuid, $operation->payload_hash, 1);
+            FinancialWriteGate::recordRegistryWrite($context, $actual->sync_uuid, $operation->payload_hash,
+                DB::table('financial_posting_events')->where('operation_uuid', $actual->sync_uuid)->count());
         }
         // Keep the exact privately authorized instance: the ledger writer
         // checks that instance after creation. No model save bypass for callers.
