@@ -1917,7 +1917,7 @@ final class CompletedCashRefundRequest
     }
 
     private function documentContext(User $actor, string $uuid, int $proposalId, string $date, callable $action,
-        bool $historical = false): array
+        bool $historical = false): array|string
     {
         if (DB::transactionLevel() <= 0) throw new DomainException('completed_refund_document_input');
         $request = $this->find($uuid, true);

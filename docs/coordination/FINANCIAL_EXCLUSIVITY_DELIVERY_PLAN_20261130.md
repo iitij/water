@@ -186,3 +186,8 @@ ad7db47ed4274e79960f1992cd1219da04bfe134: review isolation passed; SQLite integr
 ## Signed cash count variance arithmetic (2026-12-01)
 
 450ea07fbf834a2f54bbc90ac6ac51aef88bc3ca: integration and review isolation passed (46603376553, 46603376577). Full-schema run 46603376576 advanced to 2493 assertions, through incident request, decision, count and review, then failed with MySQL 1690 at the negative cash count variance calculation during proposal. Use exact signed DECIMAL(65,0) arithmetic before subtraction of unsigned columns; apply the same correction to both reinstatement aggregates. The positive signed group and second-member rollback remain pending; no production activation.
+
+
+## Independent source permit callback return type (2026-12-01)
+
+9bdfb9e1d23d835643b4e92dde0b8b39c992a545: integration and review isolation passed (46604534506, 46604534548). Full-schema run 46604534480 reached 2493 assertions and advanced through the corrected proposal, document record and byte review to the independent source permit callback. The callback returns a string ticket but the private document context declared only array; allow its two actual return types (array|string), preserving typed public methods, actor checks, signature verification and transaction boundary. Positive signed batch and injected rollback are still pending. No production activation.
