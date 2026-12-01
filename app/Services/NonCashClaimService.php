@@ -26,6 +26,19 @@ final class NonCashClaimService
 
     public function submit(User $actor, array $data): array
     {
+        return $this->submitProcess($actor,$data,null);
+    }
+
+    public function prepareSubmit(User $actor,array $data): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->submitProcess($actor,$data,$connection)['permit'];
+    }
+
+    private function submitProcess(User $actor,array $data,?int $verifier): array
+    {
+        $permit=$data['evidence_permit']??null;
         $this->authorize($actor);
         $reference = mb_strtoupper(trim($data['instrument_reference']));
         $date = $data['instrument_on'];
@@ -45,11 +58,12 @@ final class NonCashClaimService
             'submitted_by' => $actor->id, 'amount_minor' => $minor, 'payment_method' => $data['payment_method'],
             'instrument_reference' => $reference, 'instrument_on' => $date, 'notes' => $data['notes'] ?? null,
         ];
-        return app(CollectionEvidenceGate::class)->run($actor, fn (User $current) => $this->authorize($current), function (User $actor) use ($record): array {
+        return app(CollectionEvidenceGate::class)->run($actor, fn (User $current) => $this->authorize($current), function (User $actor) use ($record,$permit,$verifier): array {
             $this->lock();
             Subscriber::query()->lockForUpdate()->findOrFail($record['subscriber_id']);
             $existing = DB::table('noncash_collection_claims')->where('sync_uuid', $record['sync_uuid'])->lockForUpdate()->first();
             if ($existing) {
+                if ($verifier!==null) throw new \DomainException('collection_evidence_permit_source');
                 foreach ($record as $field => $value) {
                     abort_unless((string) $existing->$field === (string) $value, 409, 'المعرف مرتبط بطلب مختلف.');
                 }
@@ -67,8 +81,13 @@ final class NonCashClaimService
                 throw ValidationException::withMessages(['invoice_id' => 'الفاتورة غير مؤهلة لهذا الحساب.']);
             }
             $document = $record + ['status' => 'pending', 'created_at' => now(), 'updated_at' => now()];
+            $authority=null;
+            if ($verifier!==null || FinancialCollectionEvidenceRoutine::enabled()) {
+                $authority=FinancialCollectionEvidenceRoutine::authority('claim','submit',(int)$actor->id,null,$document,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+            }
             $id = FinancialCollectionEvidenceRoutine::enabled()
-                ? app(FinancialCollectionEvidenceRoutine::class)->submit('claim', $document)
+                ? app(FinancialCollectionEvidenceRoutine::class)->submit('claim', $document,$authority)
                 : DB::table('noncash_collection_claims')->insertGetId($document);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 app(AuditLogger::class)->recordRequired('noncash_claim.submitted', [
@@ -89,26 +108,44 @@ final class NonCashClaimService
         return ['claims' => $query->orderByDesc('id')->paginate(50)];
     }
 
-    public function reject(User $actor, int $id, string $evidence): array
+    public function reject(User $actor,int $id,string $evidence,?string $permit=null): array
+    {
+        return $this->rejectProcess($actor,$id,$evidence,$permit,null);
+    }
+
+    public function prepareRejection(User $actor,int $id,string $evidence): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->rejectProcess($actor,$id,$evidence,null,$connection)['permit'];
+    }
+
+    private function rejectProcess(User $actor,int $id,string $evidence,?string $permit,?int $verifier): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
         $evidence = trim($evidence);
         if (mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000) {
             throw ValidationException::withMessages(['evidence' => 'يلزم إثبات سبب الرفض.']);
         }
-        return app(CollectionEvidenceGate::class)->run($actor, fn (User $current) => app(TreasuryRegisterService::class)->authorize($current), function (User $actor) use ($id, $evidence): array {
+        return app(CollectionEvidenceGate::class)->run($actor, fn (User $current) => app(TreasuryRegisterService::class)->authorize($current), function (User $actor) use ($id, $evidence,$permit,$verifier): array {
             $this->lock();
             $claim = DB::table('noncash_collection_claims')->where('id', $id)->lockForUpdate()->first();
             abort_unless($claim, 404);
             abort_if((int) $claim->submitted_by === (int) $actor->id, 403);
             if ($claim->status !== 'pending') {
+                if ($verifier!==null) throw new \DomainException('collection_evidence_permit_source');
                 abort_unless($claim->status === 'rejected' && (int) $claim->decided_by === (int) $actor->id
                     && $claim->decision_evidence === $evidence, 409, 'سبق البت في الطلب.');
                 return (array) $claim;
             }
             $decision = ['status' => 'rejected', 'decided_by' => $actor->id, 'decision_evidence' => $evidence,
                 'decided_at' => now(), 'updated_at' => now()];
-            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision);
+            $authority=null;
+            if ($verifier!==null || FinancialCollectionEvidenceRoutine::enabled()) {
+                $authority=FinancialCollectionEvidenceRoutine::authority('claim','reject',(int)$actor->id,$id,$decision,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+            }
+            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('claim', $id, $decision,$authority);
             else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 app(AuditLogger::class)->recordRequired('noncash_claim.rejected', [

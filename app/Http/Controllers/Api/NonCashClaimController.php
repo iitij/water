@@ -21,6 +21,7 @@ final class NonCashClaimController extends ApiController
             'payment_method' => ['required', 'in:bank_transfer,check'],
             'instrument_reference' => ['required', 'string', 'max:150'], 'instrument_on' => ['required', 'date_format:Y-m-d'],
             'notes' => ['nullable', 'string', 'max:2000'],
+            'evidence_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return response()->json(['claim' => $service->submit($request->user(), $data)], 201);
     }
@@ -40,7 +41,7 @@ final class NonCashClaimController extends ApiController
 
     public function reject(Request $request, int $id, NonCashClaimService $service)
     {
-        $data = $request->validate(['evidence' => ['required', 'string', 'min:10', 'max:2000']]);
-        return response()->json(['claim' => $service->reject($request->user(), $id, $data['evidence'])]);
+        $data = $request->validate(['evidence' => ['required', 'string', 'min:10', 'max:2000'],'evidence_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D']]);
+        return response()->json(['claim' => $service->reject($request->user(), $id, $data['evidence'],$data['evidence_permit']??null)]);
     }
 }

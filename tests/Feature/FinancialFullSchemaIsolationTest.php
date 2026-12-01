@@ -3041,7 +3041,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'subscriber_id' => (int) $subscriber->id, 'amount' => '2.00',
                 'payment_date' => $date, 'payment_method' => 'cash',
                 'reference_number' => 'QA-COUNTED-RECEIPT', 'reason' => 'Synthetic late receipt evidence'];
-            $submitted = $treasuryHttp('/api/late-receipt-reviews', $claim, $surplusToken)
+            $issueCollectionSubmission=fn(\App\Models\User $principal,string $family,array $data)=>
+                $issueIndependentPermit($principal,fn($actor)=>app($family==='late'?\App\Services\LateReceiptReviewService::class:\App\Services\NonCashClaimService::class)->prepareSubmit($actor,$data));
+            $latePermit=$issueCollectionSubmission($surplusCollector,'late',$claim);
+            $treasuryHttp('/api/late-receipt-reviews',$claim,$surplusToken)->assertStatus(409);
+            $treasuryHttp('/api/late-receipt-reviews',array_replace($claim,['amount'=>'1.00','evidence_permit'=>$latePermit]),$surplusToken)->assertStatus(409);
+            $this->assertDatabaseMissing('late_receipt_reviews',['sync_uuid'=>$claim['sync_uuid']]);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$latePermit),'consumed_at'=>null]);
+            $submitted = $treasuryHttp('/api/late-receipt-reviews', $claim+['evidence_permit'=>$latePermit], $surplusToken)
                 ->assertOk()->assertJsonPath('review.status', 'pending')->json('review');
             $treasuryHttp('/api/late-receipt-reviews', $claim, $surplusToken)
                 ->assertOk()->assertJsonPath('review.id', $submitted['id']);
@@ -4940,7 +4947,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson('/api/noncash-claims', array_replace($claim, ['instrument_on' => '2027-02-01']),
                     $requestHeaders)->assertUnprocessable()->assertJsonValidationErrors('claim');
                 $this->assertDatabaseMissing('noncash_collection_claims', ['sync_uuid' => $claim['sync_uuid']]);
-                $claimId = $this->postJson('/api/noncash-claims', $claim, $requestHeaders)
+                $claimId = $this->postJson('/api/noncash-claims', $claim+['evidence_permit'=>$issueCollectionSubmission($actor,'claim',$claim)], $requestHeaders)
                     ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
                 $this->postJson('/api/noncash-claims', $claim, $requestHeaders)->assertCreated()->assertJsonPath('claim.id', $claimId);
                 $this->assertDatabaseMissing('payments', ['sync_uuid' => $claim['sync_uuid']]);
@@ -5186,7 +5193,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'subscriber_id' => $autoSubscriber->id, 'cash_session_id' => $newSessionId,
                     'amount' => '0.13', 'payment_method' => 'cash', 'payment_date' => '2027-01-31'];
                 app('auth')->forgetGuards();
-                $lateId = $this->postJson('/api/late-receipt-reviews', $late, $lossCollectorHeaders)
+                $lateId = $this->postJson('/api/late-receipt-reviews', $late+['evidence_permit'=>$issueCollectionSubmission($collector,'late',$late)], $lossCollectorHeaders)
                     ->assertOk()->assertJsonPath('review.status', 'pending')->json('review.id');
                 $this->postJson('/api/late-receipt-reviews', $late, $lossCollectorHeaders)
                     ->assertOk()->assertJsonPath('review.id', $lateId);
@@ -5237,7 +5244,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'reference_number' => 'QA-JAN-LATE-BANK-INSTRUMENT',
                 ]);
                 app('auth')->forgetGuards();
-                $lateBankId = $this->postJson('/api/late-receipt-reviews', $lateBank, $lossCollectorHeaders)
+                $lateBankId = $this->postJson('/api/late-receipt-reviews', $lateBank+['evidence_permit'=>$issueCollectionSubmission($collector,'late',$lateBank)], $lossCollectorHeaders)
                     ->assertOk()->assertJsonPath('review.status', 'pending')->json('review.id');
                 $lateBankPath = '/api/late-receipt-reviews/'.$lateBankId.'/clear-bank';
                 $bankClear = ['statement_id' => $collectionStatementId, 'line_id' => $lineFor('QA-JAN-COLLECTION-WRONG'),
@@ -5300,13 +5307,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'sync_uuid' => '75000000-0000-4000-8000-000000000002',
                 ]);
                 app('auth')->forgetGuards();
-                $rejectedClaimId = $this->postJson('/api/noncash-claims', $rejectedClaim, $requestHeaders)
+                $rejectedClaimId = $this->postJson('/api/noncash-claims', $rejectedClaim+['evidence_permit'=>$issueCollectionSubmission($actor,'claim',$rejectedClaim)], $requestHeaders)
                     ->assertCreated()->json('claim.id');
                 $rejectClaimPath = '/api/noncash-claims/'.$rejectedClaimId.'/reject';
                 $rejectEvidence = ['evidence' => 'Synthetic independent rejection evidence'];
                 $this->postJson($rejectClaimPath, $rejectEvidence, $requestHeaders)->assertForbidden();
                 app('auth')->forgetGuards();
-                $rejectedLateId = $this->postJson('/api/late-receipt-reviews', $rejectedLate, $lossCollectorHeaders)
+                $rejectedLateId = $this->postJson('/api/late-receipt-reviews', $rejectedLate+['evidence_permit'=>$issueCollectionSubmission($collector,'late',$rejectedLate)], $lossCollectorHeaders)
                     ->assertOk()->json('review.id');
                 // Open-period SQL must not silently rewrite a submitted
                 // document even when no accounting leg is affected.
@@ -5332,7 +5339,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     [$rejectClaimPath, $rejectEvidence, 'claim', 'noncash_collection_claims', $rejectedClaimId, 'noncash_claim.rejected'],
                     [$rejectLatePath, $rejectDecision, 'review', 'late_receipt_reviews', $rejectedLateId, 'late_receipt.rejected'],
                 ] as [$path, $payload, $key, $table, $id, $event]) {
-                    $this->postJson($path, $payload, $reviewHeaders)->assertOk()->assertJsonPath($key.'.status', 'rejected');
+                    $this->postJson($path,$payload,$reviewHeaders)->assertStatus(409);
+                    $rejectionPermit=$issueIndependentPermit($receiver,fn($principal)=>app($key==='claim'?\App\Services\NonCashClaimService::class:\App\Services\LateReceiptReviewService::class)->prepareRejection($principal,$id,$payload['evidence']));
+                    $this->postJson($path,array_replace($payload,['evidence'=>'Altered independent rejection','evidence_permit'=>$rejectionPermit]),$reviewHeaders)->assertStatus(409);
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$rejectionPermit),'consumed_at'=>null]);
+                    $this->postJson($path, $payload+['evidence_permit'=>$rejectionPermit], $reviewHeaders)->assertOk()->assertJsonPath($key.'.status', 'rejected');
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$rejectionPermit))->sole()->consumed_at);
                     $saved = DB::table($table)->where('id', $id)->sole();
                     $this->postJson($path, $payload, $reviewHeaders)->assertOk()->assertJsonPath($key.'.id', $id);
                     $this->postJson($path, array_replace($payload, ['evidence' => 'Different synthetic rejection evidence']),
@@ -5386,7 +5398,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'instrument_reference' => 'QA-JAN-PENDING-AT-CUTOFF',
                 ]);
                 app('auth')->forgetGuards();
-                $pendingAtCutoffId = $this->postJson('/api/noncash-claims', $pendingAtCutoff, $requestHeaders)
+                $pendingAtCutoffId = $this->postJson('/api/noncash-claims', $pendingAtCutoff+['evidence_permit'=>$issueCollectionSubmission($actor,'claim',$pendingAtCutoff)], $requestHeaders)
                     ->assertCreated()->assertJsonPath('claim.status', 'pending')->json('claim.id');
                 // Actual independent final cash observations for all three
                 // accounts, including the two carried from December.

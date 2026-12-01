@@ -394,17 +394,94 @@ final class FinancialCollectionEvidenceRoutine
         $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
         DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE ticket VARCHAR(64);
+                DECLARE payload LONGTEXT;
+                DECLARE doc JSON;
+                DECLARE source_uuid VARCHAR(36) DEFAULT NULL;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE version_value BIGINT UNSIGNED;
                 IF NOT COALESCE(BINARY p_action IN (BINARY 'submit',BINARY 'reject'),0) THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collection approval requires atomic receipt';
                 END IF;
-                CALL financial_apply_collection_evidence(p_period,p_day,p_family,p_action,p_actor,p_id,p_uuid,
-                    p_subscriber,p_invoice,p_session,p_meter,p_minor,p_method,p_source_day,p_reference,p_reason,
-                    p_notes,p_payment,p_settlement,p_evidence_reference,p_bank_reference,p_evidence,p_recorded,p_updated);
+                SAVEPOINT water_collection_authority;
+                ROLLBACK TO SAVEPOINT water_collection_authority;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_collection_authority;
+                        RELEASE SAVEPOINT water_collection_authority;
+                        RESIGNAL;
+                    END;
+                    IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collection evidence independent permit required';
+                    END IF;
+                    SET ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                    SET payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                    IF NOT COALESCE(REGEXP_LIKE(ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(payload),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collection evidence independent permit required';
+                    END IF;
+                    SET doc=CAST(payload AS JSON);
+                    SET p_evidence=IF(JSON_TYPE(JSON_EXTRACT(doc,'$.evidence'))='NULL',NULL,JSON_UNQUOTE(JSON_EXTRACT(doc,'$.evidence')));
+                    SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                    SELECT version INTO version_value FROM financial_periods WHERE id=p_period FOR UPDATE;
+                    IF BINARY p_action=BINARY 'reject' THEN
+                        IF BINARY p_family=BINARY 'claim' THEN
+                            SELECT sync_uuid INTO source_uuid FROM noncash_collection_claims WHERE id=p_id AND status='pending' FOR UPDATE;
+                        ELSE
+                            SELECT sync_uuid INTO source_uuid FROM late_receipt_reviews WHERE id=p_id AND status='pending' FOR UPDATE;
+                        END IF;
+                    END IF;
+                    IF NOT COALESCE(JSON_LENGTH(doc)=14 AND JSON_CONTAINS(doc,JSON_OBJECT(
+                        'operation',CONCAT('collection_',p_family,'_',p_action),'scope','water','currency','YER',
+                        'actor_id',p_actor,'target_id',p_id,'family',p_family,'action',p_action,
+                        'effective_on',CAST(p_day AS CHAR),'period_id',p_period,'fence_epoch',epoch_value,
+                        'period_version',version_value,'evidence',p_evidence,'source_uuid',source_uuid))
+                        AND BINARY CAST(JSON_EXTRACT(doc,'$.arguments') AS CHAR)=BINARY CAST(JSON_ARRAY(
+                            p_uuid,p_subscriber,p_invoice,p_session,p_meter,p_minor,p_method,CAST(p_source_day AS CHAR),
+                            p_reference,p_reason,p_notes,p_payment,p_settlement,p_evidence_reference,p_bank_reference) AS CHAR)
+                        AND (BINARY p_action=BINARY 'submit' OR source_uuid IS NOT NULL)
+                        AND DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR))=p_day
+                        AND DATE(DATE_ADD(p_updated,INTERVAL 3 HOUR))=p_day,0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collection evidence permit mismatch';
+                    END IF;
+                    CALL financial_consume_operation_permit(ticket,CONCAT('collection_',p_family,'_',p_action),p_actor,p_period,SHA2(payload,256));
+                    CALL financial_apply_collection_evidence(p_period,p_day,p_family,p_action,p_actor,p_id,p_uuid,
+                        p_subscriber,p_invoice,p_session,p_meter,p_minor,p_method,p_source_day,p_reference,p_reason,
+                        p_notes,p_payment,p_settlement,p_evidence_reference,p_bank_reference,p_evidence,p_recorded,p_updated);
+                    RELEASE SAVEPOINT water_collection_authority;
+                END;
             END
             SQL);
     }
 
-    public function submit(string $family, array $record): int
+    public static function authority(string $family,string $action,int $actor,?int $id,array $record,
+        ?string $permit,?int $verifier): string
+    {
+        $context=FinancialWriteGate::currentContext();
+        $late=$family==='late';
+        $evidence=null;
+        $sourceUuid=null;
+        if ($action==='submit') {
+            $minor=$late ? \App\Support\CashCustodyAmounts::input($record['amount'],'amount',\App\Support\DecimalDomain::D12,1) : (int)$record['amount_minor'];
+            $args=[$record['sync_uuid'],(int)$record['subscriber_id'],$record['invoice_id'],$record['cash_session_id']??null,
+                $record['submitted_meter_id']??null,$minor,$record['payment_method'],$record[$late?'payment_date':'instrument_on'],
+                $record[$late?'reference_number':'instrument_reference'],$record['reason']??null,$record['notes'],null,null,null,null];
+        } else {
+            $table=$late?'late_receipt_reviews':'noncash_collection_claims';
+            $sourceUuid=DB::table($table)->where('id',$id)->where('status','pending')->lockForUpdate()->sole()->sync_uuid;
+            $args=array_fill(0,15,null);
+            $evidence=$record[$late?'evidence':'decision_evidence'];
+        }
+        $operation='collection_'.$family.'_'.$action;
+        $payload=CashRefundPermitIssuer::payload(['operation'=>$operation,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>$actor,'target_id'=>$id,'family'=>$family,'action'=>$action,'effective_on'=>$context['effective_on'],
+            'period_id'=>$context['period_id'],'fence_epoch'=>$context['epoch'],'period_version'=>$context['version'],
+            'evidence'=>$evidence,'source_uuid'=>$sourceUuid,'arguments'=>$args]);
+        if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,$actor,$context['period_id'],$payload,$operation);
+        if (!is_string($permit) || !preg_match('/\A[0-9a-f]{64}\z/',$permit)) throw new \DomainException('collection_evidence_independent_permit_required');
+        return json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
+    }
+
+    public function submit(string $family, array $record,string $authority): int
     {
         $late = $family === 'late';
         $minor = $late ? \App\Support\CashCustodyAmounts::input($record['amount'], 'amount', \App\Support\DecimalDomain::D12, 1) : (int) $record['amount_minor'];
@@ -413,7 +490,7 @@ final class FinancialCollectionEvidenceRoutine
             session: $record['cash_session_id'] ?? null, meter: $record['submitted_meter_id'] ?? null, minor: $minor,
             method: $record['payment_method'], sourceDay: $record[$late ? 'payment_date' : 'instrument_on'],
             reference: $record[$late ? 'reference_number' : 'instrument_reference'], reason: $record['reason'] ?? null,
-            notes: $record['notes'], recorded: (string) $record['created_at'], updated: (string) $record['updated_at']);
+            notes: $record['notes'], evidence:$authority, recorded: (string) $record['created_at'], updated: (string) $record['updated_at']);
         $this->verify($family,$id,$record);
         return $id;
     }
@@ -424,12 +501,12 @@ final class FinancialCollectionEvidenceRoutine
         $this->call('late','prove',$actor,id: $id,recorded: $now,updated: $now);
     }
 
-    public function decide(string $family, int $id, array $record): void
+    public function decide(string $family, int $id, array $record,?string $authority=null): void
     {
         $this->call($family,$record['status'] === 'rejected' ? 'reject' : 'approve',(int) $record['decided_by'],
             id: $id, payment: $record['payment_id'] ?? null, settlement: $record['settlement_method'] ?? null,
             evidenceReference: $record['evidence_reference'] ?? null, bankReference: $record['bank_clearance_reference'] ?? null,
-            evidence: $record[$family === 'late' ? 'evidence' : 'decision_evidence'],
+            evidence: $authority ?? $record[$family === 'late' ? 'evidence' : 'decision_evidence'],
             recorded: (string) $record['decided_at'], updated: (string) $record['updated_at']);
         $this->verify($family,$id,$record);
     }
@@ -449,6 +526,9 @@ final class FinancialCollectionEvidenceRoutine
             $row=$stmt->fetch(\PDO::FETCH_ASSOC);
             if (! $row || (int) $row['id'] <= 0) throw new \DomainException('collection_evidence_result_missing');
             return (int) $row['id'];
+        } catch (\PDOException $error) {
+            if (in_array($action,['submit','reject'],true)) throw new \DomainException('collection_evidence_permit_rejected',0,$error);
+            throw $error;
         } finally {
             $stmt->closeCursor();
         }

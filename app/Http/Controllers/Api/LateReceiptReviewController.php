@@ -26,6 +26,7 @@ final class LateReceiptReviewController extends ApiController
             'reference_number' => ['nullable', 'string', 'max:255'],
             'reason' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string', 'max:2000'],
+            'evidence_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return response()->json(['review' => $service->submit($request->user(), $data)]);
     }
@@ -76,6 +77,7 @@ final class LateReceiptReviewController extends ApiController
         abort_unless($service->canDecide($request->user()), 403);
         $data = $request->validate([
             'approve' => ['required', 'boolean'],
+            'evidence_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'evidence_reference' => ['required_if:approve,true', 'nullable', 'string', 'min:3', 'max:150'],
             'settlement_method' => ['required_if:approve,true', 'nullable', 'in:separate_handover,verified_non_cash,already_counted'],

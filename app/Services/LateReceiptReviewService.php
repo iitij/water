@@ -32,6 +32,19 @@ final class LateReceiptReviewService
 
     public function submit(User $collector, array $data): array
     {
+        return $this->submitProcess($collector,$data,null);
+    }
+
+    public function prepareSubmit(User $collector,array $data): string
+    {
+        CompletedCashRefundRequest::authenticated($collector);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->submitProcess($collector,$data,$connection)['permit'];
+    }
+
+    private function submitProcess(User $collector,array $data,?int $verifier): array
+    {
+        $permit=$data['evidence_permit']??null;
         $amount = Cash::input($data['amount'], 'amount', DecimalDomain::D12, 1);
         if (! Str::isUuid($data['sync_uuid'])) {
             throw ValidationException::withMessages(['amount' => 'مبلغ السند أو معرّف المزامنة غير صالح.']);
@@ -54,11 +67,12 @@ final class LateReceiptReviewService
             abort_unless($current->hasAnyRole(['super_admin', 'admin', 'collector'])
                 || $current->can('Create:Payment') || $current->can('create_payment')
                 || ($current->roles->isEmpty() && in_array($current->role, ['super_admin', 'admin', 'collector'], true)), 403);
-        }, function (User $collector) use ($claim): array {
+        }, function (User $collector) use ($claim,$permit,$verifier): array {
             $this->lockIssuance();
             Subscriber::query()->lockForUpdate()->findOrFail($claim['subscriber_id']);
             $existing = DB::table('late_receipt_reviews')->where('sync_uuid', $claim['sync_uuid'])->lockForUpdate()->first();
             if ($existing) {
+                if ($verifier!==null) throw new \DomainException('collection_evidence_permit_source');
                 foreach ($claim as $field => $value) {
                     abort_unless($field === 'amount' ? $this->receiptMinor($existing->$field) === MoneyBoundary::numericInput($value, DecimalDomain::D12, false, 1)
                         : (string) $existing->$field === (string) $value, 409, 'معرّف المزامنة مرتبط بمراجعة مختلفة.');
@@ -78,8 +92,13 @@ final class LateReceiptReviewService
             }
             // Submitted meter is provenance only; never move money to a different subscriber.
             $document = $claim + ['status' => 'pending', 'created_at' => now(), 'updated_at' => now()];
+            $authority=null;
+            if ($verifier!==null || FinancialCollectionEvidenceRoutine::enabled()) {
+                $authority=FinancialCollectionEvidenceRoutine::authority('late','submit',(int)$collector->id,null,$document,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+            }
             $id = FinancialCollectionEvidenceRoutine::enabled()
-                ? app(FinancialCollectionEvidenceRoutine::class)->submit('late', $document)
+                ? app(FinancialCollectionEvidenceRoutine::class)->submit('late', $document,$authority)
                 : DB::table('late_receipt_reviews')->insertGetId($document);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 $this->requiredAudit('late_receipt.submitted', [
@@ -154,8 +173,16 @@ final class LateReceiptReviewService
         return $this->decideInternal($id, $actor, $data, false, $gatedWriter);
     }
 
-    private function decideInternal(int $id, User $actor, array $data, bool $verifiedCashDestination, GatedCollectionWriter|GatedCountedCashWriter|null $gatedWriter = null): array
+    public function prepareRejection(User $actor,int $id,string $evidence): string
     {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->decideInternal($id,$actor,['approve'=>false,'evidence'=>$evidence],false,null,$connection)['permit'];
+    }
+
+    private function decideInternal(int $id, User $actor, array $data, bool $verifiedCashDestination, GatedCollectionWriter|GatedCountedCashWriter|null $gatedWriter = null,?int $verifier=null): array
+    {
+        $permit=$data['evidence_permit']??null;
         abort_unless($this->canDecide($actor), 403);
         $candidate = DB::table('late_receipt_reviews')->find($id);
         abort_unless($candidate, 404);
@@ -167,7 +194,7 @@ final class LateReceiptReviewService
             || ($approve && (mb_strlen($reference) < 3 || mb_strlen($reference) > 150))) {
             throw ValidationException::withMessages(['evidence' => 'يلزم دليل مستقل ومرجع تسوية صالح.']);
         }
-        $work = function (User $actor) use ($id, $candidate, $evidence, $approve, $reference, $method, $verifiedCashDestination, $gatedWriter): array {
+        $work = function (User $actor) use ($id, $candidate, $evidence, $approve, $reference, $method, $verifiedCashDestination, $gatedWriter,$permit,$verifier): array {
             if ($approve && $candidate->payment_method === 'cash' && $gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                 throw new \DomainException('gated_late_cash_writer_required');
             }
@@ -182,6 +209,7 @@ final class LateReceiptReviewService
             }
             $status = $approve ? 'approved' : 'rejected';
             if ($review->status !== 'pending') {
+                if ($verifier!==null) throw new \DomainException('collection_evidence_permit_source');
                 abort_unless($review->status === $status && (int) $review->decided_by === (int) $actor->id
                     && $review->evidence === $evidence && $review->evidence_reference === $reference
                     && $review->settlement_method === $method && $review->bank_clearance_reference === null, 409, 'سبق البت في المطالبة.');
@@ -226,6 +254,11 @@ final class LateReceiptReviewService
             $decision = ['status' => $status, 'payment_id' => $paymentId, 'decided_by' => $actor->id,
                 'decided_at' => now(), 'settlement_method' => $method,
                 'evidence_reference' => $reference, 'evidence' => $evidence, 'updated_at' => now()];
+            $authority=null;
+            if (!$approve && ($verifier!==null || FinancialCollectionEvidenceRoutine::enabled())) {
+                $authority=FinancialCollectionEvidenceRoutine::authority('late','reject',(int)$actor->id,$id,$decision,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+            }
             if ($approve && (($method === 'already_counted' && $gatedWriter instanceof GatedCountedCashWriter)
                 || ($method === 'separate_handover' && $gatedWriter instanceof GatedCollectionWriter))
                 && FinancialWriteGate::hasBoundWriter()) {
@@ -236,7 +269,7 @@ final class LateReceiptReviewService
                     || $stored->bank_clearance_reference !== null) {
                     throw new \DomainException('counted_atomic_decision_mismatch');
                 }
-            } elseif (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
+            } elseif (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision,$authority);
             else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 $this->requiredAudit('late_receipt.'.$status, [
