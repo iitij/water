@@ -52,7 +52,7 @@ final class ProspectiveReadingAutoInvoice
     public function capture(Reading $reading, User $actor, ?string $notes): void
     {
         if (! app(ProspectiveInvoiceEntry::class)->enabled()) return;
-        if (DB::transactionLevel() === 0 || (int) $reading->created_by !== (int) $actor->id || $this->intent((int) $reading->id, true)) {
+        if (DB::transactionLevel() === 0 || (int) $reading->created_by !== (int) $actor->id || (!FinancialCashControlRoutine::enabled() && $this->intent((int) $reading->id, true))) {
             throw new DomainException('gated_auto_invoice_intent_conflict');
         }
         $configured = $this->configured();

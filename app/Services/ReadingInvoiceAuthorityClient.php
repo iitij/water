@@ -17,6 +17,16 @@ final class ReadingInvoiceAuthorityClient
 {
     public function permit(Reading $reading, User $actor, string $uuid): string
     {
+        return $this->requestPermit($actor,['reading_id'=>(int)$reading->id],'operation_uuid',$uuid);
+    }
+
+    public function observation(User $actor,array $document): string
+    {
+        return $this->requestPermit($actor,['observation'=>$document],'sync_uuid',$document['sync_uuid']);
+    }
+
+    private function requestPermit(User $actor,array $body,string $identityKey,string $uuid): string
+    {
         if (DB::transactionLevel()!==0 || config('database.financial_http_write_worker')!==true
             || config('database.financial_refund_verifier_worker')===true) {
             throw new DomainException('invoice_authority_runtime_context');
@@ -37,9 +47,9 @@ final class ReadingInvoiceAuthorityClient
             $client=Http::acceptJson()->asJson()->withToken($bearer)->withoutRedirecting()->connectTimeout(3)->timeout(10);
             $device=$request->header('X-Device-Id');
             if (is_string($device) && $device!=='') $client=$client->withHeaders(['X-Device-Id'=>$device]);
-            $response=$client->post($url,['reading_id'=>(int) $reading->id]);
+            $response=$client->post($url,$body);
             $ticket=$response->json('permit');
-            if ($response->status()!==200 || $response->json('operation_uuid')!==$uuid
+            if ($response->status()!==200 || $response->json($identityKey)!==$uuid
                 || ! is_string($ticket) || ! preg_match('/\A[0-9a-f]{64}\z/',$ticket)) {
                 throw new DomainException('invoice_authority_response_invalid');
             }

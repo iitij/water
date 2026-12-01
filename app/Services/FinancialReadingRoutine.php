@@ -40,7 +40,8 @@ final class FinancialReadingRoutine
         $record = <<<'SQL'
             (IN p_meter BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED, IN p_date DATE, IN p_observed DATE,
              IN p_current BIGINT, IN p_start DATE, IN p_end DATE, IN p_submitted_start DATE,
-             IN p_submitted_end DATE, IN p_uuid CHAR(36), IN p_recorded DATETIME, IN p_notes TEXT)
+             IN p_submitted_end DATE, IN p_uuid CHAR(36), IN p_recorded DATETIME, IN p_notes TEXT,
+             IN p_image VARCHAR(255), IN p_permit CHAR(64), IN p_payload LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE scope_value VARCHAR(64) DEFAULT NULL;
                 DECLARE subscriber_value BIGINT UNSIGNED DEFAULT NULL;
@@ -49,6 +50,11 @@ final class FinancialReadingRoutine
                 DECLARE anchor_value DATE;
                 DECLARE last_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE observed_id BIGINT UNSIGNED;
+                DECLARE permit_doc JSON;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE version_value BIGINT UNSIGNED;
+                DECLARE day_value DATE;
                 SAVEPOINT water_observation;
                 ROLLBACK TO SAVEPOINT water_observation;
                 BEGIN
@@ -64,9 +70,16 @@ final class FinancialReadingRoutine
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation request invalid';
                     END IF;
-                    SELECT scope_key INTO scope_value FROM financial_scopes WHERE scope_key = 'water'
+                    SELECT scope_key,fence_epoch INTO scope_value,epoch_value FROM financial_scopes WHERE scope_key = 'water'
                         AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
                         AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
+                    SET day_value=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR));
+                    SELECT id,version INTO period_value,version_value FROM financial_periods WHERE scope_key='water'
+                        AND state='OPEN' AND start_on<=day_value AND next_on>day_value FOR UPDATE;
+                    IF NOT COALESCE(period_value>0 AND REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c') AND JSON_VALID(p_payload),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Observation independent permit required';
+                    END IF;
+                    SET permit_doc=CAST(p_payload AS JSON);
                     SELECT m.subscriber_id, m.initial_reading, DATE(COALESCE(m.installed_at, s.subscription_start_date))
                         INTO subscriber_value, initial_value, anchor_value FROM meters m JOIN subscribers s ON s.id = m.subscriber_id
                         WHERE m.id = p_meter AND m.removed_at IS NULL AND m.deleted_at IS NULL AND s.deleted_at IS NULL FOR UPDATE;
@@ -88,12 +101,24 @@ final class FinancialReadingRoutine
                             AND period_basis = 'observation' AND period_start < p_end AND period_end > p_start FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Observation chain invalid';
                     END IF;
+                    IF NOT COALESCE(JSON_LENGTH(permit_doc)=9 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                        'operation','reading_observation','scope','water','currency','YER','actor_id',p_actor,
+                        'period_id',period_value,'period_version',version_value,'fence_epoch',epoch_value,
+                        'effective_on',CAST(day_value AS CHAR)))
+                        AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.arguments') AS CHAR)=BINARY CAST(JSON_ARRAY(
+                            p_meter,subscriber_value,CAST(previous_value*100 AS SIGNED),p_current,
+                            CAST(p_date AS CHAR),CAST(p_observed AS CHAR),CAST(p_start AS CHAR),CAST(p_end AS CHAR),
+                            CAST(p_submitted_start AS CHAR),CAST(p_submitted_end AS CHAR),p_uuid,p_notes,p_image) AS CHAR)
+                        AND (p_image IS NULL OR REGEXP_LIKE(p_image,CONCAT('^readings/',p_uuid,'-[0-9a-f]{64}[.](jpg|png|webp|gif|bmp)$'),'c')),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Observation independent permit mismatch';
+                    END IF;
+                    CALL financial_consume_operation_permit(p_permit,'reading_observation',p_actor,period_value,SHA2(p_payload,256));
                     INSERT INTO readings (meter_id, created_by, reading_date, actual_reading_date, previous_reading,
                         current_reading, consumption_units, period_start, period_end, period_basis,
-                        submitted_period_start, submitted_period_end, sync_uuid, is_invoiced, created_at, updated_at)
+                        submitted_period_start, submitted_period_end, sync_uuid, is_invoiced, image_path, created_at, updated_at)
                     VALUES (p_meter, p_actor, p_date, p_observed, previous_value, p_current / 100.00,
                         p_current / 100.00 - previous_value, p_start, p_end, 'observation',
-                        p_submitted_start, p_submitted_end, p_uuid, 0, p_recorded, p_recorded);
+                        p_submitted_start, p_submitted_end, p_uuid, 0, p_image, p_recorded, p_recorded);
                     SET observed_id = LAST_INSERT_ID();
                     -- The observation and its automatic-issuance intent must
                     -- succeed or roll back together, including raw SQL calls.
@@ -322,7 +347,7 @@ final class FinancialReadingRoutine
         }
     }
 
-    public function record(array $data, User $actor,?string $notes=null): Reading
+    public function record(array $data, User $actor,?string $notes=null,?string $image=null,?string $permit=null): Reading
     {
         if (DB::transactionLevel() < 1 || config('database.financial_http_write_worker') !== true
             || (int) request()->user()?->id !== (int) $actor->id || $actor->isDisabled()) {
@@ -332,11 +357,16 @@ final class FinancialReadingRoutine
         abort_unless(! $actor->isDisabled() && ($actor->hasRole('super_admin') || $actor->can('Create:Reading')), 403);
         $current = ReadingQuantity::validated($data['current_reading'], 'current_reading');
         $previous = ReadingQuantity::validated($data['previous_reading'], 'previous_reading');
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::RECORD.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        if (!is_string($permit) || !preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('observation_independent_permit_required');
+        }
+        $document=app(ReadingObservationPermitIssuer::class)->locked($actor,$data+['notes'=>$notes,'image_path'=>$image]);
+        $payload=CashRefundPermitIssuer::payload($document);
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::RECORD.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         try {
             $statement->execute([$data['meter_id'], $actor->id, $data['reading_date'], $data['actual_reading_date'],
                 $current, $data['period_start'], $data['period_end'], $data['submitted_period_start'],
-                $data['submitted_period_end'], $data['sync_uuid'], now()->utc()->format('Y-m-d H:i:s'),$notes]);
+                $data['submitted_period_end'], $data['sync_uuid'], now()->utc()->format('Y-m-d H:i:s'),$notes,$image,$permit,$payload]);
             $id=null;
             do {
                 if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
@@ -346,13 +376,15 @@ final class FinancialReadingRoutine
                 }
             } while ($statement->nextRowset());
             if ($id===null || $id<=0) throw new \DomainException('observation_result_missing');
+        } catch (\PDOException $error) {
+            throw new \DomainException('observation_permit_rejected',0,$error);
         } finally {
             $statement->closeCursor();
         }
         $actual = Reading::query()->findOrFail($id);
         if ((int) $actual->created_by !== (int) $actor->id || (int) $actual->meter_id !== (int) $data['meter_id']
             || $actual->sync_uuid !== $data['sync_uuid'] || $actual->is_invoiced || $actual->invoice_id !== null
-            || $actual->period_basis !== 'observation'
+            || $actual->image_path!==$image || $actual->period_basis !== 'observation'
             || ReadingQuantity::hundredths($actual->previous_reading) !== $previous
             || ReadingQuantity::hundredths($actual->current_reading) !== $current
             || ReadingQuantity::hundredths($actual->consumption_units) !== $current - $previous) {
@@ -384,12 +416,7 @@ final class FinancialReadingRoutine
             || (int) request()->user()?->id !== (int) $actor->id) {
             throw new \DomainException('observation_actor_invalid');
         }
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::IMAGE.'(?, ?, ?, ?)');
-        try {
-            $statement->execute([$reading->id, $actor->id, $path, now()->utc()->format('Y-m-d H:i:s')]);
-        } finally {
-            $statement->closeCursor();
-        }
+        // The image identity is fixed by the signed parent; no repair write.
         $reading->refresh();
         if ($reading->image_path !== $path) throw new \DomainException('observation_image_mismatch');
     }

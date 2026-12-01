@@ -4163,6 +4163,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $authorityUrl='https://authority.water.test/api/financial-authority/reading-invoice';
                 $priorAuthorityUrl=config('financial_candidate.reading_invoice_authority_url');
                 $authorityReply=null;
+                $png=base64_decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=',true);
+                $imagePath='readings/'.$reading['sync_uuid'].'-'.hash('sha256',$png).'.png';
+                $reading['image_base64']=base64_encode($png);
+                $observationInput=['meter_id'=>(int)$autoMeter->id,'reading_date'=>$reading['reading_date'],
+                    'actual_reading_date'=>$reading['actual_reading_date'],'current_reading'=>'2.00',
+                    'sync_uuid'=>$reading['sync_uuid'],'image_path'=>$imagePath];
+                $observationPermit=$issueIndependentPermit($actor,fn($principal)=>app(\App\Services\ReadingObservationPermitIssuer::class)->prepare($principal,$observationInput));
                 config(['financial_candidate.reading_invoice_authority_url'=>$authorityUrl]);
                 \Illuminate\Support\Facades\Http::fake([$authorityUrl=>function ($outbound) use (&$authorityReply,$requestHeaders) {
                     $this->assertTrue($outbound->hasHeader('Authorization',$requestHeaders['Authorization']));
@@ -4170,10 +4177,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         : \Illuminate\Support\Facades\Http::response($authorityReply,200);
                 }]);
                 try {
-                    $created=$this->postJson('/api/readings',$reading,$requestHeaders)->assertCreated()
+                    $this->postJson('/api/readings',$reading,$requestHeaders)->assertStatus(409);
+                    $this->postJson('/api/readings',array_replace($reading,['current_reading'=>'3.00','observation_permit'=>$observationPermit]),$requestHeaders)->assertStatus(409);
+                    $this->postJson('/api/readings',array_replace($reading,['image_base64'=>null,'observation_permit'=>$observationPermit]),$requestHeaders)->assertStatus(409);
+                    $this->assertDatabaseMissing('readings',['meter_id'=>$autoMeter->id]);
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$observationPermit),'consumed_at'=>null]);
+                    $created=$this->postJson('/api/readings',$reading+['observation_permit'=>$observationPermit],$requestHeaders)->assertCreated()
                         ->assertJsonPath('invoice_issued',false)->assertJsonPath('invoice_error','invoice_authority_request_rejected');
                     $readingId=$created->json('reading.id');
                     $this->assertNotNull($readingId);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$observationPermit))->sole()->consumed_at);
+                    $this->assertDatabaseHas('readings',['id'=>$readingId,'image_path'=>$imagePath]);
+                    $this->assertSame($png,\Illuminate\Support\Facades\Storage::disk('public')->get($imagePath));
                     $this->assertDatabaseMissing('invoices',['subscriber_id'=>$autoSubscriber->id]);
                     $this->assertDatabaseHas('readings',['id'=>$readingId,'invoice_id'=>null,'is_invoiced'=>false]);
                     $endpoint='/api/financial-authority/reading-invoice';
@@ -4218,8 +4233,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $observationBefore = DB::table('readings')->where('id', $readingId)->sole();
                 $intentBefore=DB::table('audit_events')->where('event','financial.reading_auto_invoice_intent')->orderBy('id')->get()->all();
                 foreach ([false,true] as $transactional) {
-                    $call=fn()=>DB::statement('CALL financial_capture_observation_intent(?,?,?,?)',
-                        [$readingId,$actor->id,null,now()->utc()->format('Y-m-d H:i:s')]);
+                    $calls=[
+                        fn()=>DB::statement('CALL financial_capture_observation_intent(?,?,?,?)',[$readingId,$actor->id,null,now()->utc()->format('Y-m-d H:i:s')]),
+                        fn()=>DB::statement('CALL financial_attach_observation_image(?,?,?,?)',[$readingId,$actor->id,$imagePath,now()->utc()->format('Y-m-d H:i:s')]),
+                    ];
+                    foreach ($calls as $call) {
                     try {
                         if ($transactional) DB::transaction($call);
                         else $call();
@@ -4229,6 +4247,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                     $this->assertEquals($intentBefore,DB::table('audit_events')->where('event','financial.reading_auto_invoice_intent')->orderBy('id')->get()->all());
                     $this->assertEquals($observationBefore,DB::table('readings')->where('id',$readingId)->sole());
+                    }
                 }
                 try {
                     DB::table('readings')->where('id', $readingId)->update(['current_reading' => '3.00']);

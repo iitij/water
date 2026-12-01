@@ -78,6 +78,12 @@ final class FinancialOperationPermit
             IF NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
                 WHERE m.model_id = p_actor AND BINARY m.model_type = BINARY CONVERT(UNHEX('".strtoupper(bin2hex(\App\Models\User::class))."') USING utf8mb4)
                 AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE)
+                AND NOT (BINARY p_operation = BINARY 'reading_observation' AND EXISTS (SELECT 1 FROM permissions q WHERE BINARY q.guard_name=BINARY 'web'
+                    AND BINARY q.name=BINARY 'Create:Reading'
+                    AND (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id=q.id AND m.model_id=p_actor
+                        AND HEX(m.model_type)='".strtoupper(bin2hex(\App\Models\User::class))."')
+                    OR EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id=m.role_id
+                        WHERE rp.permission_id=q.id AND m.model_id=p_actor AND HEX(m.model_type)='".strtoupper(bin2hex(\App\Models\User::class))."')) FOR UPDATE))
                 AND NOT (BINARY p_operation = BINARY 'invoice_issue' AND EXISTS (SELECT 1 FROM permissions q WHERE BINARY q.guard_name=BINARY 'web'
                     AND BINARY q.name=BINARY 'Create:Invoice'
                     AND (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id=q.id AND m.model_id=p_actor
@@ -131,7 +137,7 @@ final class FinancialOperationPermit
             ROLLBACK TO SAVEPOINT water_operation_permit;
             RELEASE SAVEPOINT water_operation_permit;";
         $bankKinds = "BINARY p_operation IN (BINARY 'bank_statement_import', BINARY 'bank_statement_match', BINARY 'bank_fee_record')";
-        $sourceKind = "BINARY p_operation IN (BINARY 'refund_source_attestation', BINARY 'refund_batch_approval', BINARY 'held_release_activation', BINARY 'collection_settlement', BINARY 'cash_receipt', BINARY 'receipt_void', BINARY 'invoice_cancel', BINARY 'invoice_issue', BINARY 'receipt_transfer', BINARY 'bank_refund', BINARY 'cash_refund', BINARY 'treasury_dispatch', BINARY 'treasury_receive', BINARY 'treasury_opening', BINARY 'collector_funding', BINARY 'cash_handover', BINARY 'cash_adjustment', BINARY 'held_assign', BINARY 'held_authorize', BINARY 'held_cancel', BINARY 'held_payout', BINARY 'held_credit', BINARY 'custody_shortage_recovery', BINARY 'shortage_propose_recover', BINARY 'shortage_propose_loss', BINARY 'shortage_approve_loss', BINARY 'cash_count', BINARY 'cash_review', BINARY 'cash_session_decision', BINARY 'cash_session_open', BINARY 'cash_session_close', BINARY 'receipt_void_request', BINARY 'receipt_void_reject', BINARY 'collection_claim_submit', BINARY 'collection_claim_reject', BINARY 'collection_late_submit', BINARY 'collection_late_reject')";
+        $sourceKind = "BINARY p_operation IN (BINARY 'refund_source_attestation', BINARY 'refund_batch_approval', BINARY 'held_release_activation', BINARY 'collection_settlement', BINARY 'cash_receipt', BINARY 'receipt_void', BINARY 'invoice_cancel', BINARY 'invoice_issue', BINARY 'receipt_transfer', BINARY 'bank_refund', BINARY 'cash_refund', BINARY 'treasury_dispatch', BINARY 'treasury_receive', BINARY 'treasury_opening', BINARY 'collector_funding', BINARY 'cash_handover', BINARY 'cash_adjustment', BINARY 'held_assign', BINARY 'held_authorize', BINARY 'held_cancel', BINARY 'held_payout', BINARY 'held_credit', BINARY 'custody_shortage_recovery', BINARY 'shortage_propose_recover', BINARY 'shortage_propose_loss', BINARY 'shortage_approve_loss', BINARY 'cash_count', BINARY 'cash_review', BINARY 'cash_session_decision', BINARY 'cash_session_open', BINARY 'cash_session_close', BINARY 'receipt_void_request', BINARY 'receipt_void_reject', BINARY 'collection_claim_submit', BINARY 'collection_claim_reject', BINARY 'collection_late_submit', BINARY 'collection_late_reject', BINARY 'reading_observation')";
         $sourceCommon = str_replace($bankKinds, $sourceKind, $common);
         $consumeCommon = str_replace($bankKinds, "({$bankKinds} OR {$sourceKind})", $common);
         DB::unprepared('CREATE PROCEDURE '.self::ISSUE_REFUND_SOURCE.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN

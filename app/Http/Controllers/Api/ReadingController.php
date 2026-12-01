@@ -148,6 +148,8 @@ class ReadingController extends ApiController
             throw $exception;
         } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $exception) {
             throw $exception;
+        } catch (\DomainException $exception) {
+            return response()->json(['message'=>'تعذر اعتماد دليل القراءة.','code'=>$exception->getMessage()],409);
         } catch (\Throwable $exception) {
             Log::error('Mobile reading creation failed', ['exception' => $exception]);
 
@@ -312,6 +314,7 @@ class ReadingController extends ApiController
             'readings.*.image_base64' => ['nullable', 'string'],
             'readings.*.image_filename' => ['nullable', 'string', 'max:255'],
             'readings.*.notes' => ['nullable', 'string'],
+            'readings.*.observation_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
 
         $results = [];
@@ -375,6 +378,7 @@ class ReadingController extends ApiController
             'image_base64' => ['nullable', 'string'],
             'image_filename' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string'],
+            'observation_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ];
     }
 
@@ -429,11 +433,38 @@ class ReadingController extends ApiController
             return $this->finishProtectedReplay($replay, $data, $request);
         }
 
+        $bound=is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity')!=='';
+        $imageBytes=null;
+        $signedImage=null;
+        $permit=$data['observation_permit']??null;
+        if ($bound) {
+            $date=fn($value)=>Carbon::parse($value)->toDateString();
+            $data['reading_date']=$date($data['reading_date']);
+            $data['actual_reading_date']=$date($data['actual_reading_date']??$data['reading_date']);
+            foreach (['period_start','period_end'] as $key) if (isset($data[$key])) $data[$key]=$date($data[$key]);
+            $file=$batchIndex===null?$request->file('image'):$request->file("readings.$batchIndex.image");
+            if ($file) $imageBytes=$file->get();
+            elseif (!empty($data['image_base64'])) $imageBytes=base64_decode($data['image_base64'],true);
+            if ($imageBytes!==null) {
+                $format=is_string($imageBytes) && strlen($imageBytes)<=5*1024*1024 ? @getimagesizefromstring($imageBytes) : false;
+                $ext=$format ? (['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp','image/gif'=>'gif','image/bmp'=>'bmp'][$format['mime']]??null) : null;
+                if ($ext===null) throw ValidationException::withMessages(['image'=>'صورة القراءة غير صالحة.']);
+                $signedImage='readings/'.$data['sync_uuid'].'-'.hash('sha256',$imageBytes).'.'.$ext;
+            }
+            $authorityInput=['meter_id'=>(int)$data['meter_id'],'reading_date'=>$data['reading_date'],
+                'actual_reading_date'=>$data['actual_reading_date'],'current_reading'=>(string)$data['current_reading'],
+                'submitted_period_start'=>$data['period_start']??null,'submitted_period_end'=>$data['period_end']??null,
+                'sync_uuid'=>$data['sync_uuid'],'notes'=>$data['notes']??null,'image_path'=>$signedImage];
+            // The isolated HTTPS authority runs before acquiring database
+            // locks, so neither worker can wait for its own scope lock.
+            $permit??=app(\App\Services\ReadingInvoiceAuthorityClient::class)->observation($request->user(),$authorityInput);
+        }
+
         // Replacement also locks the physical meter row. Keep validation,
         // period calculation and insertion inside that SAME row lock so a
         // reading cannot slip between the preflight guard and meter deletion.
         try {
-            $reading = DB::transaction(function () use ($meter, $data, $request, $batchIndex) {
+            $reading = DB::transaction(function () use ($meter, $data, $request, $batchIndex,$bound,$imageBytes,$signedImage,$permit) {
                 app(\App\Services\ReadingObservationFence::class)->lock();
                 \App\Models\Subscriber::query()->lockForUpdate()->findOrFail($meter->subscriber_id);
                 $locked = Meter::query()->lockForUpdate()->findOrFail($meter->id);
@@ -484,12 +515,18 @@ class ReadingController extends ApiController
                     'submitted_period_end' => $data['period_end'] ?? null,
                     'sync_uuid' => $data['sync_uuid'] ?? null,
                 ];
-                $created = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
-                    ? app(\App\Services\FinancialReadingRoutine::class)->record($readingData, $request->user(),$data['notes']??null)
+                $created = $bound
+                    ? app(\App\Services\FinancialReadingRoutine::class)->record($readingData, $request->user(),$data['notes']??null,$signedImage,$permit)
                     : Reading::create($readingData);
 
                 app(ProspectiveReadingAutoInvoice::class)->capture($created, $request->user(), $data['notes'] ?? null);
 
+                if ($bound) {
+                    if ($signedImage!==null && !Storage::disk('public')->put($signedImage,$imageBytes)) {
+                        throw new \DomainException('observation_image_storage_failed');
+                    }
+                    return $created;
+                }
                 // Reserve the unique reading identity before creating a file on disk.
                 $imagePath = null;
                 $imageFile = $batchIndex === null
@@ -509,11 +546,7 @@ class ReadingController extends ApiController
                     }
                 }
                 if ($imagePath !== null) {
-                    if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                        app(\App\Services\FinancialReadingRoutine::class)->image($created, $request->user(), $imagePath);
-                    } else {
-                        $created->update(['image_path' => $imagePath]);
-                    }
+                    $created->update(['image_path' => $imagePath]);
                 }
 
                 return $created;
