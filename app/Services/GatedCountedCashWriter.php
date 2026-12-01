@@ -26,6 +26,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedCountedCashWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $signedAuthorization = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -36,12 +37,12 @@ final class GatedCountedCashWriter
     ) {}
 
     public function allocate(User $actor, int $reviewId, string $effectiveOn,
-        string $reference, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $reference, string $evidence, string $uuid, DateTimeImmutable $now, ?array $authorization = null): array
     {
         $reference = mb_strtoupper(trim($reference));
         $evidence = trim($evidence);
         return $this->gate->withinOpenPeriod('water', $effectiveOn, $now,
-            function (array $context) use ($actor, $reviewId, $reference, $evidence, $uuid, $now): array {
+            function (array $context) use ($actor, $reviewId, $reference, $evidence, $uuid, $now, $authorization): array {
                 app(SubscriberFinancialWriteProtection::class)->requireActive();
                 try {
                     $active = app(CollectionEvidenceAuditProtection::class)->active()
@@ -89,9 +90,21 @@ final class GatedCountedCashWriter
                     $op = $this->registered($this->ledger->leg((int) $entry->id), $invoice->bill_date->toDateString());
                     $this->registry->verifyPeriod('water', (int) $op->period_id);
                 }
+                $signed = null;
+                if (! $replay && FinancialWriteGate::hasBoundWriter()) {
+                    $this->need(is_string($authorization['permit'] ?? null)
+                        && preg_match('/\A[0-9a-f]{64}\z/', $authorization['permit']) === 1
+                        && is_string($authorization['issuer'] ?? null) && is_string($authorization['signature'] ?? null),
+                        'counted_cash_independent_permit_required');
+                    $document = app(CollectionSettlementDocument::class)->locked($actor, 'already_counted',
+                        $reviewId, (int) $session->id, null, $context['effective_on'], $reference, null, $evidence);
+                    $proof = app(CollectionSettlementSignature::class)->verifyCurrent($document,
+                        $authorization['issuer'], $authorization['signature']);
+                    $signed = ['permit' => $authorization['permit'], 'payload' => CollectionSettlementPermitIssuer::payload($proof)];
+                }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
-                $result = $this->mutate($reviewId, $uuid, fn () => $this->reviews->decide($reviewId, $actor, ['approve' => true, 'settlement_method' => 'already_counted',
+                $result = $this->mutate($reviewId, $uuid, $signed, fn () => $this->reviews->decide($reviewId, $actor, ['approve' => true, 'settlement_method' => 'already_counted',
                     'evidence_reference' => $reference, 'evidence' => $evidence], $this));
                 $row = (object) $result;
                 $leg = $this->allocationLeg($row, $session);
@@ -134,14 +147,23 @@ final class GatedCountedCashWriter
             && DB::transactionLevel() > 0;
     }
 
-    private function mutate(int $reviewId, string $uuid, callable $action): array
+    public function signedAuthorization(): ?array
+    {
+        $this->need($this->mutationIdentity !== null && DB::transactionLevel() > 0, 'gated_counted_mutation_scope');
+        FinancialWriteGate::currentContext();
+        return $this->signedAuthorization;
+    }
+
+    private function mutate(int $reviewId, string $uuid, ?array $authorization, callable $action): array
     {
         $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_counted_mutation_scope');
         $this->mutationIdentity = [$reviewId, $uuid];
+        $this->signedAuthorization = $authorization;
         try {
             return $action();
         } finally {
             $this->mutationIdentity = null;
+            $this->signedAuthorization = null;
         }
     }
 
