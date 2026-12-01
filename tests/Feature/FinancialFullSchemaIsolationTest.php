@@ -3726,8 +3726,49 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame('full_review', $reviewActor->getConnectionName());
             $propose = fn () => $terms->propose($reviewActor, $pendingId, '2026-12-10',
                 'QA-PENDING-TRANSFER-DOC', str_repeat('a', 64));
-            $proposal = $propose();
+            // The isolated review endpoint accepts only an exact short-lived signed action.
+            $reviewHttp = function ($principal, string $action, int $id, array $data, bool $alter=false): array {
+                $intent=\App\Services\FinancialReviewEndpoint::intent($action,$id,$data);
+                $pair=sodium_crypto_sign_keypair();
+                $keys=['financial_candidate.admin_action_secret_key','financial_candidate.admin_action_public_key',
+                    'financial_candidate.admin_action_audience','database.financial_admin_bridge_worker',
+                    'database.financial_http_write_worker','database.financial_bank_import_worker',
+                    'database.financial_front_read_worker','database.financial_refund_verifier_worker'];
+                $old=[];
+                foreach ($keys as $key) $old[$key]=config($key);
+                try {
+                    config(['financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($pair)),
+                        'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($pair)),
+                        'financial_candidate.admin_action_audience'=>'review-qa-2026',
+                        'database.financial_admin_bridge_worker'=>true]);
+                    $proof=\App\Services\FinancialAdminActionProof::sign($principal,$intent);
+                    config(['financial_candidate.admin_action_secret_key'=>null,'database.financial_admin_bridge_worker'=>false,
+                        'database.financial_http_write_worker'=>false,'database.financial_bank_import_worker'=>false,
+                        'database.financial_front_read_worker'=>false,'database.financial_refund_verifier_worker'=>false]);
+                    $body=$intent['body'];
+                    if ($alter) $body['id']++;
+                    $request=\Illuminate\Http\Request::create('/'.$intent['path'],'POST',[],[],[],
+                        ['CONTENT_TYPE'=>'application/json','HTTP_X_WATER_ADMIN_ACTION'=>$proof],
+                        json_encode($body,JSON_THROW_ON_ERROR));
+                    $response=app(\App\Http\Middleware\FinancialHttpProcessBoundary::class)->handle($request,
+                        fn()=>throw new \LogicException('Review reached general routing.'));
+                    $this->assertSame(200,$response->getStatusCode(),$response->getContent());
+                    return $response->getData(true);
+                } finally {
+                    config($old);
+                }
+            };
+            $reviewData=['due_on'=>'2026-12-10','reference'=>'QA-PENDING-TRANSFER-DOC','document_hash'=>str_repeat('a',64)];
+            try {
+                $reviewHttp($reviewActor,'carry_transit_propose',$pendingId,$reviewData,true);
+                $this->fail('Altered signed review document accepted.');
+            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $error) {
+                $this->assertSame(403,$error->getStatusCode());
+            }
+            $this->assertDatabaseCount('financial_carry_terms',0);
+            $proposal=$reviewHttp($reviewActor,'carry_transit_propose',$pendingId,$reviewData);
             $this->assertTrue($proposal['created']);
+            $this->actingAs($reviewActor,'sanctum');
             $this->assertFalse($propose()['created']);
             $this->assertFalse($proposal['closure_authorized']);
             try {
@@ -3741,7 +3782,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->actingAs($reviewReceiver, 'sanctum');
             $this->assertSame('full_review', $reviewReceiver->getConnectionName());
             $approveTerms = fn () => $terms->approve($reviewReceiver, $proposal['proposal_id'], $proposal['proposal_hash']);
-            $this->assertTrue($approveTerms()['created']);
+            $this->assertTrue($reviewHttp($reviewReceiver,'carry_approve',$proposal['proposal_id'],
+                ['proposal_hash'=>$proposal['proposal_hash']])['created']);
+            $this->actingAs($reviewReceiver,'sanctum');
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
             $this->assertDatabaseCount('financial_carry_reviews', 1);

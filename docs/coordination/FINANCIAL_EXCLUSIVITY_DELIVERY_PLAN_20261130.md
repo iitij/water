@@ -556,3 +556,8 @@ ec09fab passed all three workflows (46769491534/46769490041/46769491239), comple
 ## Review and close worker deployment preflight candidate (2026-12-02)
 
 Expose read-only `financial:database-preflight --review` and `--close` using the existing actual-default-PDO privilege diagnostic, restricted to testing/staging and rejecting other HTTP worker flags. Require exactly one requested role and reject mismatched configuration or account. Extend the existing disposable three-account diagnostic test to exercise the new CLI paths, wrong PDO, conflicting options and conflicting HTTP role. This is deployment preparation, not a review command transport or a certified close proof; no grants, production settings, or data changed. CI pending.
+
+
+## Isolated signed review document transport candidate (2026-12-02)
+
+Add a fixed dedicated review endpoint and admin bridge destination, with six explicit carry/recoverable document actions and exact signed body/actor binding. Review process cannot route the ordinary API; other roles cannot reach the review endpoint. Require actual review worker grants, staging/testing, and existing authenticated writer checks. Replace positive transit proposal/approval in existing full-schema scenario with signed transport and reject changed body; retain direct replay and independent-actor assertions. Other review document actions, Filament integration and live target process acceptance still need verification. No close HTTP endpoint, no new grants, no production changes. CI pending.

@@ -11,7 +11,7 @@ use Symfony\Component\HttpFoundation\Response;
 /**
  * Common HTTP process admission. Once financial identities are configured,
  * a general HTTP process must not dispatch requests on an unspecified role.
- * Review and close processes have no public HTTP entrypoint in this candidate.
+ * Review admits only its signed document endpoint; close remains HTTP-disabled.
  * The downstream role-specific middleware still checks actual DB grants,
  * the route inventory and the authenticated controller's existing policies.
  */
@@ -40,11 +40,15 @@ final class FinancialHttpProcessBoundary
         // Disposable tests can opt in to the exact deployed role contract.
         $enforce = ! app()->environment('testing')
             || config('database.financial_test_http_process_boundary') === true;
-        if (count($selected) > 1 || in_array('review', $selected, true)
-            || in_array('close', $selected, true)) {
+        if (count($selected) > 1 || in_array('close', $selected, true)) {
             abort(503);
         }
         if (!$roles['admin_bridge'] && config('financial_candidate.admin_action_secret_key')!==null) abort(503);
+        if ($roles['review']) {
+            abort_unless($request->path()===\App\Services\FinancialReviewEndpoint::PATH,503);
+            return app(\App\Services\FinancialReviewEndpoint::class)->respond($request);
+        }
+        abort_if($request->path()===\App\Services\FinancialReviewEndpoint::PATH,403);
         if ($roles['refund_verifier']) {
             // The independent verifier never dispatches the general API
             // or activity-writing authentication middleware.

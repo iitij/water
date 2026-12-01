@@ -28,7 +28,8 @@ final class FinancialAdminBridge
         $intent=FinancialAdminActionProof::intent($action,$id,$data);
         $preview=($intent['authority_preview']??false)===true;
         $url=config($preview?'financial_candidate.reading_invoice_authority_url':
-            (($intent['bank_worker']??false)===true?'financial_candidate.admin_action_bank_origin':'financial_candidate.admin_action_runtime_origin'));
+            (($intent['review_worker']??false)===true?'financial_candidate.admin_action_review_origin':
+            (($intent['bank_worker']??false)===true?'financial_candidate.admin_action_bank_origin':'financial_candidate.admin_action_runtime_origin')));
         $parts=is_string($url)?parse_url($url):false;
         if (!is_array($parts) || ($parts['scheme']??null)!=='https' || empty($parts['host'])
             || ($preview?($parts['path']??'')!=='/'.ReadingInvoiceAuthorityEndpoint::PATH:!in_array($parts['path']??'', ['', '/'],true))

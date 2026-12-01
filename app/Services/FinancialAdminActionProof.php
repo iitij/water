@@ -19,6 +19,8 @@ final class FinancialAdminActionProof
     public static function intent(string $action,int $id,array $data): array
     {
         if ($id<=0) throw new DomainException('admin_action_id');
+        if (in_array($action,FinancialReviewEndpoint::ACTIONS,true))
+            return FinancialReviewEndpoint::intent($action,$id,$data);
         if (in_array($action,['bank_statement_import','bank_statement_match','bank_fee_record'],true))
             return self::bankIntent($action,$id,$data);
         if (in_array($action,['collection_claim_clear','collection_late_bank_clear','collection_claim_preview','collection_late_bank_preview','collection_late_cash_clear','collection_late_cash_preview','collection_counted_clear','collection_counted_preview'],true))
@@ -469,6 +471,17 @@ final class FinancialAdminActionProof
         if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/(?:cash-counts|held-release-(?:proposals|withdrawals|activations))|cash-counts\/[1-9][0-9]*\/(?:review|adjustment)|held-cash-liabilities\/[1-9][0-9]*\/assignments|held-cash\/(?:payout-authorizations|payout-cancellations|payouts|credits))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/(?:decide|clear-bank|clear-cash)|noncash-claims\/[1-9][0-9]*\/clear|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers|meters(?:\/[1-9][0-9]*\/replace)?)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
+        return $p['actor'];
+    }
+
+    public static function reviewActor(Request $request): int
+    {
+        if (config('database.financial_review_worker')!==true || $request->path()!==FinancialReviewEndpoint::PATH)
+            throw new DomainException('admin_review_worker_required');
+        $p=self::decode($request);
+        if (count($p)!==8 || !hash_equals($p['authority'],self::hash([]))
+            || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
+            throw new DomainException('admin_review_action_binding');
         return $p['actor'];
     }
 
