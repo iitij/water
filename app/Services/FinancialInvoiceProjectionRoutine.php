@@ -248,7 +248,8 @@ final class FinancialInvoiceProjectionRoutine
         $sql = <<<'SQL'
             CREATE PROCEDURE financial_cancel_invoice_atomic(
                 IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED,
-                IN p_reason TEXT, IN p_day DATE, IN p_stamp DATETIME, IN p_uuid VARCHAR(36))
+                IN p_reason TEXT, IN p_day DATE, IN p_stamp DATETIME, IN p_uuid VARCHAR(36),
+                IN p_permit CHAR(64), IN p_payload LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER
             BEGIN
                 DECLARE subscriber_value BIGINT UNSIGNED;
@@ -265,6 +266,10 @@ final class FinancialInvoiceProjectionRoutine
                 DECLARE next_invoice BIGINT UNSIGNED;
                 DECLARE ledger_bytes LONGTEXT;
                 DECLARE registry_bytes LONGTEXT;
+                DECLARE cancel_document JSON;
+                DECLARE paid_minor BIGINT;
+                DECLARE bill_number_value VARCHAR(150);
+                DECLARE status_before VARCHAR(32);
                 SAVEPOINT water_invoice_cancel_atomic;
                 ROLLBACK TO SAVEPOINT water_invoice_cancel_atomic;
                 BEGIN
@@ -287,8 +292,8 @@ final class FinancialInvoiceProjectionRoutine
                         OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic invoice cancellation destination invalid';
                     END IF;
-                    SELECT i.subscriber_id,i.meter_id,i.total_amount*100,x.id
-                        INTO subscriber_value,meter_value,minor_value,original_entry
+                    SELECT i.subscriber_id,i.meter_id,i.total_amount*100,x.id,i.amount_paid*100,i.bill_number,i.status
+                        INTO subscriber_value,meter_value,minor_value,original_entry,paid_minor,bill_number_value,status_before
                         FROM invoices i JOIN transactions x ON x.reference_id=i.id AND HEX(x.reference_type)='__INVOICE_TYPE__'
                         AND x.type='invoice' AND x.deleted_at IS NULL AND x.amount=-i.total_amount
                         AND x.subscriber_id=i.subscriber_id AND x.meter_id<=>i.meter_id AND x.retired_meter_id<=>i.retired_meter_id
@@ -297,6 +302,22 @@ final class FinancialInvoiceProjectionRoutine
                     IF subscriber_value IS NULL OR meter_value IS NULL OR minor_value<0 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic invoice cancellation source invalid';
                     END IF;
+                    IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
+                        AND BINARY LEFT(p_payload,CHAR_LENGTH(CONCAT('water.invoice-cancel.v1',CHAR(10))))=
+                            BINARY CONCAT('water.invoice-cancel.v1',CHAR(10))
+                        AND JSON_VALID(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.invoice-cancel.v1',CHAR(10)))+1)),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice cancellation independent permit mismatch';
+                    END IF;
+                    SET cancel_document=CAST(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.invoice-cancel.v1',CHAR(10)))+1) AS JSON);
+                    IF NOT COALESCE(JSON_LENGTH(cancel_document)=17 AND JSON_CONTAINS(cancel_document,JSON_OBJECT(
+                        'operation','invoice_cancel','scope','water','currency','YER','actor_id',p_actor,
+                        'invoice_id',p_id,'subscriber_id',subscriber_value,'meter_id',meter_value,'amount_minor',minor_value,
+                        'paid_minor',paid_minor,'bill_number',bill_number_value,'status',status_before,
+                        'operation_uuid',p_uuid,'effective_on',CAST(p_day AS CHAR),'reason',p_reason,
+                        'period_id',p_period,'period_version',version_value,'fence_epoch',epoch_value)),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice cancellation independent permit mismatch';
+                    END IF;
+                    CALL financial_consume_operation_permit(p_permit,'invoice_cancel',p_actor,p_period,SHA2(p_payload,256));
                     CALL financial_apply_source_ledger('invoice_reversal',p_id,CONCAT('عكس الحركة المالية رقم ',original_entry),p_stamp,p_period);
                     CALL financial_apply_invoice_projection(p_period,p_id,'cancel',p_actor,p_reason,p_day,p_stamp);
                     CALL financial_link_invoice_observations(p_period,p_id,'cancel',p_stamp);
@@ -339,15 +360,21 @@ final class FinancialInvoiceProjectionRoutine
         DB::unprepared(str_replace('__INVOICE_TYPE__',strtoupper(bin2hex(Invoice::class)),$sql));
     }
 
-    public function atomicCancel(Invoice $invoice, int $actor, string $reason, string $uuid): Invoice
+    public function atomicCancel(Invoice $invoice, int $actor, string $reason, string $uuid, ?string $permit): Invoice
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
-        $stmt = DB::connection()->getPdo()->prepare('CALL financial_cancel_invoice_atomic(?,?,?,?,?,?,?)');
+        if ($permit===null || ! preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('invoice_cancel_independent_permit_required');
+        }
+        $document=app(InvoiceCancellationPermitIssuer::class)->locked(\App\Models\User::findOrFail($actor),
+            (int) $invoice->id,$uuid,$reason);
+        $payload=InvoiceCancellationPermitIssuer::payload($document);
+        $stmt = DB::connection()->getPdo()->prepare('CALL financial_cancel_invoice_atomic(?,?,?,?,?,?,?,?,?)');
         $result = null;
         try {
             $stmt->execute([$context['period_id'], $invoice->id, $actor, trim($reason),
-                $context['effective_on'], now()->utc()->format('Y-m-d H:i:s'), $uuid]);
+                $context['effective_on'], now()->utc()->format('Y-m-d H:i:s'), $uuid,$permit,$payload]);
             do {
                 if ($stmt->columnCount() > 0) {
                     foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
@@ -355,6 +382,11 @@ final class FinancialInvoiceProjectionRoutine
                     }
                 }
             } while ($stmt->nextRowset());
+        } catch (\PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0)===1644 && in_array($error->errorInfo[2] ?? '',[
+                'Invoice cancellation independent permit mismatch','Financial permit missing, expired, used or mismatched',
+            ],true)) throw new \DomainException('invoice_cancel_independent_permit_rejected',0,$error);
+            throw $error;
         } finally {
             $stmt->closeCursor();
         }
