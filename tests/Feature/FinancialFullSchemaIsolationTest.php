@@ -1167,7 +1167,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ->assertExitCode(0);
             $this->assertTrue($writerInventory['runtime_required_routine_grants']['complete']);
             $this->artisan('financial:database-preflight',['--runtime-readiness'=>true])
-                ->expectsOutput('Required runtime routine grants: 15/15')
+                ->expectsOutput('Required runtime routine grants: 16/16')
                 ->expectsOutput('Trusted UTC wall clock accepted.')
                 ->assertExitCode(0);
             $privileges=app(\App\Services\RuntimeDatabasePrivileges::class);
@@ -2452,9 +2452,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $prior=[];
                 foreach ($settings as $key=>$value) $prior[$key]=config($key);
                 $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$payload);
-                $operation=$intent['authority']['financial_request']['operation'];
+                $birth=in_array($action,['subscriber_birth','meter_birth'],true);
+                $operation=$birth?$action:$intent['authority']['financial_request']['operation'];
                 $body=$intent['body'];
-                $expectedStatus=match($action) {'receipt_void_request'=>202,'cash_receipt'=>201,default=>200};
+                $expectedStatus=match($action) {'receipt_void_request'=>202,'cash_receipt','subscriber_birth','meter_birth'=>201,default=>200};
                 $header=\App\Services\FinancialAdminActionProof::HEADER;
                 $url=$settings['financial_candidate.reading_invoice_authority_url'];
                 try {
@@ -2476,12 +2477,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $db->setDefaultConnection('full_refund_verifier');
                         app('auth')->forgetGuards();
                         $tampered=$intent['authority'];
-                        $tampered['financial_request']['arguments']['evidence']='Changed evidence not approved by administrator';
+                        if ($birth) {
+                            $key=$action==='subscriber_birth'?'subscriber':'meter';
+                            $field=$action==='subscriber_birth'?'name':'unique_code';
+                            $tampered[$key][$field]='Changed identity not approved by administrator';
+                        } else {
+                            $tampered['financial_request']['arguments']['evidence']='Changed evidence not approved by administrator';
+                        }
                         $this->postJson('/api/financial-authority/reading-invoice',$tampered,[$header=>$proof])->assertForbidden();
                         $response=$this->postJson('/api/financial-authority/reading-invoice',$intent['authority'],[$header=>$proof])
                             ->assertOk()->assertJsonPath('operation',$operation);
-                        $identityKey=$operation==='receipt_void_reject'?'request_id':($subject===null?'operation_uuid':'subject');
-                        $identity=$operation==='receipt_void_reject'?(string)$body['request_id']:($subject??$intent['authority']['financial_request']['arguments']['uuid']);
+                        $identityKey=$birth?'operation':($operation==='receipt_void_reject'?'request_id':($subject===null?'operation_uuid':'subject'));
+                        $identity=$birth?$operation:($operation==='receipt_void_reject'?(string)$body['request_id']:($subject??$intent['authority']['financial_request']['arguments']['uuid']));
                         $response->assertJsonPath($identityKey,$identity);
                         $ticket=$response->json('permit');
                     } finally {
@@ -2500,7 +2507,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }]);
                     config(['database.financial_http_write_worker'=>true]);
                     $path='/'.$intent['path'];
-                    $this->postJson($path,array_replace($body,['evidence'=>'Changed unsigned evidence']),[$header=>$proof])->assertForbidden();
+                    $changed=$birth?[$action==='subscriber_birth'?'name':'unique_code'=>'Changed unsigned identity']:['evidence'=>'Changed unsigned evidence'];
+                    $this->postJson($path,array_replace($body,$changed),[$header=>$proof])->assertForbidden();
                     app('auth')->forgetGuards();
                     $this->postJson('/api/payments',[],[$header=>$proof])->assertForbidden();
                     app('auth')->forgetGuards();
@@ -2511,6 +2519,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $retry=$this->postJson($path,$body,[$header=>$proof]);
                     if ($action==='cash_session_decision') $retry->assertStatus(409);
                     else $retry->assertStatus($expectedStatus);
+                    if ($birth) {
+                        $key=$action==='subscriber_birth'?'subscriber':'meter';
+                        $retry->assertJsonPath($key.'.id',$result[$key]['id']);
+                    }
                     $this->assertSame(1,$calls);
                     return $result;
                 } finally {
@@ -4045,17 +4057,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'unique_code' => 'QA-JAN-REVERSAL-METER']);
             $reversalReading = $this->createMeasuredReading(['meter_id' => $reversalMeter->id, 'reading_date' => '2027-01-30',
                 'period_start' => '2027-01-01', 'period_end' => '2027-01-30', 'previous_reading' => 0, 'current_reading' => 1]);
-            $autoSubscriber = \App\Models\Subscriber::create([
-                'name' => 'Synthetic January automatic invoice account', 'square_id' => $subscriber->square_id, 'status' => 'active']);
-            $meterInput=['subscriber_id'=>(int)$autoSubscriber->id,'unique_code'=>'QA-JAN-AUTO-METER',
-                'path_number'=>null,'initial_reading'=>'0.00','installed_at'=>'2027-01-01','status'=>'active',
-                'sync_uuid'=>'e24f697b-d308-4e12-9ce1-b78f47bc2ed8'];
+
             \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
             \App\Models\Setting::set('void_approval_threshold', '0.04');
             $reviewToken = \App\Models\User::findOrFail($receiver->id)->createToken('qa-reversal-review')->plainTextToken;
             $use('runtime');
             config(['database.financial_http_write_worker'=>true]);
             try {
+                $birthInput=['sync_uuid'=>'c5f57a37-5128-473b-851b-91751c9c9558',
+                    'name'=>'Synthetic January automatic invoice account','phone'=>null,'address'=>null,
+                    'status'=>'active','subscription_start_date'=>null];
+                $birthResult=$adminAction($actor,'subscriber_birth',(int)$subscriber->square_id,$birthInput);
+                $autoSubscriber=\App\Models\Subscriber::findOrFail($birthResult['subscriber']['id']);
+                $this->assertSame('0.00',(string)$autoSubscriber->balance);
+                $this->assertSame(1,DB::table('subscribers')->where('name',$birthInput['name'])->count());
+                $this->assertDatabaseHas('financial_operation_permits',['subscriber_birth_uuid'=>$birthInput['sync_uuid'],
+                    'subscriber_birth_id'=>$autoSubscriber->id]);
+                $meterInput=['subscriber_id'=>(int)$autoSubscriber->id,'unique_code'=>'QA-JAN-AUTO-METER',
+                    'path_number'=>null,'initial_reading'=>'0.00','installed_at'=>'2027-01-01','status'=>'active',
+                    'sync_uuid'=>'e24f697b-d308-4e12-9ce1-b78f47bc2ed8'];
                 $meterHeaders=['Authorization'=>'Bearer '.$issued->plainTextToken];
                 $meterReply=$issueIndependentPermit($actor,function() use ($meterInput,$meterHeaders) {
                     app('auth')->forgetGuards();
@@ -4067,8 +4087,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertStatus(409);
                 $this->assertDatabaseMissing('meters',['subscriber_id'=>$autoSubscriber->id]);
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$meterReply['permit']),'consumed_at'=>null]);
-                $meterId=$this->postJson('/api/meters',$meterInput+['meter_permit'=>$meterReply['permit']],$meterHeaders)
-                    ->assertCreated()->json('meter.id');
+                $meterResult=$adminAction($actor,'meter_birth',(int)$autoSubscriber->id,
+                    \Illuminate\Support\Arr::except($meterInput,['subscriber_id']));
+                $meterId=$meterResult['meter']['id'];
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$meterReply['permit']),'consumed_at'=>null]);
+                app('auth')->forgetGuards();
+                $this->postJson('/api/meters',$meterInput+['meter_permit'=>$meterReply['permit']],$meterHeaders)
+                    ->assertCreated()->assertJsonPath('meter.id',$meterId);
                 $this->postJson('/api/meters',$meterInput,$meterHeaders)->assertCreated()->assertJsonPath('meter.id',$meterId);
                 $this->postJson('/api/meters',array_replace($meterInput,['initial_reading'=>'1.00']),$meterHeaders)->assertStatus(409);
                 $this->assertSame(1,DB::table('meters')->where('subscriber_id',$autoSubscriber->id)->count());
