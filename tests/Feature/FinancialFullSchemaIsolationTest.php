@@ -3389,6 +3389,56 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $cancelPath = '/api/invoices/'.$reversalInvoice->id.'/cancel';
                 $cancel = ['reason' => 'Synthetic erroneous January invoice', 'operation_uuid' => '65555555-5555-4555-8555-555555555555'];
                 $this->postJson($cancelPath, ['reason' => $cancel['reason']], $requestHeaders)->assertUnprocessable();
+                $invoiceCancelState = fn () => [$voidState(),
+                    DB::table('readings')->orderBy('id')->get()->all(),
+                    DB::table('invoice_tariff_lines')->orderBy('id')->get()->all(),
+                    DB::table('invoice_items')->orderBy('id')->get()->all()];
+                $beforeInvoiceCancel = $invoiceCancelState();
+                $cancelStamp = now()->utc()->format('Y-m-d H:i:s');
+                foreach ([
+                    ['financial_append_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA isolated invoice reversal', $cancelStamp, $voidPeriod], 1644],
+                    ['financial_apply_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA private invoice reversal', $cancelStamp, $voidPeriod], 1370],
+                    ['financial_transition_invoice', [$voidPeriod, $reversalInvoice->id, 'cancel', $actor->id,
+                        $cancel['reason'], '2027-01-31', $cancelStamp], 1644],
+                    ['financial_apply_invoice_projection', [$voidPeriod, $reversalInvoice->id, 'cancel', $actor->id,
+                        $cancel['reason'], '2027-01-31', $cancelStamp], 1370],
+                ] as [$routine, $arguments, $code]) {
+                    DB::transaction(function () use ($routine, $arguments, $code): void {
+                        try {
+                            $stmt = DB::connection()->getPdo()->prepare('CALL '.$routine.'('.implode(',', array_fill(0,count($arguments),'?')).')');
+                            try {
+                                $stmt->execute($arguments);
+                            } finally {
+                                $stmt->closeCursor();
+                            }
+                            $this->fail('Independent invoice reversal or cancellation accepted.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame($code, (int) $error->errorInfo[1]);
+                        }
+                    });
+                    $this->assertEquals($beforeInvoiceCancel, $invoiceCancelState());
+                }
+                DB::beginTransaction();
+                try {
+                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_cancel_invoice_atomic(?,?,?,?,?,?,?)');
+                    try {
+                        $stmt->execute([$voidPeriod, $reversalInvoice->id, $actor->id, $cancel['reason'],
+                            '2027-01-31', $cancelStamp, $cancel['operation_uuid']]);
+                        do {
+                            if ($stmt->columnCount()>0) $stmt->fetchAll();
+                        } while ($stmt->nextRowset());
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                    $this->assertSame('cancelled', $reversalInvoice->fresh()->status);
+                    $this->assertFalse($reversalInvoice->fresh()->readings()->exists());
+                    $this->assertDatabaseHas('financial_posting_operations',['operation_uuid'=>$cancel['operation_uuid']]);
+                    $this->assertSame(0, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
+                    $this->assertDatabaseHas('audit_events',['event'=>'invoice.cancelled','entity_id'=>(string) $reversalInvoice->id]);
+                } finally {
+                    DB::rollBack();
+                }
+                $this->assertEquals($beforeInvoiceCancel, $invoiceCancelState());
                 $this->postJson($cancelPath, $cancel, $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
                 $cancelAudit = \App\Models\AuditEvent::query()->where('event','invoice.cancelled')
                     ->where('after->reason',$cancel['reason'])->sole();
