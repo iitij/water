@@ -138,7 +138,7 @@ final class GatedCollectionWriter
                     $proof = app(CollectionSettlementSignature::class)->verifyCurrent($document,
                         $authorization['issuer'], $authorization['signature']);
                     $signed = ['permit' => $authorization['permit'],
-                        'payload' => CollectionSettlementPermitIssuer::payload($proof)] + ($kind === 'late_cash' ? ['decision_evidence' => trim($evidence)] : []);
+                        'payload' => CollectionSettlementPermitIssuer::payload($proof), 'decision_evidence' => trim($evidence)];
                 }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
@@ -167,7 +167,7 @@ final class GatedCollectionWriter
                     }
                 }
                 $created = $this->registry->record($context, $uuid, $legs, $now);
-                $atomic = FinancialWriteGate::hasBoundWriter() && $kind === 'late_cash';
+                $atomic = FinancialWriteGate::hasBoundWriter();
                 $this->need($created === (! $replay && ! $atomic), 'gated_collection_operation_conflict');
                 return $result + ['transaction_id' => (int) $entry->id, 'registry_created' => ! $replay];
             });
