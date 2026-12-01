@@ -71,7 +71,7 @@ final class GatedCashReceiptWriter
                     $this->need((int) $invoice->meter_id === $meterId, 'gated_cash_destination_mismatch');
                 }
                 $authorization = null;
-                if (! $existing && ($permit !== null || config('financial_candidate.independent_cash_receipts') === true)) {
+                if (! $existing && (FinancialWriteGate::hasBoundWriter() || $permit !== null)) {
                     $this->need(FinancialWriteGate::hasBoundWriter() && is_string($permit)
                         && preg_match('/\A[0-9a-f]{64}\z/', $permit) === 1, 'cash_receipt_independent_permit_required');
                     $document = app(OrdinaryCashReceiptPermitIssuer::class)->locked($actor, $subscriberId, $amount,
