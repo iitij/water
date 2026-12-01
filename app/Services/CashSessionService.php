@@ -116,19 +116,35 @@ class CashSessionService
         mixed $openingAmount = 0,
         ?int $squareId = null,
         ?string $notes = null,
+        ?string $permit = null,
     ): CashSession {
+        return $this->openProcess($user,$openingAmount,$squareId,$notes,$permit,null);
+    }
+
+    public function prepareOpen(User $user,mixed $openingAmount=0,?int $squareId=null,?string $notes=null): string
+    {
+        CompletedCashRefundRequest::authenticated($user);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->openProcess($user,$openingAmount,$squareId,$notes,null,$connection);
+    }
+
+    private function openProcess(User $user,mixed $openingAmount,?int $squareId,?string $notes,
+        ?string $permit,?int $verifier): CashSession|string
+    {
         $openingMinor = Cash::input($openingAmount, 'opening_amount');
         if ($openingMinor !== 0) {
             throw ValidationException::withMessages(['opening_amount' => 'الافتتاح بمبلغ موجب يتطلب سند تمويل مثبتاً من الخزينة.']);
         }
-        return $this->lifecycle($user, null, 'open', function (User $user, ?CashSession $unused, ?string $effectiveOn = null) use ($squareId, $notes): CashSession {
-            $session = $this->createOpenSession($user, 0, $squareId, $notes, $effectiveOn ?? now()->toDateString());
+        return $this->lifecycle($user, null, 'open', function (User $user, ?CashSession $unused, ?string $effectiveOn = null) use ($squareId, $notes,$permit,$verifier): CashSession|string {
+            $session = $this->createOpenSession($user, 0, $squareId, $notes, $effectiveOn ?? now()->toDateString(),$permit,$verifier);
+            if ($verifier!==null) return $session;
             $this->auditOpening($session, $user);
             return $session->fresh();
         });
     }
 
-    private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes, string $effectiveOn): CashSession
+    private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes, string $effectiveOn,
+        ?string $permit=null,?int $verifier=null): CashSession|string
     {
         User::query()->lockForUpdate()->findOrFail($user->id);
         if ($this->openSessionFor($user)) {
@@ -136,8 +152,13 @@ class CashSessionService
                 'cash_session' => ['لديك صندوق مفتوح بالفعل. أغلقه قبل فتح صندوق جديد.'],
             ]);
         }
-        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-            return app(FinancialCashSessionRoutine::class)->open($user, $openingMinor, $squareId, $notes);
+        if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+            $payload=FinancialCashSessionRoutine::lifecyclePayload('open',$user,null,[
+                'collector_id'=>(int)$user->id,'square_id'=>$squareId,'opening_minor'=>$openingMinor,'notes'=>$notes]);
+            if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$user->id,
+                FinancialWriteGate::currentContext()['period_id'],$payload,'cash_session_open');
+            return app(FinancialCashSessionRoutine::class)->open($user,$openingMinor,$squareId,$notes,
+                lifecyclePermit:$permit,lifecyclePayload:$payload);
         }
         $session = CashSession::create([
             'user_id' => $user->id,
@@ -337,7 +358,21 @@ class CashSessionService
     }
 
     /** إغلاق الصندوق وتسجيل النقد المسلَّم والفرق. */
-    public function close(CashSession $session, mixed $countedAmount, ?string $notes = null, ?User $actor = null): CashSession
+    public function close(CashSession $session, mixed $countedAmount, ?string $notes = null, ?User $actor = null,
+        ?string $permit=null): CashSession
+    {
+        return $this->closeProcess($session,$countedAmount,$notes,$actor,$permit,null);
+    }
+
+    public function prepareClose(CashSession $session,mixed $countedAmount,?string $notes,User $actor): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->closeProcess($session,$countedAmount,$notes,$actor,null,$connection);
+    }
+
+    private function closeProcess(CashSession $session,mixed $countedAmount,?string $notes,?User $actor,
+        ?string $permit,?int $verifier): CashSession|string
     {
         $countedMinor = Cash::input($countedAmount, 'counted_amount');
         if (! $session->isOpen()) {
@@ -346,7 +381,7 @@ class CashSessionService
             ]);
         }
 
-        return $this->lifecycle($actor, $session, 'close', function (?User $actor, CashSession $session) use ($countedMinor, $notes) {
+        return $this->lifecycle($actor, $session, 'close', function (?User $actor, CashSession $session) use ($countedMinor, $notes,$permit,$verifier) {
             User::query()->lockForUpdate()->findOrFail($session->user_id);
             $session = CashSession::query()->lockForUpdate()->findOrFail($session->id);
             if (! $session->isOpen()) {
@@ -354,7 +389,15 @@ class CashSessionService
             }
             $expected = $this->expectedAmountMinor($session);
             $variance = Cash::variance($countedMinor, $expected);
-
+            $payload=null;
+            if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                $payload=FinancialCashSessionRoutine::lifecyclePayload('close',$actor,(int)$session->id,[
+                    'collector_id'=>(int)$session->user_id,'session_date'=>$session->session_date->toDateString(),
+                    'opened_at'=>$session->getRawOriginal('opened_at'),'opening_minor'=>$this->sessionMinor($session,'opening_amount'),
+                    'expected_minor'=>$expected,'counted_minor'=>$countedMinor,'notes'=>$notes,'state'=>$session->state]);
+                if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$actor->id,
+                    FinancialWriteGate::currentContext()['period_id'],$payload,'cash_session_close');
+            }
             $before = $this->summary($session);
             $saved = $session->fill([
                 'settlement_basis' => 'physical_cash',
@@ -366,7 +409,7 @@ class CashSessionService
                 'closing_notes' => $notes,
             ]);
             $saved = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
-                ? app(FinancialCashSessionRoutine::class)->transition($session, $actor, 'close', $countedMinor, $notes)
+                ? app(FinancialCashSessionRoutine::class)->transition($session, $actor, 'close', $countedMinor, $notes,$permit,$payload)
                 : $session->save();
 
             if (! $saved) {

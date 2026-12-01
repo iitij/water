@@ -1974,6 +1974,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             };
             $issueSessionDecision=fn(\App\Models\User $principal,int $id,bool $approve=true,?string $notes=null)=>
                 $issueIndependentPermit($principal,fn($actor)=>$sessions->prepareDecision(\App\Models\CashSession::findOrFail($id),$approve,$actor,$notes));
+            $issueSessionClose=fn(\App\Models\User $principal,int $id,string $amount,?string $notes=null)=>
+                $issueIndependentPermit($principal,fn($actor)=>$sessions->prepareClose(\App\Models\CashSession::findOrFail($id),$amount,$notes,$actor));
+            $issueSessionOpen=fn(\App\Models\User $principal)=>
+                $issueIndependentPermit($principal,fn($actor)=>$sessions->prepareOpen($actor));
             $rawSessionId = (int) $funded['session']->id;
             $rawSessionBefore = DB::table('cash_sessions')->where('id', $rawSessionId)->sole();
             try {
@@ -1989,15 +1993,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         }
                     });
                 $this->fail('Untracked cash session update committed.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_cash_session_mismatch', $error->getMessage());
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Cash session lifecycle independent permit required',$error->errorInfo[2]);
             }
             $this->assertSame(0, DB::transactionLevel());
             $this->assertEquals($rawSessionBefore, DB::table('cash_sessions')->where('id', $rawSessionId)->sole());
             $sessionPath = '/api/cash-sessions/'.$funded['session']->id;
+            $treasuryHttp($sessionPath.'/close',['counted_amount'=>'10.25','notes'=>'Synthetic physical count'],$collectorToken)->assertStatus(409);
+            $closePermit=$issueSessionClose($collector,$rawSessionId,'10.25','Synthetic physical count');
+            $treasuryHttp($sessionPath.'/close',['counted_amount'=>'10.24','notes'=>'Synthetic physical count','lifecycle_permit'=>$closePermit],
+                $collectorToken)->assertStatus(409);
+            $this->assertEquals($rawSessionBefore,DB::table('cash_sessions')->where('id',$rawSessionId)->sole());
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$closePermit),'consumed_at'=>null]);
             $treasuryHttp($sessionPath.'/close', ['counted_amount' => '10.25',
-                'notes' => 'Synthetic physical count'], $collectorToken)->assertOk()
+                'notes' => 'Synthetic physical count','lifecycle_permit'=>$closePermit], $collectorToken)->assertOk()
                 ->assertJsonPath('cash_session.expected_amount', '10.25');
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$closePermit))->sole()->consumed_at);
             $session = $funded['session']->fresh();
             $this->assertSame('10.25', $session->expected_amount);
             $this->assertSame('0.00', $session->variance_amount);
@@ -2087,7 +2099,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $shortFund = $treasury->fund($shortCollector, $actor, $fromId, '10.00',
                 'QA-SHORT-FUND', 'Synthetic shortage funding evidence',
                 '10000001-1111-4111-8111-111111111111', $postingNow,null,null,$shortFundingPermit);
-            $shortSession = $sessions->close($shortFund['session'], '8.00', 'Synthetic shortage count', $shortCollector);
+            $shortSession = $sessions->close($shortFund['session'], '8.00', 'Synthetic shortage count', $shortCollector,
+                $issueSessionClose($shortCollector,(int)$shortFund['session']->id,'8.00','Synthetic shortage count'));
             $this->assertSame('-2.00', $shortSession->variance_amount);
             $shortSession = $sessions->decide($shortSession, true, $receiver,null,$issueSessionDecision($receiver,(int)$shortSession->id));
             $shortHandoverData=['amount'=>'8.00','reference'=>'QA-SHORT-HANDOVER','received_on'=>'2026-11-25',
@@ -2268,7 +2281,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $surplusFund = $treasury->fund($surplusCollector, $actor, $fromId, '10.00',
                 'QA-SURPLUS-FUND', 'Synthetic surplus funding evidence',
                 '10000004-1111-4111-8111-111111111111', $postingNow,null,null,$surplusFundingPermit);
-            $surplusSession = $sessions->close($surplusFund['session'], '12.00', 'Synthetic surplus count', $surplusCollector);
+            $surplusSession = $sessions->close($surplusFund['session'], '12.00', 'Synthetic surplus count', $surplusCollector,
+                $issueSessionClose($surplusCollector,(int)$surplusFund['session']->id,'12.00','Synthetic surplus count'));
             $this->assertSame('2.00', $surplusSession->variance_amount);
             $surplusSession = $sessions->decide($surplusSession, true, $receiver,null,$issueSessionDecision($receiver,(int)$surplusSession->id));
             $surplusHandoverData=['amount'=>'12.00','reference'=>'QA-SURPLUS-HANDOVER','received_on'=>'2026-11-25',
@@ -4689,7 +4703,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $lossSessionPath = '/api/cash-sessions/'.$lossSessionId;
                 app('auth')->forgetGuards();
                 $lossCollectorHeaders = ['Authorization' => 'Bearer '.$collectorToken];
-                $this->postJson($lossSessionPath.'/close', ['counted_amount' => '0.40'],
+                $this->postJson($lossSessionPath.'/close', ['counted_amount' => '0.40','lifecycle_permit'=>$issueSessionClose($collector,(int)$lossSessionId,'0.40')],
                     $lossCollectorHeaders)->assertOk()->assertJsonPath('cash_session.variance_amount', '-0.60');
                 app('auth')->forgetGuards();
                 $this->postJson($lossSessionPath.'/approve', ['approve' => true,'decision_permit'=>$issueSessionDecision($receiver,(int)$lossSessionId)], $reviewHeaders)->assertOk();
@@ -4773,8 +4787,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson('/api/cash-sessions', ['opening_amount' => '1.00'], $lossCollectorHeaders)
                     ->assertUnprocessable()->assertJsonValidationErrors('opening_amount');
                 $this->assertDatabaseCount('cash_sessions', $sessionsBeforeOpening);
-                $newSessionId = $this->postJson('/api/cash-sessions', ['opening_amount' => '0.00'], $lossCollectorHeaders)
+                $this->postJson('/api/cash-sessions',['opening_amount'=>'0.00'],$lossCollectorHeaders)->assertStatus(409);
+                $openPermit=$issueSessionOpen($collector);
+                $this->postJson('/api/cash-sessions',['opening_amount'=>'0.00','notes'=>'Changed opening','lifecycle_permit'=>$openPermit],
+                    $lossCollectorHeaders)->assertStatus(409);
+                $this->assertDatabaseCount('cash_sessions',$sessionsBeforeOpening);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$openPermit),'consumed_at'=>null]);
+                $newSessionId = $this->postJson('/api/cash-sessions', ['opening_amount' => '0.00','lifecycle_permit'=>$openPermit], $lossCollectorHeaders)
                     ->assertCreated()->json('cash_session.id');
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$openPermit))->sole()->consumed_at);
                 $this->assertDatabaseHas('cash_sessions', ['id' => $newSessionId, 'user_id' => $collector->id, 'state' => 'open', 'session_date' => '2027-01-31']);
                 $this->assertDatabaseHas('audit_events', ['event' => 'cash_session.opened', 'entity_id' => (string) $newSessionId,
                     'actor_user_id' => $collector->id]);
@@ -4829,7 +4850,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'request_id' => $voidId, 'operation_uuid' => '76000000-0000-4000-8000-000000000003',
                     'notes' => 'Independent pre-count decision', 'void_permit' => $preCountAuthority['permit']], $reviewHeaders)->assertOk();
                 app('auth')->forgetGuards();
-                $this->postJson('/api/cash-sessions/'.$newSessionId.'/close', ['counted_amount' => '0.07'],
+                $this->postJson('/api/cash-sessions/'.$newSessionId.'/close', ['counted_amount' => '0.07','lifecycle_permit'=>$issueSessionClose($collector,(int)$newSessionId,'0.07')],
                     $lossCollectorHeaders)->assertOk()->assertJsonPath('cash_session.variance_amount', '0.00');
                 $this->postJson('/api/payments', $foreignTillReceipt, $lossCollectorHeaders)->assertStatus(409);
                 $this->assertDatabaseMissing('payments', ['sync_uuid' => $foreignTillReceipt['sync_uuid']]);

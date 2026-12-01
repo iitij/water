@@ -94,6 +94,7 @@ class CashSessionController extends ApiController
 
         $data = $request->validate([
             'opening_amount' => ['nullable', 'numeric', 'min:0', 'max:100000000'],
+            'lifecycle_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'square_id' => ['nullable', 'integer', 'exists:squares,id'],
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
@@ -103,6 +104,7 @@ class CashSessionController extends ApiController
             ($data['opening_amount'] ?? 0),
             $data['square_id'] ?? null,
             $data['notes'] ?? null,
+            $data['lifecycle_permit'] ?? null,
         );
 
         return response()->json([
@@ -127,6 +129,7 @@ class CashSessionController extends ApiController
 
         $data = $request->validate([
             'counted_amount' => ['required', 'numeric', 'min:0', 'max:100000000'],
+            'lifecycle_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
@@ -135,6 +138,7 @@ class CashSessionController extends ApiController
             $data['counted_amount'],
             $data['notes'] ?? null,
             $user,
+            $data['lifecycle_permit'] ?? null,
         );
 
         return response()->json([

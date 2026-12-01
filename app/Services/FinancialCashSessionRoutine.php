@@ -137,9 +137,29 @@ final class FinancialCashSessionRoutine
                         END IF;
                         IF BINARY p_action = BINARY 'open' THEN
                             IF NOT opener_value OR p_actor <> p_collector OR p_minor <> 0
-                                OR p_account IS NOT NULL OR p_reference IS NOT NULL OR p_evidence IS NOT NULL THEN
+                                OR p_account IS NOT NULL OR p_reference IS NOT NULL THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session opening authority invalid';
                             END IF;
+                            SET after_payload=JSON_OBJECT('collector_id',p_collector,'square_id',p_square,'opening_minor',p_minor,'notes',p_notes);
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session lifecycle independent permit required';
+                            END IF;
+                            SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session lifecycle independent permit required';
+                            END IF;
+                            SET permit_doc=CAST(permit_payload AS JSON);
+                            SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(permit_doc)=11 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                                'operation',CONCAT('cash_session_',p_action),'scope','water','currency','YER',
+                                'actor_id',p_actor,'session_id',p_id,'effective_on',CAST(p_day AS CHAR),
+                                'period_id',p_period,'period_version',period_version,'fence_epoch',scope_epoch,'document',after_payload))
+                                AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session lifecycle permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(permit_ticket,CONCAT('cash_session_',p_action),p_actor,p_period,SHA2(permit_payload,256));
                         ELSE
                             IF NOT admin_value OR p_actor = p_collector OR p_minor <= 0
                                 OR NOT COALESCE(p_account > 0 AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
@@ -187,7 +207,7 @@ final class FinancialCashSessionRoutine
                         END IF;
                     ELSE
                         IF p_collector IS NOT NULL OR p_square IS NOT NULL OR p_account IS NOT NULL
-                            OR p_reference IS NOT NULL OR (BINARY p_action=BINARY 'close' AND p_evidence IS NOT NULL) THEN
+                            OR p_reference IS NOT NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session transition invalid';
                         END IF;
                         SELECT id, user_id, session_date, state, opening_amount
@@ -216,6 +236,29 @@ final class FinancialCashSessionRoutine
                             IF expected_value < 0 OR expected_value > 99999999999999 THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash session expected amount invalid';
                             END IF;
+                            SELECT JSON_OBJECT('collector_id',user_id,'session_date',CAST(session_date AS CHAR),
+                                'opened_at',CAST(opened_at AS CHAR),'opening_minor',CAST(opening_amount*100 AS SIGNED),
+                                'expected_minor',CAST(expected_value AS SIGNED),'counted_minor',p_minor,'notes',p_notes,'state',state)
+                                INTO after_payload FROM cash_sessions WHERE id=p_id FOR UPDATE;
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session lifecycle independent permit required';
+                            END IF;
+                            SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session lifecycle independent permit required';
+                            END IF;
+                            SET permit_doc=CAST(permit_payload AS JSON);
+                            SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(permit_doc)=11 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                                'operation',CONCAT('cash_session_',p_action),'scope','water','currency','YER',
+                                'actor_id',p_actor,'session_id',p_id,'effective_on',CAST(p_day AS CHAR),
+                                'period_id',p_period,'period_version',period_version,'fence_epoch',scope_epoch,'document',after_payload))
+                                AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash session lifecycle permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(permit_ticket,CONCAT('cash_session_',p_action),p_actor,p_period,SHA2(permit_payload,256));
                             UPDATE cash_sessions SET settlement_basis = 'physical_cash', expected_amount = expected_value / 100.00,
                                 counted_amount = p_minor / 100.00, variance_amount = (p_minor - expected_value) / 100.00,
                                 state = 'closed', closed_at = p_recorded, closing_notes = p_notes, updated_at = p_recorded WHERE id = p_id;
@@ -345,7 +388,7 @@ final class FinancialCashSessionRoutine
 
     public function open(User $collector, int $minor, ?int $square, ?string $notes,
         ?User $issuer = null, ?int $account = null, ?string $reference = null, ?string $evidence = null,
-        ?GatedTreasuryOpeningFundingWriter $writer = null): CashSession
+        ?GatedTreasuryOpeningFundingWriter $writer = null,?string $lifecyclePermit=null,?string $lifecyclePayload=null): CashSession
     {
         if ($issuer !== null && ($writer === null || ! $writer->allowsFunding($account, (int) $collector->id, (int) $issuer->id, $reference))) {
             throw new \DomainException('gated_collector_funding_writer_required');
@@ -357,11 +400,12 @@ final class FinancialCashSessionRoutine
                 'square_id'=>$square,'notes'=>$notes],$uuid);
             $evidence=json_encode(['permit'=>$permit,'payload'=>CashRefundPermitIssuer::payload($document)],JSON_THROW_ON_ERROR);
         }
+        if ($issuer===null) $evidence=self::lifecycleEnvelope($lifecyclePermit,$lifecyclePayload);
         try {
             $session = $this->call($issuer === null ? 'open' : 'fund', null, (int) ($issuer ?? $collector)->id,
                 (int) $collector->id, $square, $minor, $account, $reference, $evidence, $notes);
         } catch (\Throwable $error) {
-            if ($issuer===null) throw $error;
+            if ($issuer===null) throw new \DomainException('cash_session_lifecycle_permit_rejected',0,$error);
             throw new \DomainException('collector_funding_permit_rejected',0,$error);
         }
         if ($issuer!==null) {
@@ -373,6 +417,25 @@ final class FinancialCashSessionRoutine
             throw new \DomainException('cash_session_routine_mismatch');
         }
         return $session;
+    }
+
+    public static function lifecyclePayload(string $action,User $actor,?int $session,array $document): string
+    {
+        $context=FinancialWriteGate::currentContext();
+        $watermark=json_decode(DB::selectOne('SELECT '.CashRefundPermitIssuer::watermarkSql().' AS evidence')->evidence,
+            true,512,JSON_THROW_ON_ERROR);
+        return CashRefundPermitIssuer::payload(['operation'=>'cash_session_'.$action,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>(int)$actor->id,'session_id'=>$session,'effective_on'=>$context['effective_on'],
+            'period_id'=>$context['period_id'],'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],
+            'document'=>$document,'source_watermark'=>$watermark]);
+    }
+
+    private static function lifecycleEnvelope(?string $permit,?string $payload): string
+    {
+        if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit) || $payload===null) {
+            throw new \DomainException('cash_session_lifecycle_independent_permit_required');
+        }
+        return json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
     }
 
     public static function decisionPayload(CashSession $session, User $actor, bool $approve, ?string $notes): string
@@ -393,7 +456,7 @@ final class FinancialCashSessionRoutine
     public function transition(CashSession $expected, User $actor, string $action, ?int $minor, ?string $notes,
         ?string $permit=null,?string $payload=null): bool
     {
-        $evidence=null;
+        $evidence=$action==='close' ? self::lifecycleEnvelope($permit,$payload) : null;
         if ($action!=='close') {
             if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit) || $payload===null) {
                 throw new \DomainException('cash_session_decision_independent_permit_required');
@@ -403,7 +466,7 @@ final class FinancialCashSessionRoutine
         try {
             $actual = $this->call($action, (int) $expected->id, (int) $actor->id, null, null, $minor, null, null, $evidence, $notes);
         } catch (\PDOException $error) {
-            if ($action==='close') throw $error;
+            if ($action==='close') throw new \DomainException('cash_session_lifecycle_permit_rejected',0,$error);
             throw new \DomainException('cash_session_decision_permit_rejected',0,$error);
         }
         foreach ($expected->getDirty() as $key => $value) {
