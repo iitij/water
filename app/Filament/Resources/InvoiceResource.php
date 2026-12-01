@@ -425,7 +425,7 @@ class InvoiceResource extends Resource
                 \Filament\Actions\Action::make('correct_historical')
                     ->label('تصحيح فاتورة عداد مستبدل')
                     ->color('warning')
-                    ->visible(fn (Invoice $record) => $record->retired_meter_id && ! in_array($record->status, ['draft', 'cancelled'], true)
+                    ->visible(fn (Invoice $record) => config('database.financial_admin_bridge_worker')!==true && $record->retired_meter_id && ! in_array($record->status, ['draft', 'cancelled'], true)
                         && ! \App\Models\HistoricalInvoiceCorrection::where('replacement_invoice_id', $record->id)->exists()
                         && auth()->user()?->can('delete', $record) && auth()->user()?->can('create', Invoice::class))
                     ->fillForm(function (Invoice $record): array {
@@ -461,6 +461,7 @@ class InvoiceResource extends Resource
                     ])
                     ->requiresConfirmation()
                     ->action(function (Invoice $record, array $data): void {
+                        abort_if(config('database.financial_admin_bridge_worker')===true,403);
                         app(\App\Services\HistoricalInvoiceCorrectionService::class)->correctReadings(
                             $record, auth()->user(), $data['readings'], $data['reason'], $data['evidence']
                         );
@@ -533,7 +534,7 @@ class InvoiceResource extends Resource
                     ->label('إصدار فاتورة عداد')
                     ->icon('heroicon-o-calculator')
                     ->color('primary')
-                    ->visible(fn () => auth()->user()?->can('create', Invoice::class))
+                    ->visible(fn () => config('database.financial_admin_bridge_worker')!==true && auth()->user()?->can('create', Invoice::class))
                     ->form([
                         \App\Filament\Actions\ProspectiveInvoiceAction::identity(),
                         Forms\Components\Select::make('subscriber_id')
@@ -615,6 +616,11 @@ class InvoiceResource extends Resource
     public static function getRelations(): array
     {
         return [];
+    }
+
+    public static function canCreate(): bool
+    {
+        return config('database.financial_admin_bridge_worker')!==true && parent::canCreate();
     }
 
     public static function getPages(): array

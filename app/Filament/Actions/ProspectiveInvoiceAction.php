@@ -27,6 +27,7 @@ final class ProspectiveInvoiceAction
 
     public static function issue(Subscriber $subscriber, ?Meter $meter, array $data): Invoice
     {
+        abort_if(config('database.financial_admin_bridge_worker')===true,403,'يتم إصدار الفاتورة عند اعتماد القراءة.');
         Gate::authorize('create', Invoice::class);
         try {
             return app(ProspectiveInvoiceEntry::class)->issue(auth()->user(), $subscriber, $meter,
@@ -40,9 +41,14 @@ final class ProspectiveInvoiceAction
     {
         Gate::authorize('delete', $invoice);
         try {
+            if (config('database.financial_admin_bridge_worker')===true) {
+                app(\App\Services\FinancialAdminBridge::class)->execute('invoice_cancel',(int)$invoice->id,[
+                    'reason'=>$data['reason'],'operation_uuid'=>$data['operation_uuid']]);
+                return $invoice->fresh();
+            }
             return app(ProspectiveInvoiceEntry::class)->cancel(auth()->user(), $invoice, $data['reason'],
                 $data['operation_uuid'] ?? null, 'web');
-        } catch (ConflictHttpException $error) {
+        } catch (\DomainException|ConflictHttpException $error) {
             throw ValidationException::withMessages(['data' => $error->getMessage()]);
         }
     }

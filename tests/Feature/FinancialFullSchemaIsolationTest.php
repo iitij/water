@@ -2426,6 +2426,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $prior=[];
                 foreach ($settings as $key=>$value) $prior[$key]=config($key);
                 $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$payload);
+                $operation=$intent['authority']['financial_request']['operation'];
+                $body=$intent['body'];
+                $expectedStatus=match($action) {'receipt_void_request'=>202,'cash_receipt'=>201,default=>200};
                 $header=\App\Services\FinancialAdminActionProof::HEADER;
                 $url=$settings['financial_candidate.reading_invoice_authority_url'];
                 try {
@@ -2450,9 +2453,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $tampered['financial_request']['arguments']['evidence']='Changed evidence not approved by administrator';
                         $this->postJson('/api/financial-authority/reading-invoice',$tampered,[$header=>$proof])->assertForbidden();
                         $response=$this->postJson('/api/financial-authority/reading-invoice',$intent['authority'],[$header=>$proof])
-                            ->assertOk()->assertJsonPath('operation',$action);
-                        $identityKey=$subject===null?'operation_uuid':'subject';
-                        $identity=$subject??$payload['operation_uuid'];
+                            ->assertOk()->assertJsonPath('operation',$operation);
+                        $identityKey=$operation==='receipt_void_reject'?'request_id':($subject===null?'operation_uuid':'subject');
+                        $identity=$operation==='receipt_void_reject'?(string)$body['request_id']:($subject??$intent['authority']['financial_request']['arguments']['uuid']);
                         $response->assertJsonPath($identityKey,$identity);
                         $ticket=$response->json('permit');
                     } finally {
@@ -2462,26 +2465,26 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         app('auth')->forgetGuards();
                     }
                     $calls=0;
-                    \Illuminate\Support\Facades\Http::fake([$url=>function($request) use ($header,$proof,$intent,$ticket,$action,$identityKey,$identity,&$calls) {
+                    \Illuminate\Support\Facades\Http::fake([$url=>function($request) use ($header,$proof,$intent,$ticket,$operation,$identityKey,$identity,&$calls) {
                         $calls++;
                         $this->assertTrue($request->hasHeader($header,$proof));
                         $this->assertFalse($request->hasHeader('Authorization'));
                         $this->assertEquals($intent['authority'],$request->data());
-                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$action,$identityKey=>$identity],200);
+                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,$identityKey=>$identity],200);
                     }]);
                     config(['database.financial_http_write_worker'=>true]);
                     $path='/'.$intent['path'];
-                    $this->postJson($path,array_replace($payload,['evidence'=>'Changed unsigned evidence']),[$header=>$proof])->assertForbidden();
+                    $this->postJson($path,array_replace($body,['evidence'=>'Changed unsigned evidence']),[$header=>$proof])->assertForbidden();
                     app('auth')->forgetGuards();
                     $this->postJson('/api/payments',[],[$header=>$proof])->assertForbidden();
                     app('auth')->forgetGuards();
-                    $result=$this->postJson($path,$payload,[$header=>$proof])->assertOk()->json();
+                    $result=$this->postJson($path,$body,[$header=>$proof])->assertStatus($expectedStatus)->json();
                     $this->assertSame(1,$calls);
                     $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$ticket))->sole()->consumed_at);
                     app('auth')->forgetGuards();
-                    $retry=$this->postJson($path,$payload,[$header=>$proof]);
+                    $retry=$this->postJson($path,$body,[$header=>$proof]);
                     if ($action==='cash_session_decision') $retry->assertStatus(409);
-                    else $retry->assertOk();
+                    else $retry->assertStatus($expectedStatus);
                     $this->assertSame(1,$calls);
                     return $result;
                 } finally {
@@ -4143,13 +4146,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($voidPath,array_replace($intent,['reason'=>'Altered request reason','void_permit'=>$voidRequestPermit]),$requestHeaders)->assertStatus(409);
                 $this->assertEquals($voidBefore,DB::table('payments')->where('id',$reversalPayment->id)->sole());
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$voidRequestPermit),'consumed_at'=>null]);
-                $requestId=$withAuthorityReply('receipt_void_request',$requestArguments,$voidRequestPermit,$requestHeaders,
-                    function() use ($voidPath,$intent,$requestHeaders) {
-                        $id=$this->postJson($voidPath,$intent,$requestHeaders)->assertStatus(202)->assertJsonPath('pending_approval',true)->json('request_id');
-                        $this->postJson($voidPath,$intent,$requestHeaders)->assertStatus(202)->assertJsonPath('request_id',$id);
-                        return $id;
-                    });
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$voidRequestPermit))->sole()->consumed_at);
+                $adminVoid=$adminAction($actor,'receipt_void_request',(int)$reversalPayment->id,$intent);
+                $this->assertTrue($adminVoid['pending_approval']);
+                $requestId=$adminVoid['request_id'];
+                $this->assertNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$voidRequestPermit))->sole()->consumed_at);
                 $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)->assertJsonPath('request_id', $requestId);
                 $intentProof = \App\Models\AuditEvent::query()->where('event','financial.void_intent')
                     ->where('after->payment_id',(int) $reversalPayment->id)->sole();
@@ -4319,13 +4319,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits', [
                     'ticket_hash' => hash('sha256', $authority['permit']), 'consumed_at' => null,
                 ]);
-                $withAuthorityReply('receipt_void',['id'=>(int)$reversalPayment->id,'uuid'=>$decision['operation_uuid'],
-                    'reason'=>$intent['reason'],'notes'=>$decision['notes'],'request_id'=>(int)$requestId],
-                    $authority['permit'],$reviewHeaders,function() use ($decisionPath,$decision,$reviewHeaders) {
-                        $this->postJson($decisionPath,$decision,$reviewHeaders)->assertOk();
-                        $this->postJson($decisionPath,$decision,$reviewHeaders)->assertOk();
-                    });
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $authority['permit']))->sole()->consumed_at);
+                $adminAction($receiver,'receipt_void_approve',(int)$reversalPayment->id,
+                    array_replace($decision,['request_id'=>(int)$requestId,'request_reason'=>$intent['reason']]));
+                $this->assertNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $authority['permit']))->sole()->consumed_at);
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
                 $this->assertDatabaseCount('financial_posting_operations', 23);
                 $this->assertDatabaseCount('financial_posting_events', 26);
@@ -4470,12 +4466,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cancelAuthority['permit']),
                     'consumed_at'=>null]);
                 app('auth')->forgetGuards();
-                $withAuthorityReply('invoice_cancel',['id'=>(int)$reversalInvoice->id,'uuid'=>$cancel['operation_uuid'],
-                    'reason'=>$cancel['reason']],$cancelAuthority['permit'],$requestHeaders,function() use ($cancelPath,$cancel,$requestHeaders) {
-                    $this->postJson($cancelPath,$cancel,$requestHeaders)->assertOk()->assertJsonPath('invoice.status','cancelled');
-                    $this->postJson($cancelPath,$cancel,$requestHeaders)->assertOk()->assertJsonPath('invoice.status','cancelled');
-                });
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelAuthority['permit']))->sole()->consumed_at);
+                $adminCancel=$adminAction($actor,'invoice_cancel',(int)$reversalInvoice->id,$cancel);
+                $this->assertSame('cancelled',$adminCancel['invoice']['status']);
+                $this->assertNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelAuthority['permit']))->sole()->consumed_at);
                 $cancelAudit = \App\Models\AuditEvent::query()->where('event','invoice.cancelled')
                     ->where('after->reason',$cancel['reason'])->sole();
                 $this->assertSame('internal',$cancelAudit->source);
@@ -4768,8 +4761,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'payment_method' => 'cash', 'payment_date' => '2027-01-31',
                     'sync_uuid' => '69999999-9999-4999-8999-999999999999'];
                 $creditReceiptAuthority = $issueCashPermit($actor, $creditReceipt);
-                $creditReceiptId = $this->postJson('/api/payments', $creditReceipt + ['cash_permit' => $creditReceiptAuthority['permit']], $requestHeaders)
-                    ->assertCreated()->json('payment.id');
+                $adminReceipt=$creditReceipt;
+                unset($adminReceipt['subscriber_id']);
+                $adminReceipt+=['cash_session_id'=>null,'invoice_id'=>null,'meter_id'=>null,'reference_number'=>null,'reason'=>null,'notes'=>null];
+                $creditReceiptId=$adminAction($actor,'cash_receipt',(int)$autoSubscriber->id,$adminReceipt)['payment']['id'];
                 $ledger = app(\App\Services\TransactionService::class);
                 $this->assertSame(30, $ledger->accountBalanceMinor($autoSubscriber));
                 $refundPath = '/api/payments/'.$creditReceiptId.'/refund';
@@ -4856,15 +4851,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertStringContainsString('Financial permit missing, expired, used or mismatched',$error->getMessage());
                 }
                 $this->assertSame($beforeBankRefund,$bankRefundState());
-                $refundResult=$withAuthorityReply('bank_refund',['id'=>(int)$creditReceiptId,'account'=>(int)$bankId,'minor'=>10,
-                    'reference'=>$refundPayload['disbursement_reference'],'day'=>$refundPayload['disbursed_on'],
-                    'uuid'=>$refundPayload['operation_uuid'],'reason'=>$refundPayload['reason'],'evidence'=>$refundPayload['evidence']],
-                    $refundTicket,$reviewHeaders,function() use ($refundPath,$refundPayload,$reviewHeaders) {
-                        $result=$this->postJson($refundPath,$refundPayload,$reviewHeaders)->assertOk()->json();
-                        $this->postJson($refundPath,$refundPayload,$reviewHeaders)->assertOk()->assertJsonPath('refund.id',$result['refund']['id']);
-                        return $result;
-                    });
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$refundTicket))->sole()->consumed_at);
+                $refundResult=$adminAction($receiver,'receipt_refund',(int)$creditReceiptId,
+                    array_replace($refundPayload,['treasury_account_id'=>(int)$bankId]));
+                $this->assertNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$refundTicket))->sole()->consumed_at);
                 $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$refundPayload['operation_uuid'])->count());
                 $this->assertDatabaseHas('audit_events',['event'=>'payment.refunded','entity_id'=>(string)$refundResult['refund']['id']]);
                 $this->assertDatabaseHas('audit_events',['event'=>'treasury.posted','entity_id'=>(string)$refundResult['posting']['id']]);
@@ -5104,15 +5093,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertStringContainsString('Financial permit missing, expired, used or mismatched',$error->getMessage());
                 }
                 $this->assertDatabaseCount('payment_account_transfers',0);
-                $transferResult=$withAuthorityReply('receipt_transfer',['id'=>(int)$misallocatedId,
-                    'destination'=>(int)$transferPayload['to_subscriber_id'],'uuid'=>$transferPayload['operation_uuid'],
-                    'reason'=>$transferPayload['reason'],'evidence'=>$transferPayload['evidence']],
-                    $transferTicket,$reviewHeaders,function() use ($transferPath,$transferPayload,$reviewHeaders) {
-                        $result=$this->postJson($transferPath,$transferPayload,$reviewHeaders)->assertOk()->json();
-                        $this->postJson($transferPath,$transferPayload,$reviewHeaders)->assertOk()->assertJsonPath('transfer.id',$result['transfer']['id']);
-                        return $result;
-                    });
-                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$transferTicket))->sole()->consumed_at);
+                $transferResult=$adminAction($receiver,'receipt_transfer',(int)$misallocatedId,
+                    array_replace($transferPayload,['to_subscriber_id'=>(int)$autoSubscriber->id]));
+                $this->assertNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$transferTicket))->sole()->consumed_at);
                 $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('transfer.id', $transferResult['transfer']['id']);
                 $this->assertDatabaseCount('payment_account_transfers', 1);

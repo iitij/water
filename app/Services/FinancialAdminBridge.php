@@ -36,7 +36,12 @@ final class FinancialAdminBridge
             $proof=FinancialAdminActionProof::sign($actor,$intent);
             $response=Http::acceptJson()->asJson()->withHeaders([FinancialAdminActionProof::HEADER=>$proof])
                 ->withoutRedirecting()->connectTimeout(3)->timeout(25)->post(rtrim($url,'/').'/'.$intent['path'],$intent['body']);
-            if ($response->status()!==200 || !is_array($response->json()))
+            $expected=match($action) {
+                'receipt_void_request'=>202,
+                'cash_receipt'=>201,
+                default=>200,
+            };
+            if ($response->status()!==$expected || !is_array($response->json()))
                 throw new DomainException('admin_bridge_action_rejected');
             return $response->json();
         } catch (\Throwable) {

@@ -30,22 +30,37 @@ final class FinancialAdminActionProof
             'shortage_propose_loss'=>['reason','evidence'],
             'shortage_approve_loss'=>[],
             'collection_late_reject'=>['approve','evidence'],
+            'receipt_void_request'=>['intent_uuid','reason'],
+            'receipt_void_immediate'=>['operation_uuid','reason'],
+            'receipt_void_approve'=>['approve','request_id','operation_uuid','notes','request_reason'],
+            'receipt_void_reject'=>['approve','request_id','notes'],
+            'invoice_cancel'=>['operation_uuid','reason'],
+            'receipt_refund'=>['operation_uuid','treasury_account_id','amount','disbursement_reference','method','disbursed_on','reason','evidence','disbursement_confirmed'],
+            'receipt_transfer'=>['operation_uuid','to_subscriber_id','reason','evidence','no_new_cash_movement'],
+            'cash_receipt'=>['sync_uuid','payment_date','cash_session_id','invoice_id','meter_id','amount','payment_method','reference_number','reason','notes'],
             default=>throw new DomainException('admin_action_kind'),
         };
         if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
             throw new DomainException('admin_action_fields');
         foreach ($data as $key=>$value) {
-            if (in_array($key,['accept','approve'],true)) {
+            if (in_array($key,['accept','approve','disbursement_confirmed','no_new_cash_movement'],true)) {
                 if (!is_bool($value)) throw new DomainException('admin_action_fields');
-            } elseif (in_array($key,['account_id','treasury_account_id'],true)) {
+            } elseif (in_array($key,['account_id','treasury_account_id','request_id','to_subscriber_id','cash_session_id','invoice_id','meter_id'],true)) {
+                if ($value===null && in_array($key,['cash_session_id','invoice_id','meter_id'],true)) continue;
                 if (!is_int($value) || $value<=0) throw new DomainException('admin_action_fields');
-            } elseif ($key==='notes' && $value===null) {
+            } elseif ($value===null && (in_array($key,['notes','reference_number'],true) || ($action==='cash_receipt' && $key==='reason'))) {
                 continue;
             } elseif (!is_string($value)) throw new DomainException('admin_action_fields');
             else $data[$key]=trim($value);
         }
-        if (isset($data['operation_uuid'])) $data['operation_uuid']=strtolower($data['operation_uuid']);
-        if (array_key_exists('notes',$data) && $data['notes']==='') $data['notes']=null;
+        foreach (['operation_uuid','intent_uuid','sync_uuid'] as $key) if (isset($data[$key])) $data[$key]=strtolower($data[$key]);
+        foreach (['notes','reference_number'] as $key) if (array_key_exists($key,$data) && $data[$key]==='') $data[$key]=null;
+        if ($action==='cash_receipt' && $data['reason']==='') $data['reason']=null;
+        if (($action==='receipt_void_approve' && $data['approve']!==true)
+            || ($action==='receipt_void_reject' && $data['approve']!==false)
+            || ($action==='receipt_refund' && ($data['disbursement_confirmed']!==true || !in_array($data['method'],['treasury_cash','bank_transfer'],true)))
+            || ($action==='receipt_transfer' && $data['no_new_cash_movement']!==true)
+            || ($action==='cash_receipt' && $data['payment_method']!=='cash')) throw new DomainException('admin_action_fields');
         if ($action==='collection_late_reject' && $data['approve']!==false) throw new DomainException('admin_action_fields');
         $path=match($action) {
             'cash_count'=>'api/treasury/accounts/'.$id.'/cash-counts',
@@ -58,6 +73,12 @@ final class FinancialAdminActionProof
             'shortage_propose_loss'=>'api/cash-sessions/'.$id.'/shortage/loss-proposal',
             'shortage_approve_loss'=>'api/cash-sessions/'.$id.'/shortage/loss-approval',
             'collection_late_reject'=>'api/late-receipt-reviews/'.$id.'/decide',
+            'receipt_void_request','receipt_void_immediate'=>'api/payments/'.$id.'/void',
+            'receipt_void_approve','receipt_void_reject'=>'api/payments/'.$id.'/void-decision',
+            'invoice_cancel'=>'api/invoices/'.$id.'/cancel',
+            'receipt_refund'=>'api/payments/'.$id.'/refund',
+            'receipt_transfer'=>'api/payments/'.$id.'/transfer-account',
+            'cash_receipt'=>'api/payments',
         };
         $args=match($action) {
             'cash_count'=>['id'=>$id,'amount'=>$data['counted_amount'],'reference'=>$data['reference'],'evidence'=>$data['evidence']],
@@ -75,8 +96,30 @@ final class FinancialAdminActionProof
             'shortage_propose_loss'=>['id'=>$id,'reason'=>$data['reason'],'evidence'=>$data['evidence']],
             'shortage_approve_loss'=>['id'=>$id],
             'collection_late_reject'=>['id'=>$id,'evidence'=>$data['evidence']],
+            'receipt_void_request'=>['id'=>$id,'uuid'=>$data['intent_uuid'],'reason'=>$data['reason']],
+            'receipt_void_immediate'=>['id'=>$id,'uuid'=>$data['operation_uuid'],'reason'=>$data['reason'],'notes'=>null,'request_id'=>null],
+            'receipt_void_approve'=>['id'=>$id,'uuid'=>$data['operation_uuid'],'reason'=>$data['request_reason'],'notes'=>$data['notes'],'request_id'=>$data['request_id']],
+            'receipt_void_reject'=>['id'=>$id,'request_id'=>$data['request_id'],'notes'=>$data['notes']],
+            'invoice_cancel'=>['id'=>$id,'uuid'=>$data['operation_uuid'],'reason'=>$data['reason']],
+            'receipt_refund'=>['id'=>$id,'account'=>$data['treasury_account_id'],
+                'minor'=>\App\Support\FinancialAmount::validated($data['amount'],'refund')->minor,
+                'reference'=>$data['disbursement_reference'],'day'=>$data['disbursed_on'],'uuid'=>$data['operation_uuid'],
+                'reason'=>$data['reason'],'evidence'=>$data['evidence']],
+            'receipt_transfer'=>['id'=>$id,'destination'=>$data['to_subscriber_id'],'uuid'=>$data['operation_uuid'],
+                'reason'=>$data['reason'],'evidence'=>$data['evidence']],
+            'cash_receipt'=>['subscriber_id'=>$id,'amount'=>\App\Support\FinancialAmount::validated($data['amount'])->decimal(),
+                'uuid'=>$data['sync_uuid'],'day'=>$data['payment_date'],'session_id'=>$data['cash_session_id'],
+                'invoice_id'=>$data['invoice_id'],'meter_id'=>$data['meter_id'],'reference'=>$data['reference_number'],
+                'reason'=>$data['reason'],'notes'=>$data['notes'],'deferred'=>false],
         };
-        return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$action,'arguments'=>$args]]];
+        $operation=match($action) {
+            'receipt_void_immediate','receipt_void_approve'=>'receipt_void',
+            'receipt_refund'=>$data['method']==='treasury_cash'?'cash_refund':'bank_refund',
+            default=>$action,
+        };
+        if ($action==='receipt_void_approve') unset($data['request_reason']);
+        if ($action==='cash_receipt') $data['subscriber_id']=$id;
+        return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$operation,'arguments'=>$args]]];
     }
 
     private static function canonical(array $value): array
@@ -154,7 +197,7 @@ final class FinancialAdminActionProof
     {
         if (config('database.financial_http_write_worker')!==true) throw new DomainException('admin_action_runtime_role');
         $p=self::decode($request);
-        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide)\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];
@@ -166,7 +209,8 @@ final class FinancialAdminActionProof
             throw new DomainException('admin_action_authority_role');
         $p=self::decode($request);
         if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment','cash_session_decision','cash_handover',
-                'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject'],true)
+                'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject',
+                'receipt_void_request','receipt_void','receipt_void_reject','invoice_cancel','cash_refund','bank_refund','receipt_transfer','cash_receipt'],true)
             || !hash_equals($p['authority'],self::hash($body)) || !hash_equals($p['authority'],self::hash($request->json()->all())))
             throw new DomainException('admin_action_authority_binding');
         return $p['actor'];
