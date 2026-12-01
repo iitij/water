@@ -2324,12 +2324,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             }
             try {
                 // The valid counted permit cannot be repurposed as a new cash handover.
-                $proof = app(\App\Services\CollectionSettlementSignature::class)->verifyCurrent($document, $countedIssuer, $signature);
-                $payload = \App\Services\CollectionSettlementPermitIssuer::payload($proof);
-                $beforePayments = DB::table('payments')->orderBy('id')->get()->all();
+                $countedSignatureProof = app(\App\Services\CollectionSettlementSignature::class)->verifyCurrent($document, $countedIssuer, $signature);
+                $countedSignedPayload = \App\Services\CollectionSettlementPermitIssuer::payload($countedSignatureProof);
+                $countedBeforePayments = DB::table('payments')->orderBy('id')->get()->all();
                 try {
                     app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
-                        function (array $context) use ($submitted, $receiver, $countedPermit, $payload, $decisionPayload): void {
+                        function (array $context) use ($submitted, $receiver, $countedPermit, $countedSignedPayload, $decisionPayload): void {
                             $source = DB::table('late_receipt_reviews')->where('id', $submitted['id'])->lockForUpdate()->sole();
                             $recorded = now()->utc()->format('Y-m-d H:i:s');
                             $number = app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', now('Asia/Aden')->format('Ym'));
@@ -2339,7 +2339,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                     $source->invoice_id, $source->collector_id, null, $number,
                                     \App\Support\FinancialAmount::parse($source->amount)->minor, $source->payment_date,
                                     $source->payment_method, $source->reference_number, $source->notes, $source->reason,
-                                    $source->sync_uuid, $recorded, $countedPermit, $payload]);
+                                    $source->sync_uuid, $recorded, $countedPermit, $countedSignedPayload]);
                                 $paymentId = (int) $stmt->fetchColumn();
                             } finally {
                                 $stmt->closeCursor();
@@ -2357,7 +2357,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertSame(1644, (int) $error->errorInfo[1]);
                     $this->assertStringContainsString('Collection approval independent permit mismatch', $error->getMessage());
                 }
-                $this->assertEquals($beforePayments, DB::table('payments')->orderBy('id')->get()->all());
+                $this->assertEquals($countedBeforePayments, DB::table('payments')->orderBy('id')->get()->all());
                 $this->assertDatabaseHas('financial_operation_permits', [
                     'ticket_hash' => hash('sha256', $countedPermit), 'consumed_at' => null, 'settlement_receipt_id' => null,
                 ]);
