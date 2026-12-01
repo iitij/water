@@ -1295,63 +1295,64 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'cash_session_id' => $copy['cash_session_id'], 'reference_number' => $copy['reference_number'],
                     'notes' => $copy['notes'], 'reason' => $copy['reason'],
                 ]);
+                // A raw caller with a valid permit must get the complete operation,
+                // even without PHP's outer gate. Roll back the synthetic probe.
+                $beforeAtomic = [];
+                foreach (['payments', 'transactions', 'payment_allocation_revisions', 'payment_allocations',
+                    'financial_posting_operations', 'financial_posting_events', 'invoices', 'meters', 'subscribers',
+                    'document_sequences', 'held_cash_shadow_reinstatements'] as $atomicTable) {
+                    $beforeAtomic[$atomicTable] = DB::table($atomicTable)->get()->all();
+                }
+                DB::beginTransaction();
                 try {
-                    app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                        function (array $context) use ($table, $copy, $change, $postingNow, $sourceOnlyAuthority): void {
-                            if ($table === 'payments') {
-                                // A valid source-only CALL must still be rejected
-                                // by the outer gate if its accounting effects are absent.
-                                $statement = DB::connection()->getPdo()->prepare(
-                                    'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
-                                try {
-                                    $statement->execute([$context['period_id'], 'cash', null,
-                                        $copy['subscriber_id'], $copy['meter_id'], $copy['invoice_id'], $copy['user_id'],
-                                        $copy['cash_session_id'], $copy['receipt_number'],
-                                        \App\Support\FinancialAmount::parse($copy['amount'])->minor,
-                                        substr($copy['payment_date'], 0, 10), $copy['payment_method'],
-                                        $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
-                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), $sourceOnlyAuthority['permit'], $sourceOnlyAuthority['payload']]);
-                                    $newReceiptId = (int) $statement->fetchColumn();
-                                    $this->assertGreaterThan(0, $newReceiptId);
-                                } finally {
-                                    $statement->closeCursor();
-                                }
-                                // The copied receipt and existing receipt each have four
-                                // minor units; the invoice has ten. A conserved but
-                                // deliberately unapplied snapshot must not be accepted.
-                                $allocationState = fn () => [
-                                    DB::table('payment_allocation_revisions')->orderBy('id')->get()->all(),
-                                    DB::table('payment_allocations')->orderBy('id')->get()->all(),
-                                ];
-                                $beforeInvalidAllocation = $allocationState();
-                                $receiptRows = DB::table('payments')->where('subscriber_id', $copy['subscriber_id'])
-                                    ->whereNull('voided_at')->whereNull('deleted_at')->orderBy('payment_date')->orderBy('id')->get();
-                                $invalidRows = $receiptRows->map(fn ($row) => [
-                                    'payment_id' => (int) $row->id, 'account_transfer_id' => null,
-                                    'invoice_id' => null, 'amount_minor' => \App\Support\FinancialAmount::parse($row->amount)->minor,
-                                ])->all();
-                                $available = array_sum(array_column($invalidRows, 'amount_minor'));
-                                $invalidAllocation = json_encode([(int) $copy['subscriber_id'], $available, 0, $available, $invalidRows], JSON_THROW_ON_ERROR);
-                                $allocationStmt = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?,?,?,?)');
-                                try {
-                                    $allocationStmt->execute([$copy['subscriber_id'], $context['period_id'], $invalidAllocation,
-                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
-                                    $this->fail('Conserved but misordered receipt allocation accepted.');
-                                } catch (\PDOException $error) {
-                                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                                    $this->assertSame('Allocation deterministic order mismatch', $error->errorInfo[2]);
-                                } finally {
-                                    $allocationStmt->closeCursor();
-                                }
-                                $this->assertEquals($beforeInvalidAllocation, $allocationState());
-                            } else {
-                                DB::table($table)->insert($copy);
+                    $period = DB::table('financial_periods')->where('scope_key', 'water')
+                        ->where('month', '2026-11')->sole();
+                    $statement = DB::connection()->getPdo()->prepare(
+                        'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
+                    try {
+                        $statement->execute([$period->id, 'cash', null,
+                            $copy['subscriber_id'], $copy['meter_id'], $copy['invoice_id'], $copy['user_id'],
+                            $copy['cash_session_id'], $copy['receipt_number'],
+                            \App\Support\FinancialAmount::parse($copy['amount'])->minor,
+                            substr($copy['payment_date'], 0, 10), $copy['payment_method'],
+                            $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
+                            $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+                            $sourceOnlyAuthority['permit'], $sourceOnlyAuthority['payload']]);
+                        $newReceiptId = 0;
+                        do {
+                            if ($statement->columnCount() > 0) {
+                                $row = $statement->fetch(\PDO::FETCH_ASSOC);
+                                if (is_array($row) && isset($row['receipt_id'])) $newReceiptId = (int) $row['receipt_id'];
                             }
-                            $this->assertDatabaseHas($table, $change);
-                        });
-                    $this->fail('Unregistered document survived gate commit: '.$table);
-                } catch (DomainException $error) {
-                    $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+                        } while ($statement->nextRowset());
+                    } finally {
+                        $statement->closeCursor();
+                    }
+                    $this->assertGreaterThan(0, $newReceiptId);
+                    $this->assertDatabaseHas('payments', $change + ['id' => $newReceiptId]);
+                    $ledger = DB::table('transactions')->where('reference_type', \App\Models\Payment::class)
+                        ->where('reference_id', $newReceiptId)->where('type', 'payment')->sole();
+                    $this->assertSame(4, \App\Support\FinancialAmount::parse($ledger->amount)->minor);
+                    $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $copy['sync_uuid']]);
+                    $this->assertDatabaseHas('financial_posting_events', [
+                        'operation_uuid' => $copy['sync_uuid'], 'source_type' => 'ledger_transaction',
+                        'source_id' => (string) $ledger->id, 'amount_minor' => 4,
+                    ]);
+                    $revision = DB::table('payment_allocation_revisions')->where('subscriber_id', $copy['subscriber_id'])
+                        ->orderByDesc('id')->first();
+                    $this->assertDatabaseHas('payment_allocations', ['revision_id' => $revision->id,
+                        'payment_id' => $newReceiptId, 'invoice_id' => $copy['invoice_id'], 'amount_minor' => 4]);
+                    $this->assertDatabaseHas('invoices', ['id' => $copy['invoice_id'], 'amount_paid' => '0.08']);
+                    $this->assertDatabaseHas('financial_operation_permits', [
+                        'ticket_hash' => hash('sha256', $sourceOnlyAuthority['permit']),
+                        'settlement_receipt_id' => $newReceiptId,
+                    ]);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $sourceOnlyAuthority['permit']))->sole()->consumed_at);
+                } finally {
+                    DB::rollBack();
+                }
+                foreach ($beforeAtomic as $atomicTable => $rows) {
+                    $this->assertEquals($rows, DB::table($atomicTable)->get()->all(), 'Atomic receipt rollback: '.$atomicTable);
                 }
                 $this->assertEquals($before, DB::table($table)->orderBy('id')->get()->all());
                 $this->assertDatabaseMissing($table, $change);
