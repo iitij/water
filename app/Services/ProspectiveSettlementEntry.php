@@ -122,7 +122,7 @@ final class ProspectiveSettlementEntry
             }
             $source = $this->source('late_receipt_reviews', $id);
             $result = app(GatedCountedCashWriter::class)->allocate($actor, $id, $source->payment_date,
-                $reference, $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable());
+                $reference, $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable(), $data['authorization'] ?? null);
             return ['review' => $result['review']];
         });
     }
