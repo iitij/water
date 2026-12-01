@@ -3326,6 +3326,51 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $authority['permit']),
                     'operation_type' => 'receipt_void', 'consumed_at' => null]);
                 app('auth')->forgetGuards();
+                // Test the database boundary without the PHP financial gate.
+                // A caught error followed by COMMIT must preserve every effect and ticket.
+                $rawVoid = [$voidPeriod, $reversalPayment->id, $receiver->id, $intent['reason'],
+                    $decision['notes'], 'approval', now()->utc()->format('Y-m-d H:i:s'),
+                    $decision['operation_uuid'], $requestId, $authority['permit'], $authority['payload']];
+                $callVoid = static function (array $args): void {
+                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_void_receipt_atomic(?,?,?,?,?,?,?,?,?,?,?)');
+                    try {
+                        $stmt->execute($args);
+                        do {
+                            if ($stmt->columnCount() > 0) $stmt->fetchAll();
+                        } while ($stmt->nextRowset());
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                };
+                DB::transaction(function () use ($callVoid, $rawVoid): void {
+                    try {
+                        $callVoid(array_replace($rawVoid, [4 => 'Altered raw decision evidence']));
+                        $this->fail('Raw caller repurposed an independent receipt void permit.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644, (int) $error->errorInfo[1]);
+                        $this->assertSame('Receipt void independent permit mismatch', $error->errorInfo[2]);
+                    }
+                });
+                $this->assertEquals($beforeAtomicVoid, $voidState());
+                $this->assertDatabaseHas('financial_operation_permits', [
+                    'ticket_hash' => hash('sha256', $authority['permit']), 'consumed_at' => null,
+                ]);
+                DB::beginTransaction();
+                try {
+                    $callVoid($rawVoid);
+                    $this->assertTrue($reversalPayment->fresh()->isVoided());
+                    $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $decision['operation_uuid']]);
+                    $this->assertDatabaseHas('transactions', ['reference_type' => \App\Models\Payment::class,
+                        'reference_id' => $reversalPayment->id, 'type' => 'payment_reversal', 'amount' => '-0.04']);
+                    $this->assertSame(-10, app(\App\Services\TransactionService::class)->accountBalanceMinor($reversalSubscriber));
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $authority['permit']))->sole()->consumed_at);
+                } finally {
+                    DB::rollBack();
+                }
+                $this->assertEquals($beforeAtomicVoid, $voidState());
+                $this->assertDatabaseHas('financial_operation_permits', [
+                    'ticket_hash' => hash('sha256', $authority['permit']), 'consumed_at' => null,
+                ]);
                 $this->postJson($decisionPath, $decision + ['void_permit' => $authority['permit']], $reviewHeaders)->assertOk();
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $authority['permit']))->sole()->consumed_at);
                 $this->postJson($decisionPath, $decision, $reviewHeaders)->assertOk();
