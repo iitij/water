@@ -19,7 +19,21 @@ use Illuminate\Support\Facades\DB;
 final class HeldCashReleaseProposalService
 {
     public function propose(User $actor, int $accountId, int $creditId, int $minor,
-        string $uuid, string $reference, string $evidence, DateTimeImmutable $now): array
+        string $uuid, string $reference, string $evidence, DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->proposeProcess($actor,$accountId,$creditId,$minor,$uuid,$reference,$evidence,$now,$permit,null);
+    }
+
+    public function prepareProposal(User $actor,int $accountId,int $creditId,int $minor,string $uuid,string $reference,
+        string $evidence,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->proposeProcess($actor,$accountId,$creditId,$minor,$uuid,$reference,$evidence,$now,null,$connection)['permit'];
+    }
+
+    private function proposeProcess(User $actor,int $accountId,int $creditId,int $minor,string $uuid,string $reference,
+        string $evidence,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         $reference = mb_strtoupper(trim($reference));
         $evidence = trim($evidence);
@@ -28,7 +42,7 @@ final class HeldCashReleaseProposalService
             && mb_strlen($reference) >= 3 && mb_strlen($reference) <= 150
             && mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
         return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
-            function (array $proof) use ($actor, $accountId, $creditId, $minor, $uuid, $reference, $evidence): array {
+            function (array $proof) use ($actor, $accountId, $creditId, $minor, $uuid, $reference, $evidence,$permit,$verifier): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
                 $credit = $this->credit($proof, $creditId);
@@ -46,6 +60,7 @@ final class HeldCashReleaseProposalService
                     'effective_on' => $proof['effective_on'], 'reference' => $reference, 'evidence' => $evidence,
                 ];
                 if ($old !== null) {
+                    $this->need($verifier===null,'held_release_document_permit_source');
                     foreach ($row as $key => $value) {
                         $this->need((string) $old->$key === (string) $value, 'held_release_proposal_conflict');
                     }
@@ -60,8 +75,13 @@ final class HeldCashReleaseProposalService
                 // a financial posting operation or a receipt sync identifier.
                 $this->need(! DB::table('held_cash_release_proposals')->where('reference', $reference)->exists(),
                     'held_release_proposal_conflict');
+                $authority=null;
+                if ($verifier!==null || FinancialHeldCashRoutine::enabled()) {
+                    $authority=FinancialHeldCashRoutine::releaseDocumentAuthority('release_propose',$row,(int)$actor->id,$accountId,$creditId,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
                 if (FinancialHeldCashRoutine::enabled()) {
-                    app(FinancialHeldCashRoutine::class)->releaseProposal($row);
+                    app(FinancialHeldCashRoutine::class)->releaseProposal($row,$authority);
                     $this->verifyAudit('treasury.held_release_proposed', $uuid, $row, 'proposed_by');
                     FinancialWriteGate::recordHeldReleaseDocument('proposal', $uuid, $accountId);
                 } else {
@@ -72,12 +92,25 @@ final class HeldCashReleaseProposalService
             });
     }
 
-    public function withdraw(User $actor, int $accountId, string $uuid, string $evidence, DateTimeImmutable $now): array
+    public function withdraw(User $actor,int $accountId,string $uuid,string $evidence,DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->withdrawProcess($actor,$accountId,$uuid,$evidence,$now,$permit,null);
+    }
+
+    public function prepareWithdrawal(User $actor,int $accountId,string $uuid,string $evidence,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->withdrawProcess($actor,$accountId,$uuid,$evidence,$now,null,$connection)['permit'];
+    }
+
+    private function withdrawProcess(User $actor,int $accountId,string $uuid,string $evidence,DateTimeImmutable $now,
+        ?string $permit,?int $verifier): array
     {
         $evidence = trim($evidence);
         $this->need(mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
         return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
-            function (array $proof) use ($actor, $accountId, $uuid, $evidence): array {
+            function (array $proof) use ($actor, $accountId, $uuid, $evidence,$permit,$verifier): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
                 $proposal = DB::table('held_cash_release_proposals')->where('operation_uuid', $uuid)->lockForUpdate()->first();
@@ -95,14 +128,20 @@ final class HeldCashReleaseProposalService
                     'effective_on' => $proof['effective_on'], 'evidence' => $evidence];
                 $old = DB::table('held_cash_release_withdrawals')->where('proposal_uuid', $uuid)->lockForUpdate()->first();
                 if ($old !== null) {
+                    $this->need($verifier===null,'held_release_document_permit_source');
                     foreach ($row as $key => $value) {
                         $this->need((string) $old->$key === (string) $value, 'held_release_withdrawal_conflict');
                     }
                     $this->verifyAudit('treasury.held_release_withdrawn', $uuid, (array) $old, 'withdrawn_by');
                     return $this->result($row, false);
                 }
+                $authority=null;
+                if ($verifier!==null || FinancialHeldCashRoutine::enabled()) {
+                    $authority=FinancialHeldCashRoutine::releaseDocumentAuthority('release_withdraw',$row,(int)$actor->id,$accountId,(int)$proposal->credit_id,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
                 if (FinancialHeldCashRoutine::enabled()) {
-                    app(FinancialHeldCashRoutine::class)->releaseWithdrawal($row, $accountId, (int) $proposal->credit_id);
+                    app(FinancialHeldCashRoutine::class)->releaseWithdrawal($row, $accountId, (int) $proposal->credit_id,$authority);
                     $this->verifyAudit('treasury.held_release_withdrawn', $uuid, $row, 'withdrawn_by');
                     FinancialWriteGate::recordHeldReleaseDocument('withdrawal', $uuid, $accountId);
                 } else {
@@ -118,9 +157,17 @@ final class HeldCashReleaseProposalService
      * A distinct approver must review the exact still-current proposal.
      */
     public function recordRelease(User $actor, int $accountId, string $proposalUuid, string $uuid,
-        string $evidence, DateTimeImmutable $now): array
+        string $evidence, DateTimeImmutable $now,?string $permit=null): array
     {
-        return $this->release($actor, $accountId, $proposalUuid, $uuid, $evidence, $now, false);
+        return $this->release($actor, $accountId, $proposalUuid, $uuid, $evidence, $now, false,$permit);
+    }
+
+    public function prepareShadowDecision(User $actor,int $accountId,string $proposalUuid,string $uuid,
+        string $evidence,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->release($actor,$accountId,$proposalUuid,$uuid,$evidence,$now,false,null,$connection)['permit'];
     }
 
     /** Candidate only, never activate existing shadow history. */
@@ -131,11 +178,11 @@ final class HeldCashReleaseProposalService
     }
 
     private function release(User $actor, int $accountId, string $proposalUuid, string $uuid,
-        string $evidence, DateTimeImmutable $now, bool $active, ?string $permit = null): array
+        string $evidence, DateTimeImmutable $now, bool $active, ?string $permit = null,?int $verifier=null): array
     {
         return $this->journalCommand($actor, $accountId, $uuid, $evidence, $now,
             fn (array $proof, array $state): array => $this->releasePlanLocked($actor,$proposalUuid,$proof,$state),
-            $active,$proposalUuid,$permit);
+            $active,$proposalUuid,$permit,$verifier);
     }
 
     private function releasePlanLocked(User $actor, string $proposalUuid, array $proof, array $state): array
@@ -210,13 +257,13 @@ final class HeldCashReleaseProposalService
     }
 
     private function journalCommand(User $actor, int $accountId, string $uuid, string $evidence,
-        DateTimeImmutable $now, callable $plan, bool $active = false, ?string $proposalUuid = null, ?string $permit = null): array
+        DateTimeImmutable $now, callable $plan, bool $active = false, ?string $proposalUuid = null, ?string $permit = null,?int $verifier=null): array
     {
         $evidence = trim($evidence);
         $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1
             && mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
         return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
-            function (array $proof) use ($actor, $uuid, $evidence, $plan, $active, $proposalUuid, $permit): array {
+            function (array $proof) use ($actor, $uuid, $evidence, $plan, $active, $proposalUuid, $permit,$verifier): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
                 $state = $this->journalState($proof);
@@ -250,10 +297,16 @@ final class HeldCashReleaseProposalService
                     $this->need($row['kind'] === 'release' && ! DB::table('held_cash_release_journal')
                         ->where('credit_id', $row['credit_id'])->exists(), 'active_held_release_no_shadow_adoption');
                 }
+                $authority=null;
+                if (!$active && ($verifier!==null || FinancialHeldCashRoutine::enabled())) {
+                    $this->need($row['kind']==='release','held_release_restricted_activation_unavailable');
+                    $authority=FinancialHeldCashRoutine::releaseDocumentAuthority('release_decide',$row,(int)$actor->id,$proof['account_id'],$row['credit_id'],$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
                 if (FinancialHeldCashRoutine::enabled()) {
                     $this->need($row['kind'] === 'release', 'held_release_restricted_activation_unavailable');
                     $routine=app(FinancialHeldCashRoutine::class);
-                    $journalId=$active ? $routine->activateRelease($row,$proof,$permit) : $routine->shadowReleaseDecision($row);
+                    $journalId=$active ? $routine->activateRelease($row,$proof,$permit) : $routine->shadowReleaseDecision($row,$authority);
                     FinancialWriteGate::recordHeldReleaseDocument($active ? 'active' : 'journal', $uuid, $proof['account_id']);
                 } else {
                     $journalId = DB::table('held_cash_release_journal')->insertGetId($row);

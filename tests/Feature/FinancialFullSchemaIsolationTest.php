@@ -2789,17 +2789,34 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $stmt->execute([$releasePeriod,'release_propose',$actor->id,$releaseCreditId,null,$releaseUuid,
                                 $toId,1,$releaseRef,$releaseEvidence,$date,'2026-11-25 08:30:00',null]);
                         } finally { $stmt->closeCursor(); }
-                        $this->assertDatabaseHas('held_cash_release_proposals',['operation_uuid'=>$releaseUuid]);
+                        $this->fail('Unsigned held release proposal accepted.');
                     });
-                $this->fail('Untracked held release proposal committed.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_held_release_mismatch',$error->getMessage());
+                $this->fail('Unsigned held release proposal committed.');
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Held release document independent permit required',$error->errorInfo[2]);
             }
             $this->assertDatabaseMissing('held_cash_release_proposals',['operation_uuid'=>$releaseUuid]);
             $this->assertDatabaseMissing('audit_events',['event'=>'treasury.held_release_proposed','entity_id'=>$releaseUuid]);
+            $releaseTicket=$issueIndependentPermit($actor,fn($principal)=>$releaseService->prepareProposal($principal,$toId,$releaseCreditId,1,$releaseUuid,$releaseRef,$releaseEvidence,$postingNow));
+            try {
+                $releaseService->propose($actor,$toId,$releaseCreditId,1,$releaseUuid,$releaseRef,$releaseEvidence,$postingNow);
+                $this->fail('Missing held release permit accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_release_document_independent_permit_required',$error->getMessage());
+            }
+            try {
+                $releaseService->propose($actor,$toId,$releaseCreditId,1,$releaseUuid,$releaseRef,$releaseEvidence.' changed',$postingNow,$releaseTicket);
+                $this->fail('Changed held release evidence accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_release_document_permit_rejected',$error->getMessage());
+            }
+            $this->assertDatabaseMissing('held_cash_release_proposals',['operation_uuid'=>$releaseUuid]);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$releaseTicket),'consumed_at'=>null]);
             $releaseProposal = fn () => $releaseService->propose($actor,$toId,$releaseCreditId,1,$releaseUuid,
-                $releaseRef,$releaseEvidence,$postingNow);
+                $releaseRef,$releaseEvidence,$postingNow,$releaseTicket);
             $this->assertTrue($releaseProposal()['created']);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$releaseTicket))->sole()->consumed_at);
             $this->assertFalse($releaseProposal()['created']);
             $withdrawEvidence = 'Synthetic independent withdrawal of non-operative release';
             try {
@@ -2809,8 +2826,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame('held_release_withdrawal_identity',$error->getMessage());
             }
             $this->actingAs(\App\Models\User::query()->findOrFail($receiver->id),'sanctum');
-            $withdraw = fn () => $releaseService->withdraw($receiver,$toId,$releaseUuid,$withdrawEvidence,$postingNow);
+            $withdrawTicket=$issueIndependentPermit($receiver,fn($principal)=>$releaseService->prepareWithdrawal($principal,$toId,$releaseUuid,$withdrawEvidence,$postingNow));
+            $withdraw = fn () => $releaseService->withdraw($receiver,$toId,$releaseUuid,$withdrawEvidence,$postingNow,$withdrawTicket);
             $this->assertTrue($withdraw()['created']);
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$withdrawTicket))->sole()->consumed_at);
             $this->assertFalse($withdraw()['created']);
             $this->assertDatabaseHas('held_cash_release_withdrawals',['proposal_uuid'=>$releaseUuid,'withdrawn_by'=>$receiver->id]);
             $this->assertDatabaseCount('held_cash_release_journal',0);
@@ -2913,8 +2932,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $proposer = \App\Models\User::query()->findOrFail($actor->id);
             $approver = \App\Models\User::query()->findOrFail($receiver->id);
             $this->actingAs($proposer,'sanctum');
+            $decisionProposalTicket=$issueIndependentPermit($proposer,fn($principal)=>$releaseService->prepareProposal($principal,$toId,$releaseCreditId,1,$decisionProposal,
+                'QA-HELD-SHADOW-DECISION',$releaseEvidence,$postingNow));
             $this->assertTrue($releaseService->propose($proposer,$toId,$releaseCreditId,1,$decisionProposal,
-                'QA-HELD-SHADOW-DECISION',$releaseEvidence,$postingNow)['created']);
+                'QA-HELD-SHADOW-DECISION',$releaseEvidence,$postingNow,$decisionProposalTicket)['created']);
             try {
                 $releaseService->recordRelease($proposer,$toId,$decisionProposal,$decisionUuid,$decisionEvidence,$postingNow);
                 $this->fail('Proposer approved own shadow release.');
@@ -2928,6 +2949,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_release_journal_proposal',$error->getMessage());
             }
+            $shadowTicket=$issueIndependentPermit($approver,fn($principal)=>$releaseService->prepareShadowDecision($principal,$toId,$decisionProposal,$decisionUuid,$decisionEvidence,$postingNow));
+            try {
+                $releaseService->recordRelease($approver,$toId,$decisionProposal,$decisionUuid,$decisionEvidence,$postingNow);
+                $this->fail('Unsigned shadow release accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_release_document_independent_permit_required',$error->getMessage());
+            }
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$shadowTicket),'consumed_at'=>null]);
             // The prior approved shadow-only fixture is now extended to a
             // genuine independent active release on this same unused credit.
             // No privileged fixture insertion is used for the activation.

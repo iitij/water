@@ -146,6 +146,26 @@ final class FinancialHeldCashRoutine
                             END IF;
                             CALL financial_consume_operation_permit(release_ticket,'held_release_activation',p_actor,p_period,SHA2(release_payload,256));
                             SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(release_payload,'$[12]'));
+                        ELSE
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release document independent permit required';
+                            END IF;
+                            SET authority_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET authority_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(authority_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(authority_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release document independent permit required';
+                            END IF;
+                            SET authority_doc=CAST(authority_payload AS JSON);
+                            SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.document.evidence'));
+                            SET authority_kind=CONCAT('held_',p_kind);
+                            SELECT fence_epoch INTO authority_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO authority_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(authority_doc)=11 AND JSON_CONTAINS(authority_doc,JSON_OBJECT(
+                                'operation',authority_kind,'scope','water','currency','YER','actor_id',p_actor,
+                                'credit_id',p_target,'account_id',p_other,'period_id',p_period,'period_version',authority_version,
+                                'fence_epoch',authority_epoch,'effective_on',CAST(p_day AS CHAR))),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release document permit mismatch';
+                            END IF;
                         END IF;
                         IF NOT COALESCE(p_actor>0 AND p_target>0 AND p_other>0 AND (BINARY p_kind IN (BINARY 'release_decide',BINARY 'release_activate') OR p_assignment IS NULL)
                             AND p_stamp IS NULL AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 20 AND 4000,0)
@@ -318,6 +338,13 @@ final class FinancialHeldCashRoutine
                                 'revision_id',CAST(release_revision AS SIGNED),'period_id',CAST(p_period AS SIGNED),
                                 'allocation_hash',release_hash,'applied_minor',CAST(release_applied AS SIGNED),
                                 'effective_on',CAST(p_day AS CHAR),'evidence',p_evidence);
+                        END IF;
+                        IF BINARY p_kind<>BINARY 'release_activate' THEN
+                            IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(authority_doc,'$.document'),release_proof)
+                                AND JSON_CONTAINS(release_proof,JSON_EXTRACT(authority_doc,'$.document')),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held release document permit mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(authority_ticket,authority_kind,p_actor,p_period,SHA2(authority_payload,256));
                         END IF;
                         INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                             VALUES (p_actor,CASE WHEN BINARY p_kind IN (BINARY 'release_decide',BINARY 'release_activate') THEN 'treasury.held_release_journal_recorded'
@@ -663,31 +690,47 @@ final class FinancialHeldCashRoutine
         }
     }
 
-    public function shadowReleaseDecision(array $row): int
+    public static function releaseDocumentAuthority(string $kind,array $row,int $actor,int $account,int $credit,
+        ?string $permit,?int $verifier): string
+    {
+        $context=FinancialWriteGate::currentContext();
+        $operation='held_'.$kind;
+        $payload=CashRefundPermitIssuer::payload(['operation'=>$operation,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>$actor,'credit_id'=>$credit,'account_id'=>$account,'period_id'=>$context['period_id'],
+            'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],'effective_on'=>$context['effective_on'],
+            'document'=>$row]);
+        if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,$actor,$context['period_id'],$payload,$operation);
+        if (!is_string($permit) || !preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('held_release_document_independent_permit_required');
+        }
+        return json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
+    }
+
+    public function shadowReleaseDecision(array $row,string $authority): int
     {
         if ($row['kind'] !== 'release' || ! is_string($row['proposal_uuid'])) {
             throw new \DomainException('held_release_journal_kind');
         }
         $id = $this->call('release_decide', $row['operation_uuid'], $row['actor_id'], $row['credit_id'],
-            assignment: $row['proposal_uuid'], other: $row['treasury_account_id'], evidence: $row['evidence'],
+            assignment: $row['proposal_uuid'], other: $row['treasury_account_id'], evidence: $authority,
             date: $row['effective_on']);
         if ($id === null || $id<=0) throw new \DomainException('held_cash_routine_result_missing');
         $this->verify('held_cash_release_journal', $row, $id);
         return $id;
     }
 
-    public function releaseProposal(array $row): void
+    public function releaseProposal(array $row,string $authority): void
     {
         $this->call('release_propose', $row['operation_uuid'], $row['proposed_by'], $row['credit_id'],
             other: $row['treasury_account_id'], minor: $row['amount_minor'], reference: $row['reference'],
-            evidence: $row['evidence'], date: $row['effective_on']);
+            evidence: $authority, date: $row['effective_on']);
         $this->verify('held_cash_release_proposals', $row);
     }
 
-    public function releaseWithdrawal(array $row, int $accountId, int $creditId): void
+    public function releaseWithdrawal(array $row, int $accountId, int $creditId,string $authority): void
     {
         $this->call('release_withdraw', $row['proposal_uuid'], $row['withdrawn_by'], $creditId,
-            other: $accountId, evidence: $row['evidence'], date: $row['effective_on']);
+            other: $accountId, evidence: $authority, date: $row['effective_on']);
         $actual = DB::table('held_cash_release_withdrawals')->where('proposal_uuid', $row['proposal_uuid'])->lockForUpdate()->sole();
         foreach ($row as $key => $value) {
             if ((string) $actual->$key !== (string) $value) throw new \DomainException('held_cash_routine_result_mismatch');
@@ -803,6 +846,11 @@ final class FinancialHeldCashRoutine
             } while ($statement->nextRowset());
             if ($result===null) throw new \DomainException('held_cash_routine_result_missing');
             return $result['id']===null?null:(int)$result['id'];
+        } catch (\PDOException $error) {
+            if (in_array($kind,['release_propose','release_withdraw','release_decide'],true)) {
+                throw new \DomainException('held_release_document_permit_rejected',0,$error);
+            }
+            throw $error;
         } finally {
             $statement->closeCursor();
         }
