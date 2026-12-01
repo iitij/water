@@ -192,16 +192,30 @@ final class TreasuryBankReconciliation extends Page
         ];
         if ($late) $fields[] = TextInput::make('review_reference')->label('مرجع مراجعة السند المتأخر')
             ->required()->minLength(3)->maxLength(150);
+        if (config('database.financial_admin_bridge_worker')===true) {
+            $fields[]=TextInput::make('settlement_issuer')->label('معرف مصدر دليل التسوية المستقل')
+                ->required()->rules(['regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/']);
+            $fields[]=Textarea::make('settlement_signature')->label('التوقيع المستقل لدليل التسوية')
+                ->required()->rules(['size:88'])->helperText('أدخل التوقيع الصادر عن مصدر الدليل المعتمد؛ لا يُنشأ التوقيع داخل واجهة الإدارة.');
+        }
         return Action::make($late ? 'clear_late_bank' : 'clear_claim')
             ->label($late ? 'اعتماد التحصيل البنكي المتأخر' : 'اعتماد التحصيل غير النقدي')
-            ->visible(fn (): bool => self::canAccess() && self::enabled('noncash_settlements')
-                && config('database.financial_admin_bridge_worker')!==true)
+            ->visible(fn (): bool => self::canAccess() && self::enabled('noncash_settlements'))
             ->form($fields)->requiresConfirmation()
             ->action(fn (array $data) => $this->bankAction(function (User $actor) use ($data, $late): void {
-                abort_unless(self::enabled('noncash_settlements') && config('database.financial_admin_bridge_worker')!==true, 403);
+                abort_unless(self::enabled('noncash_settlements'), 403);
                 $line = $this->line((int) $data['line_id']);
                 $common = ['statement_id' => (int) $line->bank_statement_id, 'line_id' => (int) $line->id,
                     'evidence' => $data['evidence']];
+                if (config('database.financial_admin_bridge_worker')===true) {
+                    $common['authorization']=['issuer'=>$data['settlement_issuer'],'signature'=>$data['settlement_signature']];
+                    $payload=$late?$common+['evidence_reference'=>$data['review_reference'],'bank_clearance_reference'=>$data['reference']]
+                        :$common+['reference'=>$data['reference']];
+                    app(\App\Services\FinancialAdminBridge::class)->execute($late?'collection_late_bank_clear':'collection_claim_clear',
+                        (int)$data['claim_id'],$payload);
+                    $this->statementId=(int)$line->bank_statement_id;
+                    return;
+                }
                 $entry = app(ProspectiveSettlementEntry::class);
                 if ($late) {
                     $entry->clearBank($actor, (int) $data['claim_id'], $common + [

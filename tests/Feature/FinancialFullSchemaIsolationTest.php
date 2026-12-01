@@ -5764,7 +5764,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 // Exercise the new permit transport internally with two real PDO identities.
                 $signedSettlement = function (string $kind, int $id, int $destination, ?int $lineId, string $day,
                     string $reference, ?string $bankReference, string $evidence, string $uuid)
-                    use ($db, $use, $verifierSettings, $receiver): array {
+                    use ($db, $use, $verifierSettings, $receiver,$adminAction): array {
                     $pair = sodium_crypto_sign_keypair();
                     $issuer = 'qa-collection-settlement';
                     $settings = array_replace($verifierSettings, [
@@ -5913,18 +5913,35 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             }
                             $this->assertEquals($rawBefore, $rawSnapshot());
                         }
-                        $result = $execute($authorization);
-                        $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $permit))->sole()->consumed_at);
-                        $this->assertDatabaseHas('financial_operation_permits', [
-                            'ticket_hash' => hash('sha256', $permit),
-                            'settlement_receipt_id' => $result['payment_id'] ?? $result['review']['payment_id'],
-                            'settlement_kind' => $kind, 'settlement_reference' => $reference,
-                            'settlement_bank_reference' => $bankReference, 'settlement_evidence_hash' => hash('sha256', $evidence),
+                        if (in_array($kind,['claim','late_bank'],true)) {
+                            // Execute the actual positive settlement via the signed
+                            // administration boundary and independent HTTPS permit.
+                            $payload=['statement_id'=>$destination,'line_id'=>$lineId,'evidence'=>$evidence,
+                                'authorization'=>['issuer'=>$issuer,'signature'=>$signature]];
+                            $payload+=$kind==='claim'?['reference'=>$reference]
+                                :['evidence_reference'=>$reference,'bank_clearance_reference'=>$bankReference];
+                            $result=$adminAction($receiver,$kind==='claim'?'collection_claim_clear':'collection_late_bank_clear',$id,$payload);
+                            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$permit),'consumed_at'=>null]);
+                            $receipt=$result['payment_id']??$result['review']['payment_id'];
+                            $consumed=DB::table('financial_operation_permits')->where('settlement_receipt_id',$receipt)->sole();
+                            $this->assertNotNull($consumed->consumed_at);
+                            $ticketHash=$consumed->ticket_hash;
+                            $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$uuid)->count());
+                        } else {
+                            $result=$execute($authorization);
+                            $ticketHash=hash('sha256',$permit);
+                            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',$ticketHash)->sole()->consumed_at);
+                            $this->assertTrue($result['registry_created']);
+                            $after=$snapshot();
+                            $this->assertFalse($execute($authorization)['registry_created']);
+                            $this->assertSame($after,$snapshot());
+                        }
+                        $this->assertDatabaseHas('financial_operation_permits',[
+                            'ticket_hash'=>$ticketHash,
+                            'settlement_receipt_id'=>$result['payment_id']??$result['review']['payment_id'],
+                            'settlement_kind'=>$kind,'settlement_reference'=>$reference,
+                            'settlement_bank_reference'=>$bankReference,'settlement_evidence_hash'=>hash('sha256',$evidence),
                         ]);
-                        $this->assertTrue($result['registry_created']);
-                        $after = $snapshot();
-                        $this->assertFalse($execute($authorization)['registry_created']);
-                        $this->assertSame($after, $snapshot());
                         return $result;
                     } finally {
                         $use('runtime');
