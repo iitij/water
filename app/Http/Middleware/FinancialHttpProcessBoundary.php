@@ -40,9 +40,16 @@ final class FinancialHttpProcessBoundary
         $enforce = ! app()->environment('testing')
             || config('database.financial_test_http_process_boundary') === true;
         if (count($selected) > 1 || in_array('review', $selected, true)
-            || in_array('close', $selected, true) || in_array('refund_verifier', $selected, true)) {
+            || in_array('close', $selected, true)) {
             abort(503);
         }
+        if ($roles['refund_verifier']) {
+            // The independent verifier never dispatches the general API
+            // or activity-writing authentication middleware.
+            abort_unless($request->path()===\App\Services\ReadingInvoiceAuthorityEndpoint::PATH,503);
+            return app(\App\Services\ReadingInvoiceAuthorityEndpoint::class)->respond($request);
+        }
+        abort_if($request->path()===\App\Services\ReadingInvoiceAuthorityEndpoint::PATH,403);
         if ($bound && $enforce && $selected === []) abort(503);
 
         if ($roles['bank_import']) app(\App\Services\FinancialBankImportBoundary::class)->admit($request);
