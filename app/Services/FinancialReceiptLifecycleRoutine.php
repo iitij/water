@@ -261,7 +261,7 @@ final class FinancialReceiptLifecycleRoutine
             CREATE PROCEDURE financial_void_receipt_atomic(
                 IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED,
                 IN p_reason TEXT, IN p_notes TEXT, IN p_via VARCHAR(16), IN p_stamp DATETIME,
-                IN p_uuid VARCHAR(36), IN p_request BIGINT UNSIGNED)
+                IN p_uuid VARCHAR(36), IN p_request BIGINT UNSIGNED, IN p_permit CHAR(64), IN p_payload LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER
             BEGIN
                 DECLARE subscriber_value BIGINT UNSIGNED;
@@ -283,6 +283,8 @@ final class FinancialReceiptLifecycleRoutine
                 DECLARE registry_bytes LONGTEXT;
                 DECLARE registry_stamp VARCHAR(32);
                 DECLARE prior_audit BIGINT UNSIGNED;
+                DECLARE void_document JSON;
+                DECLARE source_uuid_value VARCHAR(36);
                 SAVEPOINT water_void_atomic;
                 ROLLBACK TO SAVEPOINT water_void_atomic;
                 BEGIN
@@ -309,8 +311,8 @@ final class FinancialReceiptLifecycleRoutine
                         OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void destination invalid';
                     END IF;
-                    SELECT p.subscriber_id,p.meter_id,COALESCE(p.meter_id,p.retired_meter_id),p.amount*100,x.id
-                        INTO subscriber_value,meter_value,original_meter,minor_value,original_entry
+                    SELECT p.subscriber_id,p.meter_id,COALESCE(p.meter_id,p.retired_meter_id),p.amount*100,x.id,p.sync_uuid
+                        INTO subscriber_value,meter_value,original_meter,minor_value,original_entry,source_uuid_value
                         FROM payments p JOIN transactions x ON x.reference_id=p.id AND HEX(x.reference_type)='__PAYMENT_TYPE__'
                         AND x.type='payment' AND x.deleted_at IS NULL AND x.amount=p.amount
                         AND x.subscriber_id=p.subscriber_id AND x.meter_id<=>p.meter_id AND x.retired_meter_id<=>p.retired_meter_id
@@ -326,6 +328,22 @@ final class FinancialReceiptLifecycleRoutine
                                     'payment.void_rejected','payment.void_approved')) FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void approval request mismatch';
                     END IF;
+                    IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
+                        AND BINARY LEFT(p_payload,CHAR_LENGTH(CONCAT('water.receipt-void.v1',CHAR(10))))=
+                            BINARY CONCAT('water.receipt-void.v1',CHAR(10))
+                        AND JSON_VALID(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.receipt-void.v1',CHAR(10)))+1)),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt void independent permit mismatch';
+                    END IF;
+                    SET void_document=CAST(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.receipt-void.v1',CHAR(10)))+1) AS JSON);
+                    IF NOT COALESCE(JSON_LENGTH(void_document)=16 AND JSON_CONTAINS(void_document,JSON_OBJECT(
+                        'operation','receipt_void','scope','water','currency','YER','actor_id',p_actor,
+                        'receipt_id',p_id,'subscriber_id',subscriber_value,'amount_minor',minor_value,
+                        'source_uuid',source_uuid_value,'operation_uuid',p_uuid,'effective_on',CAST(day_value AS CHAR),
+                        'via',p_via,'reason',p_reason,'notes',p_notes,'request_id',p_request,
+                        'period_id',p_period,'period_version',version_value,'fence_epoch',epoch_value)),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt void independent permit mismatch';
+                    END IF;
+                    CALL financial_consume_operation_permit(p_permit,'receipt_void',p_actor,p_period,SHA2(p_payload,256));
                     SELECT COALESCE(MAX(id),0) INTO prior_audit FROM audit_events;
                     CALL financial_apply_source_ledger('payment_reversal',p_id,CONCAT('عكس الحركة المالية رقم ',original_entry),p_stamp,p_period);
                     CALL financial_apply_receipt_lifecycle(p_period,p_id,'void',p_actor,p_reason,NULL,p_via,p_stamp,p_stamp);
@@ -377,16 +395,22 @@ final class FinancialReceiptLifecycleRoutine
     }
 
     public function atomicVoid(Payment $payment, int $actor, string $reason, ?string $notes,
-        string $via, string $uuid, ?int $requestId): Payment
+        string $via, string $uuid, ?int $requestId, ?string $permit): Payment
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
         $stamp = now()->utc()->format('Y-m-d H:i:s');
-        $stmt = DB::connection()->getPdo()->prepare('CALL financial_void_receipt_atomic(?,?,?,?,?,?,?,?,?)');
+        if ($permit === null || ! preg_match('/\A[0-9a-f]{64}\z/', $permit)) {
+            throw new \DomainException('receipt_void_independent_permit_required');
+        }
+        $document = app(ReceiptVoidPermitIssuer::class)->locked(\App\Models\User::findOrFail($actor),
+            (int) $payment->id, $uuid, $reason, $notes, $requestId);
+        $payload = ReceiptVoidPermitIssuer::payload($document);
+        $stmt = DB::connection()->getPdo()->prepare('CALL financial_void_receipt_atomic(?,?,?,?,?,?,?,?,?,?,?)');
         $result = null;
         try {
             $stmt->execute([$context['period_id'], $payment->id, $actor, $reason, $notes,
-                $via, $stamp, $uuid, $requestId]);
+                $via, $stamp, $uuid, $requestId, $permit, $payload]);
             do {
                 if ($stmt->columnCount() > 0) {
                     foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
@@ -394,6 +418,11 @@ final class FinancialReceiptLifecycleRoutine
                     }
                 }
             } while ($stmt->nextRowset());
+        } catch (\PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0) === 1644 && in_array($error->errorInfo[2] ?? '', [
+                'Receipt void independent permit mismatch','Financial permit missing, expired, used or mismatched',
+            ], true)) throw new \DomainException('receipt_void_independent_permit_rejected', 0, $error);
+            throw $error;
         } finally {
             $stmt->closeCursor();
         }
