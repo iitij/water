@@ -114,7 +114,6 @@ final class ProspectiveReadingAutoInvoice
         $ids = array_column($data['pending'], 0);
         $permit = null;
         if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
-            && config('financial_candidate.reading_invoice_authority_url') !== null
             && ! DB::table('financial_posting_operations')->where('operation_uuid',$data['operation_uuid'])->exists()) {
             $permit = app(ReadingInvoiceAuthorityClient::class)->permit($reading,$actor,$data['operation_uuid']);
         }
