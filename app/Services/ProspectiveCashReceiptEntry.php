@@ -55,7 +55,7 @@ final class ProspectiveCashReceiptEntry
                 $invoiceId ?? (isset($data['invoice_id']) ? (int) $data['invoice_id'] : null),
                 isset($data['meter_id']) ? (int) $data['meter_id'] : null,
                 $data['reference_number'] ?? null, $data['reason'] ?? null, $data['notes'] ?? null,
-                $date, (bool) ($data['deferred_sync'] ?? false),
+                $date, (bool) ($data['deferred_sync'] ?? false), $data['cash_permit'] ?? null,
             )['payment'];
         } catch (DomainException $error) {
             throw new ConflictHttpException('تعذر ترحيل سند القبض: '.$error->getMessage(), $error);
