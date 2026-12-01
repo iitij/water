@@ -130,7 +130,6 @@ jobs:
           GRANT EXECUTE ON PROCEDURE water_test.financial_cancel_invoice_atomic TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_observation TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_attach_observation_image TO 'water_full_runtime'@'%';
-          GRANT EXECUTE ON PROCEDURE water_test.financial_capture_observation_intent TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_receipt_correction TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_transition_cash_session TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_treasury_custody TO 'water_full_runtime'@'%';

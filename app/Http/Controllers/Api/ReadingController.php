@@ -485,7 +485,7 @@ class ReadingController extends ApiController
                     'sync_uuid' => $data['sync_uuid'] ?? null,
                 ];
                 $created = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
-                    ? app(\App\Services\FinancialReadingRoutine::class)->record($readingData, $request->user())
+                    ? app(\App\Services\FinancialReadingRoutine::class)->record($readingData, $request->user(),$data['notes']??null)
                     : Reading::create($readingData);
 
                 app(ProspectiveReadingAutoInvoice::class)->capture($created, $request->user(), $data['notes'] ?? null);

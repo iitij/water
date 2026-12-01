@@ -40,7 +40,7 @@ final class FinancialReadingRoutine
         $record = <<<'SQL'
             (IN p_meter BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED, IN p_date DATE, IN p_observed DATE,
              IN p_current BIGINT, IN p_start DATE, IN p_end DATE, IN p_submitted_start DATE,
-             IN p_submitted_end DATE, IN p_uuid CHAR(36), IN p_recorded DATETIME)
+             IN p_submitted_end DATE, IN p_uuid CHAR(36), IN p_recorded DATETIME, IN p_notes TEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE scope_value VARCHAR(64) DEFAULT NULL;
                 DECLARE subscriber_value BIGINT UNSIGNED DEFAULT NULL;
@@ -95,6 +95,9 @@ final class FinancialReadingRoutine
                         p_current / 100.00 - previous_value, p_start, p_end, 'observation',
                         p_submitted_start, p_submitted_end, p_uuid, 0, p_recorded, p_recorded);
                     SET observed_id = LAST_INSERT_ID();
+                    -- The observation and its automatic-issuance intent must
+                    -- succeed or roll back together, including raw SQL calls.
+                    CALL financial_capture_observation_intent(observed_id,p_actor,p_notes,p_recorded);
                     RELEASE SAVEPOINT water_observation;
                     SELECT observed_id AS id;
                 END;
@@ -310,7 +313,7 @@ final class FinancialReadingRoutine
                 END;
             END
             SQL;
-        foreach ([self::RECORD => $record, self::IMAGE => $image, self::LINK => $link, self::INTENT => $intent] as $name => $sql) {
+        foreach ([self::INTENT => $intent, self::RECORD => $record, self::IMAGE => $image, self::LINK => $link] as $name => $sql) {
             $sql = str_replace('__AUTHORITY__', $authority, $sql);
             DB::unprepared('CREATE PROCEDURE '.$name.strtr($sql, [
                 '__USER_TYPE__' => strtoupper(bin2hex(User::class)), '__INVOICE_TYPE__' => strtoupper(bin2hex(Invoice::class)),
@@ -319,7 +322,7 @@ final class FinancialReadingRoutine
         }
     }
 
-    public function record(array $data, User $actor): Reading
+    public function record(array $data, User $actor,?string $notes=null): Reading
     {
         if (DB::transactionLevel() < 1 || config('database.financial_http_write_worker') !== true
             || (int) request()->user()?->id !== (int) $actor->id || $actor->isDisabled()) {
@@ -329,12 +332,20 @@ final class FinancialReadingRoutine
         abort_unless(! $actor->isDisabled() && ($actor->hasRole('super_admin') || $actor->can('Create:Reading')), 403);
         $current = ReadingQuantity::validated($data['current_reading'], 'current_reading');
         $previous = ReadingQuantity::validated($data['previous_reading'], 'previous_reading');
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::RECORD.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::RECORD.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         try {
             $statement->execute([$data['meter_id'], $actor->id, $data['reading_date'], $data['actual_reading_date'],
                 $current, $data['period_start'], $data['period_end'], $data['submitted_period_start'],
-                $data['submitted_period_end'], $data['sync_uuid'], now()->utc()->format('Y-m-d H:i:s')]);
-            $id = (int) $statement->fetchColumn();
+                $data['submitted_period_end'], $data['sync_uuid'], now()->utc()->format('Y-m-d H:i:s'),$notes]);
+            $id=null;
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    // The parent returns the observation ID after the private
+                    // intent routine returns its audit ID.
+                    if (array_key_exists('id',$row)) $id=(int)$row['id'];
+                }
+            } while ($statement->nextRowset());
+            if ($id===null || $id<=0) throw new \DomainException('observation_result_missing');
         } finally {
             $statement->closeCursor();
         }
@@ -356,14 +367,15 @@ final class FinancialReadingRoutine
             || (int) request()->user()?->id !== (int) $actor->id) {
             throw new \DomainException('observation_actor_invalid');
         }
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::INTENT.'(?,?,?,?)');
-        try {
-            $statement->execute([$reading->id, $actor->id, $notes, now()->utc()->format('Y-m-d H:i:s')]);
-            $id = (int) $statement->fetchColumn();
-        } finally {
-            $statement->closeCursor();
+        // Only verify the proof persisted by the observation parent. Do
+        // not independently create an intent for a previously saved row.
+        $audit=\App\Models\AuditEvent::query()->where('event','financial.reading_auto_invoice_intent')
+            ->where('entity_type',Reading::class)->where('entity_id',(string)$reading->id)->lockForUpdate()->sole();
+        if ((int)$audit->actor_user_id!==(int)$actor->id
+            || !array_key_exists('notes',$audit->after) || $audit->after['notes']!==$notes) {
+            throw new \DomainException('observation_atomic_intent_mismatch');
         }
-        return \App\Models\AuditEvent::query()->findOrFail($id);
+        return $audit;
     }
 
     public function image(Reading $reading, User $actor, string $path): void

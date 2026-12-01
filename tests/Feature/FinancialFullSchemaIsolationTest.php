@@ -4216,6 +4216,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
                 $this->assertNotNull($invoiceId);
                 $observationBefore = DB::table('readings')->where('id', $readingId)->sole();
+                $intentBefore=DB::table('audit_events')->where('event','financial.reading_auto_invoice_intent')->orderBy('id')->get()->all();
+                foreach ([false,true] as $transactional) {
+                    $call=fn()=>DB::statement('CALL financial_capture_observation_intent(?,?,?,?)',
+                        [$readingId,$actor->id,null,now()->utc()->format('Y-m-d H:i:s')]);
+                    try {
+                        if ($transactional) DB::transaction($call);
+                        else $call();
+                        $this->fail('Standalone observation intent was accepted.');
+                    } catch (\Illuminate\Database\QueryException $error) {
+                        $this->assertSame(1370,(int)$error->errorInfo[1]);
+                    }
+                    $this->assertEquals($intentBefore,DB::table('audit_events')->where('event','financial.reading_auto_invoice_intent')->orderBy('id')->get()->all());
+                    $this->assertEquals($observationBefore,DB::table('readings')->where('id',$readingId)->sole());
+                }
                 try {
                     DB::table('readings')->where('id', $readingId)->update(['current_reading' => '3.00']);
                     $this->fail('Original observation mutated by posting identity.');
