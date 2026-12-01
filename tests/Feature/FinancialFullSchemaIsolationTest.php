@@ -1454,7 +1454,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->fail('Allocation snapshot omitted existing credit.');
                 } catch (\PDOException $error) {
                     $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertSame('Allocation snapshot does not conserve money', $error->errorInfo[2]);
+                    $this->assertSame('Allocation deterministic order mismatch', $error->errorInfo[2]);
                 } finally {
                     $statement->closeCursor();
                 }
@@ -1467,6 +1467,32 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 return $paymentService->allocationPlanLocked($subscriber);
             });
             $this->assertSame(4, $plan['available']);
+            $unchangedPayload = json_encode([(int) $subscriber->id, $plan['available'],
+                array_sum($plan['paid']), $plan['available'] - array_sum($plan['paid']), $plan['rows']], JSON_THROW_ON_ERROR);
+            $unappliedRows = array_map(fn ($row) => array_replace($row, ['invoice_id' => null]), $plan['rows']);
+            $noncanonicalPayload = json_encode([(int) $subscriber->id, $plan['available'], 0,
+                $plan['available'], $unappliedRows], JSON_THROW_ON_ERROR);
+            foreach ([
+                ['financial_append_allocation_snapshot', [$subscriber->id, $periodId, $unchangedPayload, '2026-11-25 08:30:00'], 1644, 'Allocation snapshot unchanged'],
+                ['financial_append_allocation_snapshot', [$subscriber->id, $periodId, $noncanonicalPayload, '2026-11-25 08:30:00'], 1644, 'Allocation deterministic order mismatch'],
+                ['financial_persist_allocation_snapshot', [$subscriber->id, $periodId, $unchangedPayload, '2026-11-25 08:30:00', 0], 1370, null],
+            ] as [$routine, $arguments, $code, $message]) {
+                try {
+                    DB::transaction(function () use ($routine, $arguments): void {
+                        $stmt = DB::connection()->getPdo()->prepare('CALL '.$routine.'('.implode(',', array_fill(0, count($arguments), '?')).')');
+                        try {
+                            $stmt->execute($arguments);
+                        } finally {
+                            $stmt->closeCursor();
+                        }
+                    });
+                    $this->fail('Unchanged or noncanonical allocation accepted by runtime.');
+                } catch (\PDOException $error) {
+                    $this->assertSame($code, (int) $error->errorInfo[1]);
+                    if ($message !== null) $this->assertSame($message, $error->errorInfo[2]);
+                }
+                $this->assertEquals($allocationBefore, $allocationSnapshot());
+            }
             // The shared nonmonetary entrypoint cannot approve/prove a
             // receipt; the monetary decision helper has no runtime grant.
             foreach (['approve', 'prove'] as $action) {
@@ -2286,9 +2312,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $allocated = array_sum(array_column(array_filter($members, fn ($m) => $m['invoice_id'] !== null), 'amount_minor'));
                     $available = array_sum(array_column($members, 'amount_minor'));
                     $payload = json_encode([(int) $subscriber->id, $available, $allocated, $available-$allocated, $members], JSON_THROW_ON_ERROR);
-                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?,?,?,?)');
+                    // This synthetic restoration fixture is deliberately noncanonical and runs only as fixture administrator.
+                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_persist_allocation_snapshot(?,?,?,?,?)');
                     try {
-                        $stmt->execute([(int) $subscriber->id, $restorePeriod, $payload, '2026-11-25 08:30:00']);
+                        $stmt->execute([(int) $subscriber->id, $restorePeriod, $payload, '2026-11-25 08:30:00', 0]);
                         $id = (int) $stmt->fetchColumn();
                     } finally {
                         $stmt->closeCursor();
