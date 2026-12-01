@@ -2323,10 +2323,54 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app('auth')->forgetGuards();
             }
             try {
+                // The valid counted permit cannot be repurposed as a new cash handover.
+                $proof = app(\App\Services\CollectionSettlementSignature::class)->verifyCurrent($document, $countedIssuer, $signature);
+                $payload = \App\Services\CollectionSettlementPermitIssuer::payload($proof);
+                $beforePayments = DB::table('payments')->orderBy('id')->get()->all();
+                try {
+                    app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $postingNow,
+                        function (array $context) use ($submitted, $receiver, $countedPermit, $payload, $decisionPayload): void {
+                            $source = DB::table('late_receipt_reviews')->where('id', $submitted['id'])->lockForUpdate()->sole();
+                            $recorded = now()->utc()->format('Y-m-d H:i:s');
+                            $number = app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', now('Asia/Aden')->format('Ym'));
+                            $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
+                            try {
+                                $stmt->execute([$context['period_id'], 'late', $source->id, $source->subscriber_id, null,
+                                    $source->invoice_id, $source->collector_id, null, $number,
+                                    \App\Support\FinancialAmount::parse($source->amount)->minor, $source->payment_date,
+                                    $source->payment_method, $source->reference_number, $source->notes, $source->reason,
+                                    $source->sync_uuid, $recorded, $countedPermit, $payload]);
+                                $paymentId = (int) $stmt->fetchColumn();
+                            } finally {
+                                $stmt->closeCursor();
+                            }
+                            $this->assertGreaterThan(0, $paymentId);
+                            app(\App\Services\FinancialCollectionEvidenceRoutine::class)->decide('late', (int) $source->id, [
+                                'status' => 'approved', 'payment_id' => $paymentId, 'decided_by' => $receiver->id,
+                                'settlement_method' => 'separate_handover', 'evidence_reference' => $decisionPayload['evidence_reference'],
+                                'evidence' => $decisionPayload['evidence'], 'decided_at' => $recorded, 'updated_at' => $recorded,
+                            ]);
+                            $this->fail('Counted permit accepted for a separate cash handover.');
+                        });
+                    $this->fail('Mismatched settlement transaction committed.');
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                    $this->assertStringContainsString('Collection approval independent permit mismatch', $error->getMessage());
+                }
+                $this->assertEquals($beforePayments, DB::table('payments')->orderBy('id')->get()->all());
+                $this->assertDatabaseHas('financial_operation_permits', [
+                    'ticket_hash' => hash('sha256', $countedPermit), 'consumed_at' => null, 'settlement_receipt_id' => null,
+                ]);
                 $approvedCountedResponse = $treasuryHttp($decisionPath, $decisionPayload + ['authorization' => [
                     'permit' => $countedPermit, 'issuer' => $countedIssuer, 'signature' => $signature,
                 ]], $treasuryReceiverToken);
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $countedPermit))->sole()->consumed_at);
+                $this->assertDatabaseHas('financial_operation_permits', [
+                    'ticket_hash' => hash('sha256', $countedPermit),
+                    'settlement_receipt_id' => $approvedCountedResponse->json('review.payment_id'),
+                    'settlement_kind' => 'already_counted', 'settlement_reference' => $decisionPayload['evidence_reference'],
+                    'settlement_evidence_hash' => hash('sha256', $decisionPayload['evidence']),
+                ]);
             } finally {
                 config(['financial_candidate.settlement_source_public_keys' => $priorCountedKeys]);
             }
@@ -3665,6 +3709,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         }
                         $result = $execute($authorization);
                         $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $permit))->sole()->consumed_at);
+                        $this->assertDatabaseHas('financial_operation_permits', [
+                            'ticket_hash' => hash('sha256', $permit),
+                            'settlement_receipt_id' => $result['payment_id'] ?? $result['review']['payment_id'],
+                            'settlement_kind' => $kind, 'settlement_reference' => $reference,
+                            'settlement_bank_reference' => $bankReference, 'settlement_evidence_hash' => hash('sha256', $evidence),
+                        ]);
                         $this->assertTrue($result['registry_created']);
                         $after = $snapshot();
                         $this->assertFalse($execute($authorization)['registry_created']);
