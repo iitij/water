@@ -226,7 +226,8 @@ final class LateReceiptReviewService
             $decision = ['status' => $status, 'payment_id' => $paymentId, 'decided_by' => $actor->id,
                 'decided_at' => now(), 'settlement_method' => $method,
                 'evidence_reference' => $reference, 'evidence' => $evidence, 'updated_at' => now()];
-            if ($approve && $method === 'already_counted' && $gatedWriter instanceof GatedCountedCashWriter
+            if ($approve && (($method === 'already_counted' && $gatedWriter instanceof GatedCountedCashWriter)
+                || ($method === 'separate_handover' && $gatedWriter instanceof GatedCollectionWriter))
                 && FinancialWriteGate::hasBoundWriter()) {
                 $stored = DB::table('late_receipt_reviews')->where('id', $id)->lockForUpdate()->sole();
                 if ($stored->status !== 'approved' || (int) $stored->payment_id !== (int) $paymentId
@@ -310,9 +311,16 @@ final class LateReceiptReviewService
                 'amount_minor' => $this->receiptMinor($approved['amount']), 'received_on' => $receivedOn,
                 'reference' => $reference, 'evidence' => $evidence, 'received_by' => $actor->id];
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                [$receiptId, $postingId] = app(FinancialCollectionTreasuryRoutine::class)
-                    ->append('cash', $id, $accountId, (int) $actor->id, $reference, $evidence, $receivedOn,
-                        $gatedWriter?->treasuryAuthorization());
+                $atomicReceipt = DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $id)->lockForUpdate()->sole();
+                $atomicPosting = DB::table('treasury_postings')->where('treasury_late_cash_receipt_id', $atomicReceipt->id)->lockForUpdate()->sole();
+                if ((int) $atomicReceipt->treasury_account_id !== $accountId
+                    || (int) $atomicReceipt->received_by !== (int) $actor->id
+                    || $atomicReceipt->reference !== $reference || $atomicReceipt->evidence !== $evidence
+                    || $atomicReceipt->received_on !== $receivedOn) {
+                    throw new \DomainException('late_cash_atomic_treasury_mismatch');
+                }
+                $receiptId = (int) $atomicReceipt->id;
+                $postingId = (int) $atomicPosting->id;
             } else {
                 $receiptId = DB::table('treasury_late_cash_receipts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
                 $postingId = DB::table('treasury_postings')->insertGetId([
