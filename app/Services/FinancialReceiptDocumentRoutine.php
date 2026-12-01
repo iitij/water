@@ -53,6 +53,9 @@ final class FinancialReceiptDocumentRoutine
                 DECLARE treasury_value BIGINT UNSIGNED;
                 DECLARE treasury_bytes LONGTEXT;
                 DECLARE treasury_leg LONGTEXT;
+                DECLARE bank_reference_value VARCHAR(150);
+                DECLARE bank_source_bytes LONGTEXT;
+                DECLARE bank_line_value BIGINT UNSIGNED;
                 SAVEPOINT water_receipt_document;
                 ROLLBACK TO SAVEPOINT water_receipt_document;
                 BEGIN
@@ -256,7 +259,7 @@ final class FinancialReceiptDocumentRoutine
                         END IF;
                     END IF;
                     SET settlement_kind=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'));
-                    IF settlement_kind IN ('already_counted','late_cash') THEN
+                    IF settlement_kind IN ('already_counted','late_cash','claim','late_bank') THEN
                         SET counted_actor=CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED);
                         SET counted_reference=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference'));
                         IF NOT COALESCE(CHAR_LENGTH(TRIM(p_decision_evidence)) BETWEEN 10 AND 2000
@@ -314,9 +317,14 @@ final class FinancialReceiptDocumentRoutine
                             SHA2(ledger_bytes,256),'"}]}');
                         SET registry_stamp=DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z');
                         IF counted_actor IS NOT NULL THEN
-                            CALL financial_record_collection_evidence(p_period,p_date,'late','approve',counted_actor,p_review,
-                                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,receipt_id,IF(settlement_kind='already_counted','already_counted','separate_handover'),
-                                counted_reference,NULL,p_decision_evidence,p_recorded,p_recorded);
+                            SET bank_reference_value=IF(settlement_kind='late_bank',
+                                JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.bank_reference')),NULL);
+                            CALL financial_record_collection_evidence(p_period,p_date,IF(settlement_kind='claim','claim','late'),
+                                'approve',counted_actor,IF(settlement_kind='claim',source_value,p_review),
+                                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,receipt_id,
+                                CASE settlement_kind WHEN 'claim' THEN NULL WHEN 'late_bank' THEN 'verified_non_cash'
+                                    WHEN 'already_counted' THEN 'already_counted' ELSE 'separate_handover' END,
+                                IF(settlement_kind='claim',NULL,counted_reference),bank_reference_value,p_decision_evidence,p_recorded,p_recorded);
                         END IF;
                         IF settlement_kind='late_cash' THEN
                             SET destination_value=CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.destination_id')) AS UNSIGNED);
@@ -339,6 +347,52 @@ final class FinancialReceiptDocumentRoutine
                                 WHERE d.late_receipt_review_id=p_review FOR UPDATE;
                             IF treasury_value IS NULL OR treasury_bytes IS NULL THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic late cash treasury missing';
+                            END IF;
+                        ELSEIF settlement_kind IN ('claim','late_bank') THEN
+                            SET bank_line_value=CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.line_id')) AS UNSIGNED);
+                            CALL financial_append_collection_treasury('bank',p_period,receipt_id,bank_line_value,counted_actor,
+                                COALESCE(bank_reference_value,counted_reference),p_decision_evidence,p_date,p_recorded,p_permit,p_payload);
+                            SELECT x.id,CONCAT('{"format":1,"posting_id":"',x.id,
+                                '","kind":"bank_collection","account_id":"',x.treasury_account_id,
+                                '","amount_minor":"',p_minor,'","effective_on":"',x.effective_on,
+                                '","reference":',JSON_QUOTE(x.evidence_reference),
+                                ',"actor_id":"',x.posted_by,'","payment_id":"',receipt_id,
+                                '","subscriber_id":"',p_subscriber,'","ledger_hash":"',SHA2(ledger_bytes,256),
+                                '","source":{"collection_id":"',d.id,'","statement_id":"',s.id,
+                                '","statement_hash":',JSON_QUOTE(s.content_hash),',"line_id":"',l.id,
+                                '","bank_reference":',JSON_QUOTE(l.bank_reference),',"match_id":"',m.id,
+                                '","imported_by":"',s.imported_by,'","matched_by":"',m.matched_by,
+                                '","payment_method":',JSON_QUOTE(d.payment_method),',"payment_reference":',JSON_QUOTE(d.payment_reference),
+                                ',"receipt_number":',JSON_QUOTE(d.receipt_number),',"evidence":',JSON_QUOTE(d.evidence))
+                                INTO treasury_value,bank_source_bytes
+                                FROM treasury_bank_collections d JOIN treasury_postings x ON x.treasury_bank_collection_id=d.id
+                                JOIN bank_statement_lines l ON l.id=d.bank_statement_line_id
+                                JOIN bank_statements s ON s.id=l.bank_statement_id
+                                JOIN bank_statement_matches m ON m.bank_statement_line_id=l.id AND m.treasury_posting_id=x.id
+                                WHERE d.payment_id=receipt_id FOR UPDATE;
+                            IF settlement_kind='claim' THEN
+                                SELECT CONCAT(',"claim":{"id":"',q.id,'","sync_uuid":',JSON_QUOTE(q.sync_uuid),
+                                    ',"submitted_by":"',q.submitted_by,'","decided_by":"',q.decided_by,
+                                    '","instrument_on":',JSON_QUOTE(CAST(q.instrument_on AS CHAR)),
+                                    ',"instrument_reference":',JSON_QUOTE(q.instrument_reference),
+                                    ',"decided_at":',JSON_QUOTE(CAST(q.decided_at AS CHAR)),
+                                    ',"evidence":',JSON_QUOTE(q.decision_evidence),'}')
+                                    INTO treasury_bytes FROM noncash_collection_claims q WHERE q.id=source_value FOR UPDATE;
+                            ELSE
+                                SELECT CONCAT(',"late_review":{"id":"',r.id,'","sync_uuid":',JSON_QUOTE(r.sync_uuid),
+                                    ',"session_id":"',r.cash_session_id,'","collector_id":"',r.collector_id,
+                                    '","decided_by":"',r.decided_by,'","decided_at":',JSON_QUOTE(CAST(r.decided_at AS CHAR)),
+                                    ',"payment_date":',JSON_QUOTE(CAST(r.payment_date AS CHAR)),
+                                    ',"evidence_reference":',JSON_QUOTE(r.evidence_reference),
+                                    ',"bank_clearance_reference":',JSON_QUOTE(r.bank_clearance_reference),
+                                    ',"evidence":',JSON_QUOTE(r.evidence),'}')
+                                    INTO treasury_bytes FROM late_receipt_reviews r WHERE r.id=p_review FOR UPDATE;
+                            END IF;
+                            SET treasury_bytes=CONCAT(bank_source_bytes,treasury_bytes,'},"currency":"YER"}');
+                        END IF;
+                        IF settlement_kind IN ('late_cash','claim','late_bank') THEN
+                            IF treasury_value IS NULL OR treasury_bytes IS NULL THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt treasury proof missing';
                             END IF;
                             SET treasury_leg=CONCAT('{"source_type":"treasury_posting","source_id":"',treasury_value,
                                 '","leg":"treasury","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',
