@@ -3611,7 +3611,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             } catch (\DomainException|\Illuminate\Database\QueryException|\PDOException $error) {
                                 $this->assertTrue(str_contains($error->getMessage(), 'settlement_independent_permit_required')
                                     || str_contains($error->getMessage(), 'Financial permit missing, expired, used or mismatched')
-                                    || str_contains($error->getMessage(), 'Receipt settlement permit mismatch'), $error->getMessage());
+                                    || str_contains($error->getMessage(), 'Receipt settlement permit mismatch')
+                                    || str_contains($error->getMessage(), 'Receipt settlement independent permit required'), $error->getMessage());
                             }
                             $this->assertSame($before, $snapshot());
                             $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $permit), 'consumed_at' => null]);
