@@ -38,7 +38,12 @@ final class FinancialOperationPermit
             period_version BIGINT UNSIGNED NOT NULL,
             payload_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
             expires_at DATETIME(6) NOT NULL,
-            consumed_at DATETIME(6) NULL
+            consumed_at DATETIME(6) NULL,
+            settlement_receipt_id BIGINT UNSIGNED NULL UNIQUE,
+            settlement_kind VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NULL,
+            settlement_reference VARCHAR(150) NULL,
+            settlement_bank_reference VARCHAR(150) NULL,
+            settlement_evidence_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL
         ) ENGINE=InnoDB");
         // Initially allow only the selected end-to-end pilot operation.
         // New names must be introduced with their actual atomic procedures.
