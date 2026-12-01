@@ -143,8 +143,8 @@ final class FinancialLedgerInsertRoutine
                     AND NOT EXISTS (SELECT 1 FROM payment_account_transfers WHERE payment_id=p_source FOR UPDATE) THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt reversal requires atomic void or account transfer';
                 END IF;
-                IF BINARY p_type=BINARY 'invoice_reversal' THEN
-                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice reversal requires atomic cancellation';
+                IF BINARY p_type IN (BINARY 'invoice', BINARY 'invoice_reversal') THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice ledger requires atomic issuance or cancellation';
                 END IF;
                 CALL financial_apply_source_ledger(p_type,p_source,p_description,p_recorded_at,p_period);
             END
