@@ -48,10 +48,17 @@ final class ProspectiveRefundEntry
                     'treasury_account_id' => ['required', 'integer', 'min:1'],
                     'operation_uuid' => ['required', 'uuid'],
                 ])->validate();
+                $permit=app(ReadingInvoiceAuthorityClient::class)->forNewOperation($actor,
+                    $data['method']==='treasury_cash'?'cash_refund':'bank_refund',[
+                    'id'=>(int)$payment->id,'account'=>(int)$data['treasury_account_id'],
+                    'minor'=>\App\Support\FinancialAmount::validated((string)$data['amount'],'refund')->minor,
+                    'reference'=>$data['disbursement_reference'],'day'=>$data['disbursed_on'],
+                    'uuid'=>strtolower($data['operation_uuid']),'reason'=>$data['reason'],'evidence'=>$data['evidence'],
+                ],$data['refund_permit']??null);
                 $result = app(GatedRefundWriter::class)->record($actor, (int) $payment->id,
                     (int) $data['treasury_account_id'], (string) $data['amount'], $data['disbursement_reference'],
                     $data['method'], $data['disbursed_on'], $data['reason'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $data['refund_permit'] ?? null);
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $permit);
                 return ['refund' => $result['refund'], 'posting' => $result['posting']];
             }
             if (isset($data['treasury_account_id']) || isset($data['operation_uuid'])) {

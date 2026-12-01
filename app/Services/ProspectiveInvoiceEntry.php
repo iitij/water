@@ -52,6 +52,9 @@ final class ProspectiveInvoiceEntry
         try {
             if ($this->enabled()) {
                 Validator::make(['operation_uuid' => $uuid], ['operation_uuid' => ['required', 'uuid']])->validate();
+                $permit=app(ReadingInvoiceAuthorityClient::class)->forNewOperation($actor,'invoice_cancel',[
+                    'id'=>(int)$invoice->id,'uuid'=>strtolower($uuid),'reason'=>$reason,
+                ],$permit);
                 return app(GatedInvoiceTransferWriter::class)->cancel($actor, (int) $invoice->id,
                     $reason, strtolower($uuid), now()->toDateTimeImmutable(),$permit)['invoice'];
             }

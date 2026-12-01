@@ -4287,7 +4287,34 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cancelAuthority['permit']),
                     'consumed_at'=>null]);
                 app('auth')->forgetGuards();
-                $this->postJson($cancelPath, $cancel+['invoice_permit'=>$cancelAuthority['permit']], $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
+                // Exercise automatic permit transport separately from the
+                // existing raw SQL negative and independently-issued proofs.
+                $withAuthorityReply=function(string $operation,array $arguments,string $ticket,array $headers,callable $action): mixed {
+                    $url='https://'.$operation.'.authority.water.test/api/financial-authority/reading-invoice';
+                    $previous=config('financial_candidate.reading_invoice_authority_url');
+                    $calls=0;
+                    config(['financial_candidate.reading_invoice_authority_url'=>$url]);
+                    \Illuminate\Support\Facades\Http::fake([$url=>function($outbound) use ($operation,$arguments,$ticket,$headers,&$calls) {
+                        $calls++;
+                        $this->assertTrue($outbound->hasHeader('Authorization',$headers['Authorization']));
+                        $this->assertSame(['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],$outbound->data());
+                        return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,
+                            'operation_uuid'=>$arguments['uuid']],200);
+                    }]);
+                    try {
+                        $result=$action();
+                        $this->assertSame(1,$calls);
+                        return $result;
+                    } finally {
+                        config(['financial_candidate.reading_invoice_authority_url'=>$previous]);
+                        app('auth')->forgetGuards();
+                    }
+                };
+                $withAuthorityReply('invoice_cancel',['id'=>(int)$reversalInvoice->id,'uuid'=>$cancel['operation_uuid'],
+                    'reason'=>$cancel['reason']],$cancelAuthority['permit'],$requestHeaders,function() use ($cancelPath,$cancel,$requestHeaders) {
+                    $this->postJson($cancelPath,$cancel,$requestHeaders)->assertOk()->assertJsonPath('invoice.status','cancelled');
+                    $this->postJson($cancelPath,$cancel,$requestHeaders)->assertOk()->assertJsonPath('invoice.status','cancelled');
+                });
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelAuthority['permit']))->sole()->consumed_at);
                 $cancelAudit = \App\Models\AuditEvent::query()->where('event','invoice.cancelled')
                     ->where('after->reason',$cancel['reason'])->sole();
@@ -4669,7 +4696,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertStringContainsString('Financial permit missing, expired, used or mismatched',$error->getMessage());
                 }
                 $this->assertSame($beforeBankRefund,$bankRefundState());
-                $refundResult = $this->postJson($refundPath, $refundPayload+['refund_permit'=>$refundTicket], $reviewHeaders)->assertOk()->json();
+                $refundResult=$withAuthorityReply('bank_refund',['id'=>(int)$creditReceiptId,'account'=>(int)$bankId,'minor'=>10,
+                    'reference'=>$refundPayload['disbursement_reference'],'day'=>$refundPayload['disbursed_on'],
+                    'uuid'=>$refundPayload['operation_uuid'],'reason'=>$refundPayload['reason'],'evidence'=>$refundPayload['evidence']],
+                    $refundTicket,$reviewHeaders,function() use ($refundPath,$refundPayload,$reviewHeaders) {
+                        $result=$this->postJson($refundPath,$refundPayload,$reviewHeaders)->assertOk()->json();
+                        $this->postJson($refundPath,$refundPayload,$reviewHeaders)->assertOk()->assertJsonPath('refund.id',$result['refund']['id']);
+                        return $result;
+                    });
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$refundTicket))->sole()->consumed_at);
                 $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$refundPayload['operation_uuid'])->count());
                 $this->assertDatabaseHas('audit_events',['event'=>'payment.refunded','entity_id'=>(string)$refundResult['refund']['id']]);
@@ -4910,7 +4944,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertStringContainsString('Financial permit missing, expired, used or mismatched',$error->getMessage());
                 }
                 $this->assertDatabaseCount('payment_account_transfers',0);
-                $transferResult = $this->postJson($transferPath, $transferPayload+['transfer_permit'=>$transferTicket], $reviewHeaders)->assertOk()->json();
+                $transferResult=$withAuthorityReply('receipt_transfer',['id'=>(int)$misallocatedId,
+                    'destination'=>(int)$transferPayload['to_subscriber_id'],'uuid'=>$transferPayload['operation_uuid'],
+                    'reason'=>$transferPayload['reason'],'evidence'=>$transferPayload['evidence']],
+                    $transferTicket,$reviewHeaders,function() use ($transferPath,$transferPayload,$reviewHeaders) {
+                        $result=$this->postJson($transferPath,$transferPayload,$reviewHeaders)->assertOk()->json();
+                        $this->postJson($transferPath,$transferPayload,$reviewHeaders)->assertOk()->assertJsonPath('transfer.id',$result['transfer']['id']);
+                        return $result;
+                    });
                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$transferTicket))->sole()->consumed_at);
                 $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('transfer.id', $transferResult['transfer']['id']);

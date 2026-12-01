@@ -40,9 +40,13 @@ final class ProspectiveSubscriberTransferEntry
         try {
             if ($this->enabled()) {
                 Validator::make($data, ['operation_uuid' => ['required', 'uuid']])->validate();
+                $permit=app(ReadingInvoiceAuthorityClient::class)->forNewOperation($actor,'receipt_transfer',[
+                    'id'=>(int)$payment->id,'destination'=>(int)$data['to_subscriber_id'],
+                    'uuid'=>strtolower($data['operation_uuid']),'reason'=>$data['reason'],'evidence'=>$data['evidence'],
+                ],$data['transfer_permit']??null);
                 $result = app(GatedInvoiceTransferWriter::class)->transfer($actor, (int) $payment->id,
                     (int) $data['to_subscriber_id'], $data['reason'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $data['transfer_permit'] ?? null);
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $permit);
                 return ['transfer' => $result['transfer']];
             }
             if (isset($data['operation_uuid'])) throw new DomainException('gated_subscriber_transfer_entry_disabled');

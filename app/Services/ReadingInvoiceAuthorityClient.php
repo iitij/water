@@ -30,6 +30,19 @@ final class ReadingInvoiceAuthorityClient
         return $this->requestPermit($actor,['subscriber'=>$document],'operation',SubscriberBirthPermitIssuer::OPERATION);
     }
 
+    /** A persisted operation must pass the existing locked replay checks,
+     * not request a fresh permit. The existence check grants no authority. */
+    public function forNewOperation(User $actor,string $operation,array $arguments,?string $permit): ?string
+    {
+        if ($permit!==null || config('database.financial_http_write_worker')!==true
+            || !is_string(config('financial_candidate.reading_invoice_authority_url'))
+            || config('financial_candidate.reading_invoice_authority_url')===''
+            || DB::table('financial_posting_operations')->where('operation_uuid',$arguments['uuid'])->exists()) {
+            return $permit;
+        }
+        return $this->financialOperation($actor,$operation,$arguments);
+    }
+
     public function financialOperation(User $actor,string $operation,array $arguments): string
     {
         return $this->requestPermit($actor,['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],
