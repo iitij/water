@@ -1271,13 +1271,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     DB::transaction(function () use ($copy, $postingNow): void {
                         $period = DB::table('financial_periods')->where('scope_key', 'water')
                             ->where('month', '2026-11')->sole();
-                        $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
+                        $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0, 20, '?')).')');
                         try {
                             $stmt->execute([$period->id, 'cash', null, $copy['subscriber_id'], $copy['meter_id'],
                                 $copy['invoice_id'], $copy['user_id'], $copy['cash_session_id'], $copy['receipt_number'],
                                 \App\Support\FinancialAmount::parse($copy['amount'])->minor, substr($copy['payment_date'], 0, 10),
                                 $copy['payment_method'], $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
-                                $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), null, null]);
+                                $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), null, null, null]);
                         } finally {
                             $stmt->closeCursor();
                         }
@@ -1308,7 +1308,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $period = DB::table('financial_periods')->where('scope_key', 'water')
                         ->where('month', '2026-11')->sole();
                     $statement = DB::connection()->getPdo()->prepare(
-                        'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
+                        'CALL financial_issue_receipt_document('.implode(',', array_fill(0, 20, '?')).')');
                     try {
                         $statement->execute([$period->id, 'cash', null,
                             $copy['subscriber_id'], $copy['meter_id'], $copy['invoice_id'], $copy['user_id'],
@@ -1317,7 +1317,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             substr($copy['payment_date'], 0, 10), $copy['payment_method'],
                             $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
                             $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
-                            $sourceOnlyAuthority['permit'], $sourceOnlyAuthority['payload']]);
+                            $sourceOnlyAuthority['permit'], $sourceOnlyAuthority['payload'], null]);
                         $newReceiptId = 0;
                         do {
                             if ($statement->columnCount() > 0) {
@@ -2462,29 +2462,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $source = DB::table('late_receipt_reviews')->where('id', $submitted['id'])->lockForUpdate()->sole();
                             $recorded = now()->utc()->format('Y-m-d H:i:s');
                             $number = app(\App\Services\DocumentSequenceService::class)->reserveForIssue('REC', now('Asia/Aden')->format('Ym'));
-                            $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0, 19, '?')).')');
+                            $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0, 20, '?')).')');
                             try {
                                 $stmt->execute([$context['period_id'], 'late', $source->id, $source->subscriber_id, null,
                                     $source->invoice_id, $source->collector_id, null, $number,
                                     \App\Support\FinancialAmount::parse($source->amount)->minor, $source->payment_date,
                                     $source->payment_method, $source->reference_number, $source->notes, $source->reason,
-                                    $source->sync_uuid, $recorded, $countedPermit, $countedSignedPayload]);
-                                $paymentId = (int) $stmt->fetchColumn();
+                                    $source->sync_uuid, $recorded, $countedPermit, $countedSignedPayload, 'Altered independent decision evidence']);
                             } finally {
                                 $stmt->closeCursor();
                             }
-                            $this->assertGreaterThan(0, $paymentId);
-                            app(\App\Services\FinancialCollectionEvidenceRoutine::class)->decide('late', (int) $source->id, [
-                                'status' => 'approved', 'payment_id' => $paymentId, 'decided_by' => $receiver->id,
-                                'settlement_method' => 'separate_handover', 'evidence_reference' => $decisionPayload['evidence_reference'],
-                                'evidence' => $decisionPayload['evidence'], 'decided_at' => $recorded, 'updated_at' => $recorded,
-                            ]);
-                            $this->fail('Counted permit accepted for a separate cash handover.');
+                            $this->fail('Counted permit accepted altered evidence.');
                         });
                     $this->fail('Mismatched settlement transaction committed.');
                 } catch (\PDOException $error) {
                     $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertStringContainsString('Collection approval independent permit mismatch', $error->getMessage());
+                    $this->assertStringContainsString('Counted receipt decision evidence mismatch', $error->getMessage());
                 }
                 $this->assertEquals($countedBeforePayments, DB::table('payments')->orderBy('id')->get()->all());
                 $this->assertDatabaseHas('financial_operation_permits', [
