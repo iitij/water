@@ -243,15 +243,73 @@ final class FinancialReceiptLifecycleRoutine
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
             '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)), '__KEY__' => chr(96).'key'.chr(96),
         ]));
-        $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
+        $signature = str_replace('IN p_via VARCHAR(16)','IN p_via LONGTEXT',substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA')));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.str_replace('__PAYMENT_TYPE__',strtoupper(bin2hex(Payment::class)),<<<'SQL'
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE ticket VARCHAR(64);
+                DECLARE payload LONGTEXT;
+                DECLARE doc JSON;
+                DECLARE source_doc JSON;
+                DECLARE intent VARCHAR(36);
+                DECLARE request_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE version_value BIGINT UNSIGNED;
                 IF NOT COALESCE(BINARY p_action IN (BINARY 'request',BINARY 'reject',BINARY 'prove_intent'),0) THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt monetary transition requires atomic void';
                 END IF;
-                CALL financial_apply_receipt_lifecycle(p_period,p_id,p_action,p_actor,p_reason,p_notes,p_via,p_stamp,p_updated);
+                SAVEPOINT water_receipt_decision;
+                ROLLBACK TO SAVEPOINT water_receipt_decision;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_receipt_decision;
+                        RELEASE SAVEPOINT water_receipt_decision;
+                        RESIGNAL;
+                    END;
+                    SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                    SELECT version INTO version_value FROM financial_periods WHERE id=p_period FOR UPDATE;
+                    IF BINARY p_action=BINARY 'prove_intent' THEN
+                        IF NOT EXISTS (SELECT 1 FROM payments WHERE id=p_id AND voided_at IS NOT NULL FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Pending receipt intent requires atomic request';
+                        END IF;
+                        CALL financial_apply_receipt_lifecycle(p_period,p_id,p_action,p_actor,p_reason,p_notes,NULL,p_stamp,p_updated);
+                    ELSE
+                        IF NOT COALESCE(JSON_VALID(p_via) AND JSON_LENGTH(p_via)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt decision independent permit required';
+                        END IF;
+                        SET ticket=JSON_UNQUOTE(JSON_EXTRACT(p_via,'$.permit'));
+                        SET payload=JSON_UNQUOTE(JSON_EXTRACT(p_via,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt decision independent permit required';
+                        END IF;
+                        SET doc=CAST(payload AS JSON);
+                        SET intent=IF(JSON_TYPE(JSON_EXTRACT(doc,'$.intent_uuid'))='NULL',NULL,JSON_UNQUOTE(JSON_EXTRACT(doc,'$.intent_uuid')));
+                        IF BINARY p_action=BINARY 'reject' THEN
+                            SELECT id INTO request_id FROM audit_events WHERE event IN ('financial.void_request_gated','payment.void_requested','payment.void_rejected','payment.void_approved')
+                                AND BINARY entity_id=BINARY CAST(p_id AS CHAR) AND HEX(entity_type)='__PAYMENT_TYPE__'
+                                ORDER BY id DESC LIMIT 1 FOR UPDATE;
+                        END IF;
+                        SELECT JSON_OBJECT('subscriber_id',subscriber_id,'amount_minor',CAST(amount*100 AS SIGNED),
+                            'source_uuid',sync_uuid,'requester_id',void_requested_by,'requested_at',CAST(void_requested_at AS CHAR),
+                            'request_reason',void_request_reason,'decided_at',CAST(void_decided_at AS CHAR),
+                            'voided_at',CAST(voided_at AS CHAR)) INTO source_doc FROM payments WHERE id=p_id AND deleted_at IS NULL FOR UPDATE;
+                        IF NOT COALESCE(JSON_LENGTH(doc)=14 AND JSON_CONTAINS(doc,JSON_OBJECT(
+                            'operation',CONCAT('receipt_void_',p_action),'scope','water','currency','YER',
+                            'actor_id',p_actor,'receipt_id',p_id,'effective_on',CAST(DATE(DATE_ADD(p_stamp,INTERVAL 3 HOUR)) AS CHAR),
+                            'period_id',p_period,'period_version',version_value,'fence_epoch',epoch_value,
+                            'reason',p_reason,'notes',p_notes,'request_id',request_id,'intent_uuid',intent,'document',source_doc))
+                            AND (intent IS NULL OR (BINARY p_action=BINARY 'request' AND REGEXP_LIKE(intent,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'))),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt decision permit mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(ticket,CONCAT('receipt_void_',p_action),p_actor,p_period,SHA2(payload,256));
+                        CALL financial_apply_receipt_lifecycle(p_period,p_id,p_action,p_actor,p_reason,p_notes,NULL,p_stamp,p_updated);
+                        IF intent IS NOT NULL THEN
+                            CALL financial_apply_receipt_lifecycle(p_period,p_id,'prove_intent',p_actor,p_reason,intent,NULL,p_stamp,p_updated);
+                        END IF;
+                    END IF;
+                    RELEASE SAVEPOINT water_receipt_decision;
+                END;
             END
-            SQL);
+            SQL));
         $this->installAtomicVoid();
     }
 
@@ -467,6 +525,20 @@ final class FinancialReceiptLifecycleRoutine
         FinancialWriteGate::recordReceiptVoidAudit(\App\Models\AuditEvent::query()->findOrFail($proof['audit_id']));
     }
 
+    public static function decisionPayload(Payment $payment,int $actor,string $action,?string $reason,?string $notes,
+        ?int $requestId,?string $intentUuid): string
+    {
+        $context=FinancialWriteGate::currentContext();
+        return CashRefundPermitIssuer::payload(['operation'=>'receipt_void_'.$action,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>$actor,'receipt_id'=>(int)$payment->id,'effective_on'=>$context['effective_on'],
+            'period_id'=>$context['period_id'],'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],
+            'reason'=>$reason,'notes'=>$notes,'request_id'=>$requestId,'intent_uuid'=>$intentUuid,
+            'document'=>['subscriber_id'=>(int)$payment->subscriber_id,'amount_minor'=>\App\Support\AccountMoney::stored($payment),
+                'source_uuid'=>$payment->sync_uuid,'requester_id'=>$payment->getRawOriginal('void_requested_by')===null?null:(int)$payment->getRawOriginal('void_requested_by'),
+                'requested_at'=>$payment->getRawOriginal('void_requested_at'),'request_reason'=>$payment->getRawOriginal('void_request_reason'),
+                'decided_at'=>$payment->getRawOriginal('void_decided_at'),'voided_at'=>$payment->getRawOriginal('voided_at')]]);
+    }
+
     public function transition(Payment $payment, GatedReceiptVoidWriter $writer): void
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
@@ -485,16 +557,30 @@ final class FinancialReceiptLifecycleRoutine
         } else {
             throw new \DomainException('receipt_transition_invalid');
         }
+        [$permit,$payload]=$writer->decisionAuthority();
+        if (!is_string($permit) || !preg_match('/\A[0-9a-f]{64}\z/',$permit) || !is_string($payload)) {
+            throw new \DomainException('receipt_decision_independent_permit_required');
+        }
         $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        $ids=[];
         try {
             $statement->execute([$context['period_id'], $payment->id, $action, $actor, $reason, $notes,
-                $via, $stamp, $payment->freshTimestampString()]);
-            $proof = $statement->fetch(\PDO::FETCH_ASSOC);
+                json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR), $stamp, $payment->freshTimestampString()]);
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $proof) {
+                    if ((int)($proof['audit_id']??0)>0) $ids[]=$proof['audit_id'];
+                    if ((int)($proof['gated_audit_id']??0)>0) $ids[]=$proof['gated_audit_id'];
+                }
+            } while ($statement->nextRowset());
+        } catch (\PDOException $error) {
+            throw new \DomainException('receipt_decision_permit_rejected',0,$error);
         } finally {
             $statement->closeCursor();
         }
-        $ids = [$proof['audit_id'] ?? null];
-        if ($action === 'request') $ids[] = $proof['gated_audit_id'] ?? null;
+        $document=json_decode($payload,true,512,JSON_THROW_ON_ERROR);
+        if (count($ids)!==($action==='request'?($document['intent_uuid']===null?2:3):1)) {
+            throw new \DomainException('receipt_transition_audit_missing');
+        }
         foreach ($ids as $id) {
             if ((int) $id <= 0) throw new \DomainException('receipt_transition_audit_missing');
             FinancialWriteGate::recordReceiptVoidAudit(\App\Models\AuditEvent::query()->findOrFail($id));

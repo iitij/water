@@ -24,6 +24,12 @@ final class GatedReceiptVoidWriter
 {
     private ?int $mutatingPaymentId = null;
     private bool $reversalAuthorized = false;
+    private array $decisionAuthority=[null,null];
+
+    public function decisionAuthority(): array
+    {
+        return $this->decisionAuthority;
+    }
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -34,11 +40,26 @@ final class GatedReceiptVoidWriter
 
     public function request(User $actor, int $id, string $reason, DateTimeImmutable $now, ?string $uuid = null, ?string $intentUuid = null, ?string $permit = null): array
     {
-        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($reason, $uuid, $now, $intentUuid, $permit): array {
+        return $this->requestProcess($actor,$id,$reason,$now,$uuid,$intentUuid,$permit,null);
+    }
+
+    public function prepareRequest(User $actor,int $id,string $reason,DateTimeImmutable $now,?string $intentUuid=null): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->requestProcess($actor,$id,$reason,$now,null,$intentUuid,null,$connection)['permit'];
+    }
+
+    private function requestProcess(User $actor,int $id,string $reason,DateTimeImmutable $now,?string $uuid,
+        ?string $intentUuid,?string $permit,?int $verifier): array
+    {
+        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($reason, $uuid, $now, $intentUuid, $permit,$verifier): array {
             abort_unless($actor->hasAnyRole(['super_admin', 'admin']) || $actor->can('Void:Payment') || $actor->can('void_payment'), 403);
             $reason = trim($reason);
             $this->need(mb_strlen($reason) >= 10 && mb_strlen($reason) <= 1000, 'gated_void_reason');
             $this->need($intentUuid === null || $uuid === null, 'gated_void_intent_conflict');
+            if ($verifier!==null) $this->need(!$payment->isVoided() && !$payment->hasPendingVoidRequest()
+                && $this->payments->requiresVoidApproval($payment),'receipt_decision_permit_source');
             if ($intentUuid !== null) {
                 $this->validUuid($intentUuid);
                 $intents = AuditEvent::query()->where('event', 'financial.void_intent')
@@ -65,7 +86,7 @@ final class GatedReceiptVoidWriter
                 $this->unused($intentUuid);
                 $uuid = $this->payments->requiresVoidApproval($payment) ? null : $intentUuid;
             }
-            $result = (function () use ($actor, $payment, $subscriber, $context, $reason, $uuid, $now, $permit): array {
+            $result = (function () use ($actor, $payment, $subscriber, $context, $reason, $uuid, $now, $permit,$intentUuid,$verifier): array {
                 if ($payment->isVoided()) {
                     $this->need($payment->voided_via === 'gated' && (int) $payment->voided_by === (int) $actor->id
                         && $payment->void_reason === $reason, 'gated_void_replay_conflict');
@@ -80,7 +101,13 @@ final class GatedReceiptVoidWriter
                         $requestId = $this->requestProof($payment);
                         return ['request_id' => $requestId, 'payment' => $payment, 'pending' => true, 'registry_created' => false];
                     }
-                    $result = $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this));
+                    $payload=null;
+                    if ($verifier!==null || FinancialWriteGate::hasBoundWriter()) {
+                        $payload=FinancialReceiptLifecycleRoutine::decisionPayload($payment,(int)$actor->id,'request',$reason,null,null,$intentUuid);
+                        if ($verifier!==null) return ['permit'=>app(RefundSourcePermitIssuer::class)->issueLocked($verifier,
+                            (int)$actor->id,$context['period_id'],$payload,'receipt_void_request')];
+                    }
+                    $result = $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this),false,[$permit,$payload]);
                     $this->need($result['pending'], 'gated_void_expected_pending');
                     if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
                         $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_request_gated', [
@@ -101,9 +128,10 @@ final class GatedReceiptVoidWriter
                 $this->checkBalance($result['payment'], $subscriber, $before);
                 return $this->register($result['payment'], $uuid, $context, $now, false);
             })();
+            if ($verifier!==null) return $result;
             if ($intentUuid !== null) {
                 if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                    app(FinancialReceiptLifecycleRoutine::class)->proveIntent($result['payment'], (int) $actor->id, $reason, $intentUuid);
+                    if (!$result['pending']) app(FinancialReceiptLifecycleRoutine::class)->proveIntent($result['payment'], (int) $actor->id, $reason, $intentUuid);
                 } else {
                     $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_intent', [
                         'entity_type' => 'void_intent', 'entity_id' => $intentUuid, 'actor_user_id' => $actor->id,
@@ -120,12 +148,26 @@ final class GatedReceiptVoidWriter
 
     public function decide(User $actor, int $id, bool $approve, ?string $notes, DateTimeImmutable $now, ?string $uuid = null, ?int $requestId = null, ?string $permit = null): array
     {
-        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($approve, $notes, $uuid, $now, $requestId, $permit): array {
+        return $this->decideProcess($actor,$id,$approve,$notes,$now,$uuid,$requestId,$permit,null);
+    }
+
+    public function prepareRejection(User $actor,int $id,?string $notes,DateTimeImmutable $now,int $requestId): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->decideProcess($actor,$id,false,$notes,$now,null,$requestId,null,$connection)['permit'];
+    }
+
+    private function decideProcess(User $actor,int $id,bool $approve,?string $notes,DateTimeImmutable $now,
+        ?string $uuid,?int $requestId,?string $permit,?int $verifier): array
+    {
+        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($approve, $notes, $uuid, $now, $requestId, $permit,$verifier): array {
             abort_unless($actor->hasAnyRole(['super_admin', 'admin']) || $actor->can('payments.void.approve')
                 || $actor->can('Approve:Payment') || $actor->can('approve_payment'), 403);
             $notes = $notes === null ? null : trim($notes);
             $this->need($notes === null || mb_strlen($notes) <= 1000, 'gated_void_notes');
             if (! $payment->hasPendingVoidRequest()) {
+                $this->need($verifier===null,'receipt_decision_permit_source');
                 $this->need($requestId !== null && $requestId > 0, 'gated_void_request_id_required');
                 $latest = AuditEvent::query()->where('entity_type', Payment::class)
                     ->where('entity_id', (string) $payment->id)->whereIn('event', [
@@ -160,11 +202,17 @@ final class GatedReceiptVoidWriter
             abort_if((int) $payment->void_requested_by === (int) $actor->id, 403);
             if ($approve) $this->unused($uuid);
             else $this->need($uuid === null, 'gated_void_pending_no_posting_uuid');
+            $payload=null;
+            if (!$approve && ($verifier!==null || FinancialWriteGate::hasBoundWriter())) {
+                $payload=FinancialReceiptLifecycleRoutine::decisionPayload($payment,(int)$actor->id,'reject',null,$notes,$requestId,null);
+                if ($verifier!==null) return ['permit'=>app(RefundSourcePermitIssuer::class)->issueLocked($verifier,
+                    (int)$actor->id,$context['period_id'],$payload,'receipt_void_reject')];
+            }
             $before = app(TransactionService::class)->accountBalanceMinor($subscriber);
             $result = $approve && FinancialWriteGate::hasBoundWriter()
                 ? app(FinancialReceiptLifecycleRoutine::class)->atomicVoid($payment, (int) $actor->id,
                     (string) $payment->void_request_reason, $notes, 'approval', $uuid, $requestId, $permit)
-                : $this->mutate($payment, fn () => $this->payments->decideVoidRequest($payment, $approve, $actor, $notes, 'gated', $this), $approve);
+                : $this->mutate($payment, fn () => $this->payments->decideVoidRequest($payment, $approve, $actor, $notes, 'gated', $this), $approve,[$permit,$payload]);
             if (! $approve) {
                 $this->need(! $result->isVoided() && ! $result->hasPendingVoidRequest()
                     && app(TransactionService::class)->accountBalanceMinor($subscriber) === $before, 'gated_void_rejection_effect');
@@ -190,16 +238,18 @@ final class GatedReceiptVoidWriter
         return $this->reversalAuthorized && ! $payment->isVoided() && $this->allowsMutation($payment);
     }
 
-    private function mutate(Payment $payment, callable $action, bool $authorizeReversal = false): mixed
+    private function mutate(Payment $payment, callable $action, bool $authorizeReversal = false,array $authority=[null,null]): mixed
     {
         $this->need($this->mutatingPaymentId === null && DB::transactionLevel() > 0,
             'gated_void_mutation_scope');
         $this->mutatingPaymentId = (int) $payment->id;
         $this->reversalAuthorized = $authorizeReversal;
+        $this->decisionAuthority=$authority;
         try {
             return $action();
         } finally {
             $this->reversalAuthorized = false;
+            $this->decisionAuthority=[null,null];
             $this->mutatingPaymentId = null;
         }
     }

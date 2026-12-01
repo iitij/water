@@ -3857,15 +3857,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             }
                         });
                     $this->fail('Untracked void request committed.');
-                } catch (DomainException $error) {
-                    $this->assertSame('financial_gate_void_projection_mismatch', $error->getMessage());
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertSame('Receipt decision independent permit required',$error->errorInfo[2]);
                 }
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($voidBefore, DB::table('payments')->where('id', $reversalPayment->id)->sole());
                 $this->assertDatabaseMissing('audit_events', ['event' => 'payment.void_requested',
                     'entity_id' => (string) $reversalPayment->id]);
-                $requestId = $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)
+                $this->postJson($voidPath,$intent,$requestHeaders)->assertStatus(409);
+                $voidRequestPermit=$issueIndependentPermit($actor,fn($principal)=>app(\App\Services\GatedReceiptVoidWriter::class)
+                    ->prepareRequest($principal,(int)$reversalPayment->id,$intent['reason'],now()->toDateTimeImmutable(),$intent['intent_uuid']));
+                $this->postJson($voidPath,array_replace($intent,['reason'=>'Altered request reason','void_permit'=>$voidRequestPermit]),$requestHeaders)->assertStatus(409);
+                $this->assertEquals($voidBefore,DB::table('payments')->where('id',$reversalPayment->id)->sole());
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$voidRequestPermit),'consumed_at'=>null]);
+                $requestId = $this->postJson($voidPath, $intent+['void_permit'=>$voidRequestPermit], $requestHeaders)->assertStatus(202)
                     ->assertJsonPath('pending_approval', true)->json('request_id');
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$voidRequestPermit))->sole()->consumed_at);
                 $this->postJson($voidPath, $intent, $requestHeaders)->assertStatus(202)->assertJsonPath('request_id', $requestId);
                 $intentProof = \App\Models\AuditEvent::query()->where('event','financial.void_intent')
                     ->where('after->payment_id',(int) $reversalPayment->id)->sole();
@@ -3883,6 +3891,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ['payments','transactions','payment_allocation_revisions','payment_allocations',
                         'invoices','meters','subscribers','audit_events','financial_posting_operations','financial_posting_events']);
                 $beforeAtomicVoid = $voidState();
+                $this->postJson($decisionPath,['approve'=>false,'request_id'=>$requestId,'notes'=>'Unsigned rejection'],$reviewHeaders)->assertStatus(409);
+                $this->assertEquals($beforeAtomicVoid,$voidState());
                 foreach ([
                     ['financial_append_source_ledger', ['payment_reversal', $reversalPayment->id, 'QA standalone reversal',
                         now()->utc()->format('Y-m-d H:i:s'), $voidPeriod], 1370],
@@ -4839,9 +4849,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $cancelledReceiptAuthority = $issueCashPermit($collector, $cancelledReceipt);
                 $cancelledId = $this->postJson('/api/payments', $cancelledReceipt + ['cash_permit' => $cancelledReceiptAuthority['permit']], $lossCollectorHeaders)
                     ->assertCreated()->json('payment.id');
+                $preCountRequestPermit=$issueIndependentPermit($collector,fn($principal)=>app(\App\Services\GatedReceiptVoidWriter::class)
+                    ->prepareRequest($principal,(int)$cancelledId,'Synthetic pre-count receipt reversal',now()->toDateTimeImmutable(),'76000000-0000-4000-8000-000000000002'));
                 $voidId = $this->postJson('/api/payments/'.$cancelledId.'/void', [
                     'reason' => 'Synthetic pre-count receipt reversal',
-                    'intent_uuid' => '76000000-0000-4000-8000-000000000002',
+                    'intent_uuid' => '76000000-0000-4000-8000-000000000002','void_permit'=>$preCountRequestPermit,
                 ], $lossCollectorHeaders)->assertStatus(202)->json('request_id');
                 app('auth')->forgetGuards();
                 $preCountAuthority = $issueVoidPermit($receiver, (int) $cancelledId, '76000000-0000-4000-8000-000000000003',
