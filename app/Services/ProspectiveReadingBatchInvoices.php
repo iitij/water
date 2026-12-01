@@ -15,7 +15,7 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 /** Each meter is a separate financial operation; partial successes can be replayed. */
 final class ProspectiveReadingBatchInvoices
 {
-    public function issue(User $actor, array $ids, ?string $notes, ?string $batchUuid): array
+    public function issue(User $actor, array $ids, ?string $notes, ?string $batchUuid, array $permits = []): array
     {
         if (! $actor->hasRole('super_admin')) Gate::forUser($actor)->authorize('create', Invoice::class);
         $entry = app(ProspectiveInvoiceEntry::class);
@@ -48,7 +48,7 @@ final class ProspectiveReadingBatchInvoices
             try {
                 $uuid = $enabled ? Uuid::uuid5(strtolower($batchUuid), 'water:reading-batch:meter:'.$meterId)->toString() : null;
                 $selected = $enabled ? $group->modelKeys() : null;
-                $invoices[] = $entry->issue($actor, $meter->subscriber, $meter, $notes, $uuid, $selected)
+                $invoices[] = $entry->issue($actor, $meter->subscriber, $meter, $notes, $uuid, $selected, $permits[$meterId] ?? null)
                     ->load(['subscriber', 'meter', 'items']);
             } catch (\Throwable $error) {
                 $errors[] = ['meter_id' => (int) $meterId, 'message' => $error->getMessage()];
