@@ -32,9 +32,9 @@ final class GatedReceiptVoidWriter
         private FinancialPostingRegistry $registry,
     ) {}
 
-    public function request(User $actor, int $id, string $reason, DateTimeImmutable $now, ?string $uuid = null, ?string $intentUuid = null): array
+    public function request(User $actor, int $id, string $reason, DateTimeImmutable $now, ?string $uuid = null, ?string $intentUuid = null, ?string $permit = null): array
     {
-        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($reason, $uuid, $now, $intentUuid): array {
+        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($reason, $uuid, $now, $intentUuid, $permit): array {
             abort_unless($actor->hasAnyRole(['super_admin', 'admin']) || $actor->can('Void:Payment') || $actor->can('void_payment'), 403);
             $reason = trim($reason);
             $this->need(mb_strlen($reason) >= 10 && mb_strlen($reason) <= 1000, 'gated_void_reason');
@@ -65,7 +65,7 @@ final class GatedReceiptVoidWriter
                 $this->unused($intentUuid);
                 $uuid = $this->payments->requiresVoidApproval($payment) ? null : $intentUuid;
             }
-            $result = (function () use ($actor, $payment, $subscriber, $context, $reason, $uuid, $now): array {
+            $result = (function () use ($actor, $payment, $subscriber, $context, $reason, $uuid, $now, $permit): array {
                 if ($payment->isVoided()) {
                     $this->need($payment->voided_via === 'gated' && (int) $payment->voided_by === (int) $actor->id
                         && $payment->void_reason === $reason, 'gated_void_replay_conflict');
@@ -95,7 +95,7 @@ final class GatedReceiptVoidWriter
                 $before = app(TransactionService::class)->accountBalanceMinor($subscriber);
                 $result = FinancialWriteGate::hasBoundWriter()
                     ? ['payment' => app(FinancialReceiptLifecycleRoutine::class)->atomicVoid($payment, (int) $actor->id,
-                        $reason, null, 'gated', $uuid, null), 'pending' => false]
+                        $reason, null, 'gated', $uuid, null, $permit), 'pending' => false]
                     : $this->mutate($payment, fn () => $this->payments->requestVoid($payment, $reason, (int) $actor->id, 'gated', $this), true);
                 $this->need(! $result['pending'], 'gated_void_expected_immediate');
                 $this->checkBalance($result['payment'], $subscriber, $before);
@@ -118,9 +118,9 @@ final class GatedReceiptVoidWriter
         });
     }
 
-    public function decide(User $actor, int $id, bool $approve, ?string $notes, DateTimeImmutable $now, ?string $uuid = null, ?int $requestId = null): array
+    public function decide(User $actor, int $id, bool $approve, ?string $notes, DateTimeImmutable $now, ?string $uuid = null, ?int $requestId = null, ?string $permit = null): array
     {
-        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($approve, $notes, $uuid, $now, $requestId): array {
+        return $this->within($actor, $id, $now, function (User $actor, Payment $payment, Subscriber $subscriber, array $context) use ($approve, $notes, $uuid, $now, $requestId, $permit): array {
             abort_unless($actor->hasAnyRole(['super_admin', 'admin']) || $actor->can('payments.void.approve')
                 || $actor->can('Approve:Payment') || $actor->can('approve_payment'), 403);
             $notes = $notes === null ? null : trim($notes);
@@ -163,7 +163,7 @@ final class GatedReceiptVoidWriter
             $before = app(TransactionService::class)->accountBalanceMinor($subscriber);
             $result = $approve && FinancialWriteGate::hasBoundWriter()
                 ? app(FinancialReceiptLifecycleRoutine::class)->atomicVoid($payment, (int) $actor->id,
-                    (string) $payment->void_request_reason, $notes, 'approval', $uuid, $requestId)
+                    (string) $payment->void_request_reason, $notes, 'approval', $uuid, $requestId, $permit)
                 : $this->mutate($payment, fn () => $this->payments->decideVoidRequest($payment, $approve, $actor, $notes, 'gated', $this), $approve);
             if (! $approve) {
                 $this->need(! $result->isVoided() && ! $result->hasPendingVoidRequest()
