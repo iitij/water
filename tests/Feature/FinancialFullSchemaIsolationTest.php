@@ -3677,6 +3677,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $tables = ['payments', 'transactions', 'treasury_postings', 'financial_posting_operations', 'financial_posting_events'];
                         $snapshot = fn () => array_map(fn ($table) => DB::table($table)->count(), $tables);
                         $before = $snapshot();
+                        // A pending claim/review must not acquire a registry
+                        // envelope before its independently authorized effects.
+                        $rawEnvelope = json_encode(['legs' => [['source_type' => 'ledger_transaction',
+                            'source_id' => '1', 'leg' => 'subscriber', 'amount_minor' => (string) $document['amount_minor'],
+                            'currency' => 'YER', 'source_hash' => str_repeat('a', 64)]]], JSON_THROW_ON_ERROR);
+                        try {
+                            DB::transaction(function () use ($document, $uuid, $day, $rawEnvelope): void {
+                                $stmt = DB::connection()->getPdo()->prepare('CALL financial_record_operation(?,?,?,?,?,?,?,?,?)');
+                                try {
+                                    $stmt->execute([$uuid, 'water', $document['period_id'], $day,
+                                        $document['fence_epoch'], $document['period_version'], now()->utc()->format('Y-m-d\TH:i:s.u\Z'),
+                                        hash('sha256', $rawEnvelope), $rawEnvelope]);
+                                } finally {
+                                    $stmt->closeCursor();
+                                }
+                            });
+                            $this->fail('Incomplete settlement registered.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644, (int) $error->errorInfo[1]);
+                            $this->assertStringContainsString('Financial settlement registry incomplete', $error->getMessage());
+                        }
+                        $this->assertSame($before, $snapshot());
                         // A raw SQL caller cannot bypass the independent issuer
                         // even if the PHP feature flag is disabled.
                         config(['financial_candidate.signed_collection_settlements' => false]);
