@@ -130,9 +130,7 @@ final class GatedReceiptVoidWriter
             })();
             if ($verifier!==null) return $result;
             if ($intentUuid !== null) {
-                if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                    if (!$result['pending']) app(FinancialReceiptLifecycleRoutine::class)->proveIntent($result['payment'], (int) $actor->id, $reason, $intentUuid);
-                } else {
+                if (!FinancialWriteGate::hasBoundWriter()) {
                     $voidAudit = app(AuditLogger::class)->recordRequired('financial.void_intent', [
                         'entity_type' => 'void_intent', 'entity_id' => $intentUuid, 'actor_user_id' => $actor->id,
                         'source' => 'gated', 'after' => ['payment_id' => (int) $payment->id, 'reason' => $reason,

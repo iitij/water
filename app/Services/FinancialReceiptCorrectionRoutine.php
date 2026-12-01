@@ -287,7 +287,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'revise_group', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source', BINARY 'approve_batch', BINARY 'prove_transfer'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'revise_group', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source', BINARY 'approve_batch'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -309,63 +309,6 @@ final class FinancialReceiptCorrectionRoutine
                             'effective_on',CAST(p_day AS CHAR),'target_id',p_payment)),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
                         END IF;
-                    END IF;
-                    IF BINARY p_kind=BINARY 'prove_transfer' THEN
-                        IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
-                            OR NOT COALESCE(p_destination IS NULL AND p_minor IS NULL AND p_method IS NULL
-                                AND REGEXP_LIKE(p_reference,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
-                                AND p_day=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR)),0)
-                            OR NOT EXISTS (SELECT 1 FROM users WHERE id=p_actor AND disabled_at IS NULL FOR UPDATE)
-                            OR EXISTS (SELECT 1 FROM audit_events WHERE BINARY event=BINARY 'payment.account_transferred'
-                                AND BINARY entity_id=BINARY CAST(p_payment AS CHAR) FOR UPDATE) THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Transfer proof authority invalid';
-                        END IF;
-                        SELECT d.from_subscriber_id,d.to_subscriber_id,d.payment_id,d.amount,d.reason,d.evidence,t.id,u.id
-                            INTO transfer_from,transfer_to,transfer_payment,amount_value,transfer_reason,transfer_evidence,transfer_out,transfer_in
-                            FROM payment_account_transfers d JOIN payments p ON p.id=d.payment_id AND p.subscriber_id=d.from_subscriber_id
-                            JOIN transactions t ON t.reference_id=p.id AND HEX(t.reference_type)='__PAYMENT_TYPE__'
-                                AND t.type='payment_reversal' AND t.deleted_at IS NULL AND t.subscriber_id=d.from_subscriber_id AND t.amount=-d.amount
-                            JOIN transactions u ON u.reference_id=d.id AND HEX(u.reference_type)='__TRANSFER_TYPE__'
-                                AND u.type='payment_transfer_in' AND u.deleted_at IS NULL AND u.subscriber_id=d.to_subscriber_id AND u.amount=d.amount
-                            JOIN financial_posting_operations o ON BINARY o.operation_uuid=BINARY p_reference AND o.scope_key='water'
-                                AND o.period_id=p_period AND o.effective_on=p_day
-                            JOIN financial_posting_events e ON BINARY e.operation_uuid=BINARY o.operation_uuid AND e.scope_key='water'
-                                AND e.source_type='ledger_transaction' AND e.leg='subscriber'
-                                AND BINARY e.source_id=BINARY CAST(t.id AS CHAR) AND e.amount_minor=-d.amount*100 AND e.currency='YER'
-                            JOIN financial_posting_events f ON BINARY f.operation_uuid=BINARY o.operation_uuid AND f.scope_key='water'
-                                AND f.source_type='ledger_transaction' AND f.leg='subscriber'
-                                AND BINARY f.source_id=BINARY CAST(u.id AS CHAR) AND f.amount_minor=d.amount*100 AND f.currency='YER'
-                            WHERE d.id=p_payment AND d.approved_by=p_actor AND d.from_subscriber_id<>d.to_subscriber_id
-                                AND d.amount=p.amount AND d.amount>0 AND p.deleted_at IS NULL
-                                AND (p.user_id IS NULL OR p.user_id<>p_actor)
-                                AND DATE(DATE_ADD(d.created_at,INTERVAL 3 HOUR))=p_day
-                                AND NOT EXISTS (SELECT 1 FROM cash_sessions x WHERE x.id=p.cash_session_id AND x.user_id=p_actor)
-                                AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE BINARY x.operation_uuid=BINARY o.operation_uuid
-                                    AND x.id NOT IN (e.id,f.id)) FOR UPDATE;
-                        IF transfer_from IS NULL OR transfer_to IS NULL THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Transfer proof source invalid';
-                        END IF;
-                        SELECT COALESCE(SUM(amount*100),0) INTO transfer_from_balance FROM transactions
-                            WHERE subscriber_id=transfer_from AND deleted_at IS NULL FOR UPDATE;
-                        SELECT COALESCE(SUM(amount*100),0) INTO transfer_to_balance FROM transactions
-                            WHERE subscriber_id=transfer_to AND deleted_at IS NULL FOR UPDATE;
-                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
-                        VALUES (p_actor,'payment.account_transferred',CONVERT(UNHEX('__TRANSFER_TYPE__') USING utf8mb4),CAST(p_payment AS CHAR),
-                            JSON_OBJECT('from',CAST((transfer_from_balance+amount_value*100)/100 AS DECIMAL(65,2)),
-                                'to',CAST((transfer_to_balance-amount_value*100)/100 AS DECIMAL(65,2)),
-                                'from_minor',CAST(transfer_from_balance+amount_value*100 AS SIGNED),'to_minor',CAST(transfer_to_balance-amount_value*100 AS SIGNED)),
-                            JSON_OBJECT('from',CAST(transfer_from_balance/100 AS DECIMAL(65,2)),
-                                'to',CAST(transfer_to_balance/100 AS DECIMAL(65,2)),
-                                'from_minor',CAST(transfer_from_balance AS SIGNED),'to_minor',CAST(transfer_to_balance AS SIGNED),
-                                'payment_id',CAST(transfer_payment AS SIGNED),'from_subscriber_id',CAST(transfer_from AS SIGNED),
-                                'to_subscriber_id',CAST(transfer_to AS SIGNED),'amount',CAST(amount_value AS CHAR),
-                                'reason',transfer_reason,'evidence',transfer_evidence,'out_transaction_id',CAST(transfer_out AS SIGNED),
-                                'in_transaction_id',CAST(transfer_in AS SIGNED),'cash_movement',JSON_EXTRACT('false','$')),
-                            'api',p_recorded,p_recorded,p_recorded);
-                        SET doc_value=LAST_INSERT_ID();
-                        RELEASE SAVEPOINT water_receipt_correction;
-                        SELECT doc_value AS id;
-                        LEAVE main;
                     END IF;
                     IF BINARY p_kind=BINARY 'approve_batch' THEN
                         SET statement_bytes=JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.binding'));
@@ -1356,15 +1299,6 @@ final class FinancialReceiptCorrectionRoutine
             '__REFUND_TYPE__' => strtoupper(bin2hex(PaymentRefund::class)),
             '__TRANSFER_TYPE__' => strtoupper(bin2hex(PaymentAccountTransfer::class)),
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
-        ]));
-    }
-
-    public function proveTransfer(PaymentAccountTransfer $transfer, int $actor, string $uuid): \App\Models\AuditEvent
-    {
-        $context = FinancialWriteGate::currentContext();
-        return \App\Models\AuditEvent::query()->findOrFail($this->call([
-            $context['period_id'], 'prove_transfer', $transfer->id, $actor, null, null, $uuid, null,
-            $context['effective_on'], 'Account transfer proof', 'Registered transfer evidence', now()->utc()->format('Y-m-d H:i:s'),
         ]));
     }
 

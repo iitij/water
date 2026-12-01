@@ -3948,6 +3948,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(true,$intentProof->after['pending']);
                 $this->assertSame((int) $requestId,$intentProof->after['request_id']);
                 $this->assertSame((int) $actor->id,(int) $intentProof->actor_user_id);
+                $intentAuditBefore=DB::table('audit_events')->orderBy('id')->get()->all();
+                $intentPeriod=(int) DB::table('financial_periods')->where('month','2027-01')->sole()->id;
+                DB::transaction(function () use ($intentPeriod,$reversalPayment,$actor,$intent): void {
+                    try {
+                        $stamp=now()->utc()->format('Y-m-d H:i:s');
+                        $stmt=DB::connection()->getPdo()->prepare('CALL financial_transition_receipt(?,?,?,?,?,?,?,?,?)');
+                        try {
+                            $stmt->execute([$intentPeriod,$reversalPayment->id,'prove_intent',$actor->id,$intent['reason'],
+                                $intent['intent_uuid'],null,$stamp,$stamp]);
+                        } finally { $stmt->closeCursor(); }
+                        $this->fail('Standalone receipt intent accepted.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644,(int)$error->errorInfo[1]);
+                        $this->assertSame('Receipt monetary transition requires atomic void',$error->errorInfo[2]);
+                    }
+                });
+                $this->assertEquals($intentAuditBefore,DB::table('audit_events')->orderBy('id')->get()->all());
                 $this->assertDatabaseCount('financial_posting_operations', 22);
                 $decision = ['approve' => true, 'request_id' => $requestId,
                     'operation_uuid' => '64444444-4444-4444-8444-444444444444', 'notes' => 'Independent synthetic decision'];
@@ -4869,6 +4886,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_posting_operations',['operation_uuid'=>$transferPayload['operation_uuid']]);
                 $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$transferPayload['operation_uuid'])->count());
                 $this->assertDatabaseHas('audit_events',['event'=>'payment.account_transferred','entity_id'=>(string) $transferResult['transfer']['id']]);
+                $transferAuditBefore=DB::table('audit_events')->orderBy('id')->get()->all();
+                $transferOperation=DB::table('financial_posting_operations')->where('operation_uuid',$transferPayload['operation_uuid'])->sole();
+                DB::transaction(function () use ($transferOperation,$transferResult): void {
+                    try {
+                        $stmt=DB::connection()->getPdo()->prepare('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)');
+                        try {
+                            $stmt->execute([$transferOperation->period_id,'prove_transfer',$transferResult['transfer']['id'],DB::table('payment_account_transfers')->where('id',$transferResult['transfer']['id'])->sole()->approved_by,
+                                null,null,$transferOperation->operation_uuid,null,$transferOperation->effective_on,
+                                'Account transfer proof','Registered transfer evidence',now()->utc()->format('Y-m-d H:i:s')]);
+                        } finally { $stmt->closeCursor(); }
+                        $this->fail('Standalone account transfer proof accepted.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644,(int)$error->errorInfo[1]);
+                        $this->assertSame('Receipt correction request invalid',$error->errorInfo[2]);
+                    }
+                });
+                $this->assertEquals($transferAuditBefore,DB::table('audit_events')->orderBy('id')->get()->all());
                 $this->assertDatabaseCount('treasury_postings', $treasuryRows);
                 $this->assertSame(0, $ledger->accountBalanceMinor($reversalSubscriber));
                 $this->assertSame(25, $ledger->accountBalanceMinor($autoSubscriber));
