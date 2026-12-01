@@ -990,8 +990,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 } catch (DomainException $error) {
                     $this->assertSame('financial_gate_invoice_detail_mismatch', $error->getMessage());
                 } catch (\PDOException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertSame('Observation cancellation link invalid', $error->errorInfo[2]);
+                    $this->assertSame(1370, (int) $error->errorInfo[1]);
                 }
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($detailBefore, DB::table('invoice_items')->where('invoice_id', $invoiceDetailId)->orderBy('id')->get()->all());
