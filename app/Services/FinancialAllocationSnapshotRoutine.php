@@ -61,6 +61,7 @@ final class FinancialAllocationSnapshotRoutine
                 DECLARE previous_date DATETIME DEFAULT NULL;
                 DECLARE previous_kind INT DEFAULT NULL;
                 DECLARE previous_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE receipt_allocation BOOLEAN DEFAULT FALSE;
                 SAVEPOINT water_allocation_snapshot;
                 ROLLBACK TO SAVEPOINT water_allocation_snapshot;
                 BEGIN
@@ -100,6 +101,13 @@ final class FinancialAllocationSnapshotRoutine
                         OR available <> allocated + unallocated OR available > 9223372036854775807 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation snapshot totals invalid';
                     END IF;
+                    -- Scope the new database ordering rule to new receipt posting.
+                    -- Other existing operation families migrate separately.
+                    SET receipt_allocation=EXISTS (SELECT 1 FROM payments p
+                        WHERE p.subscriber_id=p_subscriber AND p.deleted_at IS NULL AND p.voided_at IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM payment_account_transfers t WHERE t.payment_id=p.id)
+                            AND NOT EXISTS (SELECT 1 FROM financial_posting_operations o
+                                WHERE BINARY o.operation_uuid=BINARY p.sync_uuid));
                     SELECT revision INTO prior_revision FROM payment_allocation_revisions
                         WHERE subscriber_id = p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                     INSERT INTO payment_allocation_revisions
@@ -139,6 +147,7 @@ final class FinancialAllocationSnapshotRoutine
                         -- Reproduce the existing application allocation order:
                         -- credit date, source kind and ID; explicit target first,
                         -- then oldest outstanding invoice, then unapplied credit.
+                        IF receipt_allocation THEN
                         SET credit_target=NULL;
                         IF payment_id_value IS NOT NULL THEN
                             SET credit_kind=0;
@@ -199,6 +208,7 @@ final class FinancialAllocationSnapshotRoutine
                         IF NOT (invoice_id_value<=>expected_invoice)
                             OR amount_value<>LEAST(credit_remaining,invoice_remaining) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation deterministic order mismatch';
+                        END IF;
                         END IF;
                         INSERT INTO payment_allocations
                             (revision_id, position, payment_id, account_transfer_id, held_cash_credit_id, invoice_id, amount_minor)
