@@ -2538,6 +2538,48 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(1,$liquidity['active_released_minor']);
                 $this->assertSame($liquidity['conservative_protected_minor']-1,$liquidity['protected_minor']);
                 $this->assertSame(12325,$liquidity['recorded_balance_minor']);
+                // Both identities must reconstruct the exact same outflow proof.
+                $this->assertGreaterThan(0,$liquidity['available_for_ordinary_outflow_minor']);
+                $cashProofAmount=1;
+                $reservation=app(\App\Services\HeldCashReservation::class);
+                $runtimeCashProof=app(\App\Services\HeldCashReleaseReadiness::class)->withinPreview($toId,$postingNow,
+                    fn(array $proof)=>$reservation->ordinaryOutflowProof($toId,$cashProofAmount,$proof['effective_on'])
+                        + ['period_id'=>$proof['period_id']]);
+                $this->assertTrue($runtimeCashProof['reserve_enforced']);
+                $this->assertSame($liquidity['protected_minor'],$runtimeCashProof['protected_minor']);
+                $this->assertSame($liquidity['pending_refunds_minor'],$runtimeCashProof['pending_refunds_minor']);
+                $this->assertSame($liquidity['recorded_balance_minor'],$runtimeCashProof['recorded_balance_minor']);
+                $this->assertSame($liquidity['margin_minor'],$runtimeCashProof['margin_minor']);
+                try {
+                    $reservation->verifyOrdinaryCashOutflow($toId,1,$liquidity['effective_on'],$postingNow);
+                    $this->fail('Runtime obtained independent cash reserve proof.');
+                } catch (\DomainException $error) {
+                    $this->assertSame('refund_source_verifier_process_required',$error->getMessage());
+                }
+                $cashProofSettings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $cashProofPrior=[];
+                foreach ($cashProofSettings as $key=>$value) $cashProofPrior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($cashProofSettings);
+                    $verifiedCashProof=$reservation->verifyOrdinaryCashOutflow($toId,1,$liquidity['effective_on'],$postingNow);
+                    $this->assertSame($runtimeCashProof,$verifiedCashProof);
+                    try {
+                        $reservation->verifyOrdinaryCashOutflow($toId,$liquidity['margin_minor']+1,$liquidity['effective_on'],$postingNow);
+                        $this->fail('Independent verifier accepted reserved cash.');
+                    } catch (\DomainException $error) {
+                        $this->assertSame('held_cash_reserved',$error->getMessage());
+                    }
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($cashProofPrior);
+                    app('auth')->forgetGuards();
+                }
                 $this->assertDatabaseCount('financial_posting_operations',18);
                 $this->assertDatabaseCount('financial_posting_events',21);
             } finally {

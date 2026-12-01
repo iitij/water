@@ -225,6 +225,13 @@ final class GatedRefundWriter
                         'gated_refund_replay_conflict');
                     $this->verifyCompletedEvidence($existing, (int) $posted->id, $accountId, $uuid, $reviewer, $confirmation);
                 }
+                // Reject reserved cash before creating even the source document.
+                // The treasury writer repeats the reservation check after allocation,
+                // because an allocation may restore previously released cash.
+                if (! $replay && $reviewer===null && $method==='treasury_cash' && FinancialCashControlRoutine::enabled()) {
+                    app(HeldCashReservation::class)->assertOrdinaryOutflow($accountId,
+                        \App\Support\FinancialAmount::validated($amount,'refund')->minor,$date);
+                }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
                 $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_refund_mutation_scope');

@@ -17,6 +17,14 @@ final class HeldCashReservation
 {
     public function assertOrdinaryOutflow(int $accountId, int $minor, string $date, ?int $postingRefundId = null): void
     {
+        $this->ordinaryOutflowProof($accountId, $minor, $date, $postingRefundId);
+    }
+
+    /** The independent verifier and the posting worker reconstruct the same
+     * reserve decision. This is read-only evidence, not spending authority.
+     * The existing unreserved-account policy remains unchanged. */
+    public function ordinaryOutflowProof(int $accountId, int $minor, string $date, ?int $postingRefundId = null): array
+    {
         if (DB::transactionLevel() <= 0 || $minor <= 0) {
             throw new DomainException('held_cash_reservation_context');
         }
@@ -25,18 +33,49 @@ final class HeldCashReservation
         }
         $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
         if ($account === null) throw new DomainException('held_cash_reservation_account');
-        if ($account->channel !== 'cash') return;
+        $proof = [
+            'account_id' => $accountId, 'channel' => $account->channel,
+            'effective_on' => $date, 'amount_minor' => $minor,
+            'protected_minor' => null, 'active_release' => false,
+            'pending_refunds_minor' => null, 'recorded_balance_minor' => null,
+            'margin_minor' => null, 'reserve_enforced' => false,
+        ];
+        if ($account->channel !== 'cash') return $proof;
         app(CompletedCashRefundRequest::class)->assertNoUnresolvedForAccount($accountId);
-
         $held = $this->protectedForAccount($accountId);
-        if ($held === 0 && ! app(ActiveHeldCashRelease::class)->hasAccount($accountId)) return;
+        $active = app(ActiveHeldCashRelease::class)->hasAccount($accountId);
+        $proof['protected_minor'] = $held;
+        $proof['active_release'] = $active;
+        if ($held === 0 && ! $active) return $proof;
 
         $pending = $this->unpostedCashRefundMinor($postingRefundId, $minor);
         $balance = app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId, $date);
-        if (SignedMinor::subtract(SignedMinor::subtract($balance, $held), $pending) < $minor) {
+        $margin = SignedMinor::subtract(SignedMinor::subtract($balance, $held), $pending);
+        if ($margin < $minor) {
             throw new DomainException('held_cash_reserved');
         }
+        $proof['pending_refunds_minor'] = $pending;
+        $proof['recorded_balance_minor'] = $balance;
+        $proof['margin_minor'] = $margin;
+        $proof['reserve_enforced'] = true;
+        return $proof;
     }
+
+    /** Candidate-only read boundary; no ticket is issued here. The eventual
+     * atomic SQL operation must consume a permit tied to fresh source state. */
+    public function verifyOrdinaryCashOutflow(int $accountId, int $minor, string $date, \DateTimeImmutable $now): array
+    {
+        $issuer = app(RefundSourcePermitIssuer::class);
+        $connection = $issuer->enter();
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
+            function (array $context) use ($issuer, $connection, $accountId, $minor, $date): array {
+                $issuer->assertLocked($connection);
+                $proof = $this->ordinaryOutflowProof($accountId, $minor, $date);
+                if ($proof['channel'] !== 'cash') throw new DomainException('held_cash_reservation_account');
+                return $proof + ['period_id' => $context['period_id']];
+            });
+    }
+
     /** No ordinary spending bypass: callable only inside the independent
      * completed-refund writer's exact mutation identity. In this narrow slice
      * there must be no other unposted cash refund or negative physical cash.
