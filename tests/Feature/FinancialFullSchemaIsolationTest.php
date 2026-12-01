@@ -3859,39 +3859,54 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $this->assertSame($before, $snapshot());
                             $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $permit), 'consumed_at' => null]);
                         }
-                        if ($kind === 'late_cash') {
+                        if (in_array($kind, ['claim', 'late_bank', 'late_cash'], true)) {
                             $proof = app(\App\Services\CollectionSettlementSignature::class)->verifyCurrent($document, $issuer, $signature);
                             $payload = \App\Services\CollectionSettlementPermitIssuer::payload($proof);
                             $rawTables = [...$tables, 'payment_allocations', 'payment_allocation_revisions',
-                                'late_receipt_reviews', 'treasury_late_cash_receipts', 'financial_operation_permits',
+                                'late_receipt_reviews', 'noncash_collection_claims', 'treasury_late_cash_receipts',
+                                'treasury_bank_collections', 'bank_statement_matches', 'financial_operation_permits',
                                 'subscribers', 'meters', 'invoices', 'document_sequences', 'audit_events'];
                             $rawSnapshot = fn () => array_map(fn ($table) => DB::table($table)->get()->all(), $rawTables);
                             $rawBefore = $rawSnapshot();
                             DB::beginTransaction();
                             try {
-                                $source = DB::table('late_receipt_reviews')->where('id', $id)->sole();
+                                $source = DB::table($kind === 'claim' ? 'noncash_collection_claims' : 'late_receipt_reviews')->where('id', $id)->sole();
                                 $meter = $source->invoice_id === null ? null : DB::table('invoices')->where('id', $source->invoice_id)->value('meter_id');
                                 $month = now('Asia/Aden')->format('Ym');
                                 $last = DB::table('document_sequences')->where('kind', 'REC')->where('period', $month)->value('last_number') ?? 0;
                                 $number = 'REC-'.$month.'-'.str_pad((string) ($last + 1), 4, '0', STR_PAD_LEFT);
                                 $stmt = DB::connection()->getPdo()->prepare('CALL financial_issue_receipt_document('.implode(',', array_fill(0,20,'?')).')');
                                 try {
-                                    $stmt->execute([$document['period_id'], 'late', $id, $source->subscriber_id, $meter,
-                                        $source->invoice_id, $source->collector_id, null, $number,
-                                        $document['amount_minor'], $day, 'cash', $source->reference_number, $source->notes,
-                                        $source->reason, $uuid, now()->utc()->format('Y-m-d H:i:s'), $permit, $payload, $evidence]);
+                                    $stmt->execute([$document['period_id'], $kind === 'claim' ? 'claim' : 'late', $kind === 'claim' ? null : $id,
+                                        $source->subscriber_id, $meter, $source->invoice_id,
+                                        $kind === 'claim' ? $source->submitted_by : $source->collector_id, null, $number,
+                                        $document['amount_minor'], $day, $source->payment_method,
+                                        $kind === 'claim' ? $source->instrument_reference : $source->reference_number, $source->notes,
+                                        $source->reason ?? null, $uuid, now()->utc()->format('Y-m-d H:i:s'), $permit, $payload, $evidence]);
                                     do {
                                         if ($stmt->columnCount() > 0) $stmt->fetchAll();
                                     } while ($stmt->nextRowset());
                                 } finally {
                                     $stmt->closeCursor();
                                 }
-                                $this->assertDatabaseHas('late_receipt_reviews', ['id' => $id, 'status' => 'approved',
-                                    'settlement_method' => 'separate_handover', 'evidence' => $evidence]);
-                                $cashReceipt = DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $id)->sole();
-                                $this->assertSame($destination, (int) $cashReceipt->treasury_account_id);
-                                $this->assertDatabaseHas('treasury_postings', ['treasury_late_cash_receipt_id' => $cashReceipt->id,
-                                    'amount_minor' => $document['amount_minor']]);
+                                if ($kind === 'late_cash') {
+                                    $this->assertDatabaseHas('late_receipt_reviews', ['id' => $id, 'status' => 'approved',
+                                        'settlement_method' => 'separate_handover', 'evidence' => $evidence]);
+                                    $cashReceipt = DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $id)->sole();
+                                    $this->assertSame($destination, (int) $cashReceipt->treasury_account_id);
+                                    $this->assertDatabaseHas('treasury_postings', ['treasury_late_cash_receipt_id' => $cashReceipt->id,
+                                        'amount_minor' => $document['amount_minor']]);
+                                } else {
+                                    $this->assertDatabaseHas($kind === 'claim' ? 'noncash_collection_claims' : 'late_receipt_reviews',
+                                        ['id' => $id, 'status' => $kind === 'claim' ? 'cleared' : 'approved']);
+                                    $receipt = DB::table('payments')->where('sync_uuid', $uuid)->sole();
+                                    $bankReceipt = DB::table('treasury_bank_collections')->where('payment_id', $receipt->id)->sole();
+                                    $this->assertSame($lineId, (int) $bankReceipt->bank_statement_line_id);
+                                    $bankPosting = DB::table('treasury_postings')->where('treasury_bank_collection_id', $bankReceipt->id)->sole();
+                                    $this->assertSame($document['amount_minor'], (int) $bankPosting->amount_minor);
+                                    $this->assertDatabaseHas('bank_statement_matches', ['bank_statement_line_id' => $lineId,
+                                        'treasury_posting_id' => $bankPosting->id, 'matched_by' => $reviewer->id]);
+                                }
                                 $this->assertSame(2, DB::table('financial_posting_events')->where('operation_uuid', $uuid)->count());
                                 $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $permit))->sole()->consumed_at);
                             } finally {
