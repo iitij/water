@@ -46,6 +46,10 @@ final class LateReceiptReviewController extends ApiController
             'evidence_reference' => ['required', 'string', 'max:150'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'amount' => ['prohibited'],
+            'authorization' => ['sometimes', 'required', 'array:permit,issuer,signature'],
+            'authorization.permit' => ['required_with:authorization', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
+            'authorization.issuer' => ['required_with:authorization', 'string', 'regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+            'authorization.signature' => ['required_with:authorization', 'string', 'size:88'],
         ]);
         return response()->json($service->clearCash($request->user(), $id, $data));
     }
@@ -59,6 +63,10 @@ final class LateReceiptReviewController extends ApiController
             'evidence_reference' => ['required', 'string', 'max:150'],
             'bank_clearance_reference' => ['required', 'string', 'max:150'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
+            'authorization' => ['sometimes', 'required', 'array:permit,issuer,signature'],
+            'authorization.permit' => ['required_with:authorization', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
+            'authorization.issuer' => ['required_with:authorization', 'string', 'regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+            'authorization.signature' => ['required_with:authorization', 'string', 'size:88'],
         ]);
         return response()->json($service->clearBank($request->user(), $id, $data));
     }
