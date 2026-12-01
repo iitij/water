@@ -83,6 +83,24 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE transfer_to_balance DECIMAL(65,0);
                 DECLARE transfer_reason TEXT;
                 DECLARE transfer_evidence TEXT;
+                DECLARE transfer_original BIGINT UNSIGNED;
+                DECLARE transfer_number VARCHAR(150);
+                DECLARE transfer_account BIGINT UNSIGNED;
+                DECLARE transfer_pass INT DEFAULT 0;
+                DECLARE transfer_allocation LONGTEXT;
+                DECLARE transfer_hash CHAR(64);
+                DECLARE transfer_revision_from BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE transfer_revision_to BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE transfer_invoice BIGINT UNSIGNED;
+                DECLARE transfer_next_invoice BIGINT UNSIGNED;
+                DECLARE transfer_epoch BIGINT UNSIGNED;
+                DECLARE transfer_version BIGINT UNSIGNED;
+                DECLARE transfer_out_bytes LONGTEXT;
+                DECLARE transfer_in_bytes LONGTEXT;
+                DECLARE transfer_out_leg LONGTEXT;
+                DECLARE transfer_in_leg LONGTEXT;
+                DECLARE transfer_registry LONGTEXT;
+                DECLARE transfer_minor BIGINT;
                 DECLARE source_ticket VARCHAR(64);
                 DECLARE source_payload TEXT;
                 SAVEPOINT water_receipt_correction;
@@ -787,7 +805,9 @@ final class FinancialReceiptCorrectionRoutine
                     ELSE
                         IF NOT COALESCE(p_destination > 0 AND p_destination <> subscriber_value
                             AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)), 0)
-                            OR p_minor IS NOT NULL OR p_reference IS NOT NULL OR p_method IS NOT NULL
+                            OR p_minor IS NOT NULL OR p_method IS NOT NULL
+                            OR NOT COALESCE(REGEXP_LIKE(p_reference,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_reference FOR UPDATE)
                             OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id = p_destination AND deleted_at IS NULL FOR UPDATE)
                             OR EXISTS (SELECT 1 FROM payment_refunds WHERE payment_id = p_payment FOR UPDATE)
                             OR EXISTS (SELECT 1 FROM treasury_bank_collections WHERE payment_id = p_payment FOR UPDATE) THEN
@@ -796,6 +816,99 @@ final class FinancialReceiptCorrectionRoutine
                         INSERT INTO payment_account_transfers (payment_id, from_subscriber_id, to_subscriber_id, approved_by,
                             amount, reason, evidence, created_at, updated_at)
                         VALUES (p_payment, subscriber_value, p_destination, p_actor, amount_value, p_reason, p_evidence, p_recorded, p_recorded);
+                        SET doc_value=LAST_INSERT_ID();
+                        SET transfer_from=subscriber_value;
+                        SET transfer_to=p_destination;
+                        SET transfer_payment=p_payment;
+                        SET transfer_reason=p_reason;
+                        SET transfer_evidence=p_evidence;
+                        SET transfer_minor=CAST(amount_value*100 AS SIGNED);
+                        SELECT id INTO transfer_original FROM transactions WHERE HEX(reference_type)='__PAYMENT_TYPE__'
+                            AND reference_id=p_payment AND type='payment' AND deleted_at IS NULL FOR UPDATE;
+                        SELECT receipt_number INTO transfer_number FROM payments WHERE id=p_payment FOR UPDATE;
+                        CALL financial_apply_source_ledger('payment_reversal',p_payment,
+                            CONCAT('عكس الحركة المالية رقم ',transfer_original),p_recorded,p_period);
+                        CALL financial_apply_source_ledger('payment_transfer_in',doc_value,
+                            CONCAT('تصحيح تخصيص سند ',transfer_number),p_recorded,p_period);
+                        IF meter_value IS NOT NULL THEN
+                            CALL financial_refresh_meter_balance(meter_value,p_period);
+                        ELSE
+                            CALL financial_refresh_subscriber_balance(transfer_from,p_period);
+                        END IF;
+                        CALL financial_refresh_subscriber_balance(transfer_to,p_period);
+                        -- Both account snapshots and invoice projections share the correction savepoint.
+                        WHILE transfer_pass<2 DO
+                            SET transfer_account=IF(transfer_pass=0,transfer_from,transfer_to);
+                            CALL financial_derive_receipt_allocation(transfer_account,transfer_allocation);
+                            SET transfer_hash=NULL;
+                            SELECT allocation_hash INTO transfer_hash FROM payment_allocation_revisions
+                                WHERE subscriber_id=transfer_account ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                            IF transfer_hash IS NULL OR BINARY transfer_hash<>BINARY SHA2(transfer_allocation,256) THEN
+                                CALL financial_append_allocation_snapshot(transfer_account,p_period,transfer_allocation,p_recorded);
+                                IF transfer_pass=0 THEN
+                                    SELECT id INTO transfer_revision_from FROM payment_allocation_revisions
+                                        WHERE subscriber_id=transfer_account ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                                ELSE
+                                    SELECT id INTO transfer_revision_to FROM payment_allocation_revisions
+                                        WHERE subscriber_id=transfer_account ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                                END IF;
+                            END IF;
+                            SET transfer_invoice=0;
+                            transfer_invoice_loop: LOOP
+                                SELECT MIN(id) INTO transfer_next_invoice FROM invoices WHERE subscriber_id=transfer_account
+                                    AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>transfer_invoice;
+                                IF transfer_next_invoice IS NULL THEN LEAVE transfer_invoice_loop; END IF;
+                                SET transfer_invoice=transfer_next_invoice;
+                                CALL financial_transition_invoice(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                CALL financial_transition_invoice(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
+                            END LOOP;
+                            SET transfer_pass=transfer_pass+1;
+                        END WHILE;
+                        SELECT id INTO transfer_out FROM transactions WHERE HEX(reference_type)='__PAYMENT_TYPE__'
+                            AND reference_id=p_payment AND type='payment_reversal' AND deleted_at IS NULL FOR UPDATE;
+                        SELECT id INTO transfer_in FROM transactions WHERE HEX(reference_type)='__TRANSFER_TYPE__'
+                            AND reference_id=doc_value AND type='payment_transfer_in' AND deleted_at IS NULL FOR UPDATE;
+                        SELECT fence_epoch INTO transfer_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO transfer_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        SET transfer_out_bytes=CONCAT('{"format":1,"transaction_id":"',transfer_out,
+                            '","subscriber_id":"',transfer_from,'","original_meter_id":',
+                            IF(COALESCE(meter_value,retired_value) IS NULL,'null',JSON_QUOTE(CAST(COALESCE(meter_value,retired_value) AS CHAR))),
+                            ',"posting_type":"payment_reversal","reference_type":',JSON_QUOTE(CONVERT(UNHEX('__PAYMENT_TYPE__') USING utf8mb4)),
+                            ',"reference_id":"',p_payment,'","amount_minor":"',-transfer_minor,'","currency":"YER"}');
+                        SET transfer_in_bytes=CONCAT('{"format":1,"transaction_id":"',transfer_in,
+                            '","subscriber_id":"',transfer_to,'","original_meter_id":null,"posting_type":"payment_transfer_in","reference_type":',
+                            JSON_QUOTE(CONVERT(UNHEX('__TRANSFER_TYPE__') USING utf8mb4)),
+                            ',"reference_id":"',doc_value,'","amount_minor":"',transfer_minor,'","currency":"YER"}');
+                        SET transfer_out_leg=CONCAT('{"source_type":"ledger_transaction","source_id":"',transfer_out,
+                            '","leg":"subscriber","amount_minor":"',-transfer_minor,'","currency":"YER","source_hash":"',SHA2(transfer_out_bytes,256),'"}');
+                        SET transfer_in_leg=CONCAT('{"source_type":"ledger_transaction","source_id":"',transfer_in,
+                            '","leg":"subscriber","amount_minor":"',transfer_minor,'","currency":"YER","source_hash":"',SHA2(transfer_in_bytes,256),'"}');
+                        SET transfer_registry=CONCAT('{"format":1,"operation_uuid":"',p_reference,'","scope":"water","period_id":',p_period,
+                            ',"effective_on":"',p_day,'","epoch":',transfer_epoch,',"version":',transfer_version,',"legs":[',
+                            IF(BINARY CONCAT(transfer_out,'|')<BINARY CONCAT(transfer_in,'|'),
+                                CONCAT(transfer_out_leg,',',transfer_in_leg),CONCAT(transfer_in_leg,',',transfer_out_leg)),']}');
+                        CALL financial_record_operation(p_reference,'water',p_period,p_day,transfer_epoch,transfer_version,
+                            DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(transfer_registry,256),transfer_registry);
+                        SELECT COALESCE(SUM(amount*100),0) INTO transfer_from_balance FROM transactions
+                            WHERE subscriber_id=transfer_from AND deleted_at IS NULL FOR UPDATE;
+                        SELECT COALESCE(SUM(amount*100),0) INTO transfer_to_balance FROM transactions
+                            WHERE subscriber_id=transfer_to AND deleted_at IS NULL FOR UPDATE;
+                        INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`before`,`after`,source,occurred_at,created_at,updated_at)
+                        VALUES (p_actor,'payment.account_transferred',CONVERT(UNHEX('__TRANSFER_TYPE__') USING utf8mb4),CAST(doc_value AS CHAR),
+                            JSON_OBJECT('from',CAST((transfer_from_balance+amount_value*100)/100 AS DECIMAL(65,2)),
+                                'to',CAST((transfer_to_balance-amount_value*100)/100 AS DECIMAL(65,2)),
+                                'from_minor',CAST(transfer_from_balance+amount_value*100 AS SIGNED),'to_minor',CAST(transfer_to_balance-amount_value*100 AS SIGNED)),
+                            JSON_OBJECT('from',CAST(transfer_from_balance/100 AS DECIMAL(65,2)),
+                                'to',CAST(transfer_to_balance/100 AS DECIMAL(65,2)),
+                                'from_minor',CAST(transfer_from_balance AS SIGNED),'to_minor',CAST(transfer_to_balance AS SIGNED),
+                                'payment_id',CAST(transfer_payment AS SIGNED),'from_subscriber_id',CAST(transfer_from AS SIGNED),
+                                'to_subscriber_id',CAST(transfer_to AS SIGNED),'amount',CAST(amount_value AS CHAR),
+                                'reason',transfer_reason,'evidence',transfer_evidence,'out_transaction_id',CAST(transfer_out AS SIGNED),
+                                'in_transaction_id',CAST(transfer_in AS SIGNED),'cash_movement',JSON_EXTRACT('false','$')),
+                            'api',p_recorded,p_recorded,p_recorded);
+                        RELEASE SAVEPOINT water_receipt_correction;
+                        SELECT doc_value AS atomic_transfer_id,transfer_revision_from AS from_revision,transfer_revision_to AS to_revision;
+                        LEAVE main;
                     END IF;
                     SET doc_value = LAST_INSERT_ID();
                     RELEASE SAVEPOINT water_receipt_correction;
@@ -983,16 +1096,32 @@ final class FinancialReceiptCorrectionRoutine
         return $actual;
     }
 
-    public function transfer(PaymentAccountTransfer $expected, GatedInvoiceTransferWriter $writer): PaymentAccountTransfer
+    public function transfer(PaymentAccountTransfer $expected, GatedInvoiceTransferWriter $writer, string $uuid): PaymentAccountTransfer
     {
         $expected->assertGatedWriter($writer);
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
-        $actual = PaymentAccountTransfer::query()->findOrFail($this->call([
-            $context['period_id'], 'transfer', $expected->payment_id, $expected->approved_by,
-            $expected->to_subscriber_id, null, null, null, $context['effective_on'],
-            $expected->reason, $expected->evidence, now()->utc()->format('Y-m-d H:i:s'),
-        ]));
-        $this->verify($actual, $expected, ['payment_id', 'from_subscriber_id', 'to_subscriber_id', 'approved_by']);
+        $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
+        $result=null;
+        try {
+            $statement->execute([$context['period_id'],'transfer',$expected->payment_id,$expected->approved_by,
+                $expected->to_subscriber_id,null,$uuid,null,$context['effective_on'],
+                $expected->reason,$expected->evidence,now()->utc()->format('Y-m-d H:i:s')]);
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    if (array_key_exists('atomic_transfer_id',$row)) $result=$row;
+                }
+            } while ($statement->nextRowset());
+        } finally {
+            $statement->closeCursor();
+        }
+        $actual=PaymentAccountTransfer::query()->findOrFail((int) ($result['atomic_transfer_id'] ?? 0));
+        $this->verify($actual,$expected,['payment_id','from_subscriber_id','to_subscriber_id','approved_by']);
+        foreach (['from_revision','to_revision'] as $key) {
+            if ((int) ($result[$key] ?? 0)>0) FinancialWriteGate::recordAllocationRevision((int) $result[$key]);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite($context,$uuid,$operation->payload_hash,2);
         return $actual;
     }
 

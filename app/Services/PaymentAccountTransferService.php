@@ -20,7 +20,7 @@ use Illuminate\Validation\ValidationException;
 final class PaymentAccountTransferService
 {
     public function transfer(Payment $receipt, int $destinationId, User $actor, string $reason, string $evidence,
-        ?GatedInvoiceTransferWriter $gatedWriter = null): PaymentAccountTransfer
+        ?GatedInvoiceTransferWriter $gatedWriter = null, ?string $operationUuid = null): PaymentAccountTransfer
     {
         abort_unless($actor->hasRole('super_admin') ||
             ($actor->can('cash_sessions.approve') && $actor->can('payments.void.approve')), 403);
@@ -32,7 +32,7 @@ final class PaymentAccountTransferService
         if ($destinationId === (int) $receipt->subscriber_id) {
             throw ValidationException::withMessages(['to_subscriber_id' => 'يجب اختيار مشترك مختلف.']);
         }
-        return DB::transaction(function () use ($receipt, $destinationId, $actor, $reason, $evidence, $gatedWriter) {
+        return DB::transaction(function () use ($receipt, $destinationId, $actor, $reason, $evidence, $gatedWriter, $operationUuid) {
             if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                 throw new \DomainException('gated_subscriber_transfer_writer_required');
             }
@@ -103,8 +103,9 @@ final class PaymentAccountTransferService
                 'evidence' => $evidence,
             ]);
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                if ($gatedWriter === null) throw new \DomainException('gated_subscriber_transfer_writer_required');
-                $transfer = app(FinancialReceiptCorrectionRoutine::class)->transfer($transfer, $gatedWriter);
+                if ($gatedWriter === null || $operationUuid === null) throw new \DomainException('gated_subscriber_transfer_writer_required');
+                // The SQL operation owns both ledger legs, allocation histories, projections and audit.
+                return app(FinancialReceiptCorrectionRoutine::class)->transfer($transfer, $gatedWriter, $operationUuid);
             } elseif (! $transfer->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Transfer document was not persisted.');
             }

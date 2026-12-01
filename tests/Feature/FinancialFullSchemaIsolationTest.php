@@ -3918,12 +3918,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'evidence' => 'Synthetic verified original receipt ownership evidence',
                     'no_new_cash_movement' => true, 'operation_uuid' => '70000000-0000-4000-8000-000000000003'];
                 $treasuryRows = DB::table('treasury_postings')->count();
+                // The old document-only call must not leave a separately committable document.
+                $transferPeriod=(int) DB::table('financial_periods')->where('month','2027-01')->sole()->id;
+                try {
+                    DB::transaction(fn () => DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',[
+                        $transferPeriod,'transfer',$misallocatedId,$receiver->id,$autoSubscriber->id,null,null,null,
+                        $reversalNow->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'),
+                        $transferPayload['reason'],$transferPayload['evidence'],$reversalNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+                    ]));
+                    $this->fail('Document-only receipt transfer accepted.');
+                } catch (\Illuminate\Database\QueryException $error) {
+                    $this->assertSame(1644,(int) $error->errorInfo[1]);
+                }
+                $this->assertDatabaseCount('payment_account_transfers',0);
                 $this->postJson($transferPath, $transferPayload, $requestHeaders)->assertForbidden();
                 app('auth')->forgetGuards();
                 $transferResult = $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()->json();
                 $this->postJson($transferPath, $transferPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('transfer.id', $transferResult['transfer']['id']);
                 $this->assertDatabaseCount('payment_account_transfers', 1);
+                $this->assertDatabaseHas('financial_posting_operations',['operation_uuid'=>$transferPayload['operation_uuid']]);
+                $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$transferPayload['operation_uuid'])->count());
+                $this->assertDatabaseHas('audit_events',['event'=>'payment.account_transferred','entity_id'=>(string) $transferResult['transfer']['id']]);
                 $this->assertDatabaseCount('treasury_postings', $treasuryRows);
                 $this->assertSame(0, $ledger->accountBalanceMinor($reversalSubscriber));
                 $this->assertSame(25, $ledger->accountBalanceMinor($autoSubscriber));

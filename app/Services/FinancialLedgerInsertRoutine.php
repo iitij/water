@@ -137,10 +137,8 @@ final class FinancialLedgerInsertRoutine
             (IN p_type VARCHAR(32), IN p_source BIGINT UNSIGNED, IN p_description TEXT,
              IN p_recorded_at DATETIME, IN p_period BIGINT UNSIGNED)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
-                -- A plain receipt cannot acquire a standalone reversal.
-                -- Account transfer has its own persisted correction document.
-                IF BINARY p_type=BINARY 'payment_reversal'
-                    AND NOT EXISTS (SELECT 1 FROM payment_account_transfers WHERE payment_id=p_source FOR UPDATE) THEN
+                -- Reversal and transfer ledger legs can only be created by their atomic parent.
+                IF BINARY p_type IN (BINARY 'payment_reversal',BINARY 'payment_transfer_in') THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt reversal requires atomic void or account transfer';
                 END IF;
                 IF BINARY p_type IN (BINARY 'invoice', BINARY 'invoice_reversal') THEN

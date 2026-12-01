@@ -186,7 +186,7 @@ final class GatedInvoiceTransferWriter
             $this->need($this->transferIdentity === null && DB::transactionLevel() > 0, 'gated_subscriber_transfer_mutation_scope');
             $this->transferIdentity = [$paymentId, $destinationId, (int) $actor->id];
             try {
-                $transfer = app(PaymentAccountTransferService::class)->transfer($payment, $destinationId, $actor, $reason, $evidence, $this);
+                $transfer = app(PaymentAccountTransferService::class)->transfer($payment, $destinationId, $actor, $reason, $evidence, $this, $uuid);
             } finally {
                 $this->transferIdentity = null;
             }
@@ -198,15 +198,17 @@ final class GatedInvoiceTransferWriter
                 && $balance->accountBalanceMinor($to) === SignedMinor::add($beforeTo, $replay ? 0 : $minor),
                 'gated_transfer_effect_mismatch');
             $created = $this->registry->record($context, $uuid, [$out, $in], $now);
-            $this->need($created === ! $replay, 'gated_transfer_operation_conflict');
-            if ($created && FinancialCashControlRoutine::enabled()) {
-                $audit = app(FinancialReceiptCorrectionRoutine::class)->proveTransfer($transfer, (int) $actor->id, $uuid);
+            $this->need($created === (! $replay && ! FinancialWriteGate::hasBoundWriter()), 'gated_transfer_operation_conflict');
+            if (! $replay && FinancialWriteGate::hasBoundWriter()) {
+                $audit=\App\Models\AuditEvent::query()->where('event','payment.account_transferred')
+                    ->where('entity_type',PaymentAccountTransfer::class)->where('entity_id',(string) $transfer->id)
+                    ->lockForUpdate()->sole();
                 $this->need($audit->before['from_minor'] === $beforeFrom && $audit->before['to_minor'] === $beforeTo
                     && $audit->after['from_minor'] === SignedMinor::subtract($beforeFrom, $minor)
                     && $audit->after['to_minor'] === SignedMinor::add($beforeTo, $minor)
                     && $audit->after['cash_movement'] === false, 'gated_transfer_audit_mismatch');
             }
-            return ['transfer' => $transfer, 'registry_created' => $created];
+            return ['transfer' => $transfer, 'registry_created' => ! $replay];
         });
     }
 
