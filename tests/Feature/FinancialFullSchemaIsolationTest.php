@@ -1503,8 +1503,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('financial_posting_events', 2);
                 $this->assertSame(0, DB::transactionLevel());
             }
-            // All operation families share one registry capability. Neither
-            // an incomplete envelope nor an independent event may be inserted.
+            // The registry is internal to atomic financial parents. Neither
+            // an independent envelope nor an independent event may be inserted.
             $deny('INSERT INTO financial_posting_operations (operation_uuid) SELECT operation_uuid FROM financial_posting_operations WHERE 1 = 0');
             $deny('INSERT INTO financial_posting_events (operation_uuid) SELECT operation_uuid FROM financial_posting_events WHERE 1 = 0');
             $this->assertNotContains('financial_posting_operations', array_column($surface['writes'], 'table'));
@@ -1533,13 +1533,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $call($newUuid, hash('sha256', $bytes), $bytes);
                 $this->fail('Raw autocommit registry call accepted.');
             } catch (\PDOException $error) {
-                $this->assertSame(1305, (int) $error->errorInfo[1]);
+                $this->assertSame(1370, (int) $error->errorInfo[1]);
             }
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $newUuid]);
             foreach ([
-                [$originalOperation['canonical_payload'], $originalOperation['payload_hash'], 1644],
-                [$bytes, str_repeat('0', 64), 1644],
-                [$bytes, hash('sha256', $bytes), 1062],
+                [$originalOperation['canonical_payload'], $originalOperation['payload_hash'], 1370],
+                [$bytes, str_repeat('0', 64), 1370],
+                [$bytes, hash('sha256', $bytes), 1370],
             ] as [$invalidBytes, $hash, $code]) {
                 DB::transaction(function () use ($call, $newUuid, $hash, $invalidBytes, $code, $beforeOperations, $beforeEvents): void {
                     try {
@@ -2449,7 +2449,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     });
                 $this->fail('Incorrect held assignment fingerprint accepted.');
             } catch (DomainException $error) {
-                $this->assertSame('held_independent_permit_required', $error->getMessage());
+                $this->assertSame('financial_atomic_registry_required', $error->getMessage());
             }
             $this->assertDatabaseMissing('treasury_held_cash_assignments', ['operation_uuid' => $forgedAssignmentUuid]);
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $forgedAssignmentUuid]);
@@ -2499,7 +2499,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     });
                 $this->fail('Held cash assignment registry committed without its document.');
             } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+                $this->assertSame('financial_atomic_registry_required', $error->getMessage());
             }
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $missingAssignment]);
             $this->assertDatabaseCount('financial_posting_operations', $operationsBefore);
@@ -4956,8 +4956,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             });
                             $this->fail('Incomplete settlement registered.');
                         } catch (\PDOException $error) {
-                            $this->assertSame(1644, (int) $error->errorInfo[1]);
-                            $this->assertStringContainsString('Financial settlement registry incomplete', $error->getMessage());
+                            $this->assertSame(1370, (int) $error->errorInfo[1]);
                         }
                         $this->assertSame($before, $snapshot());
                         // The treasury component is internal-only; runtime has no EXECUTE grant.

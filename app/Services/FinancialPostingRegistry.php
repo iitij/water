@@ -116,9 +116,10 @@ final class FinancialPostingRegistry
             }
 
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                app(FinancialRegistryOperationRoutine::class)->record($context, $uuid, $bytes, $hash,
-                    $recordedAt->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
-                return true;
+                // The bound operation's atomic SQL parent must already have
+                // persisted the complete envelope and every source leg. A PHP
+                // caller can verify an exact replay, never repair a missing one.
+                throw new DomainException('financial_atomic_registry_required');
             }
             DB::table('financial_posting_operations')->insert([
                 'operation_uuid' => $uuid, 'period_id' => $context['period_id'], 'scope_key' => $context['scope'],
