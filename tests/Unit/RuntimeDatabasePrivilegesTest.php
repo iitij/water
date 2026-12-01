@@ -210,7 +210,6 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_issue_invoice_document\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_transition_invoice\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_observation\x60 TO 'runtime'@'localhost'",
-            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_link_invoice_observations\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_attach_observation_image\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_receipt_correction\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_transition_cash_session\x60 TO 'runtime'@'localhost'",
