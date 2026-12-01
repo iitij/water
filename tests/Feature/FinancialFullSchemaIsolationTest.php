@@ -3410,7 +3410,41 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     DB::table('readings')->orderBy('id')->get()->all(),
                     DB::table('invoice_tariff_lines')->orderBy('id')->get()->all(),
                     DB::table('invoice_items')->orderBy('id')->get()->all()];
+                $settings = array_replace($verifierSettings, [
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $issuerActor=\App\Models\User::findOrFail($actor->id);
+                    $this->actingAs($issuerActor,'sanctum');
+                    $issuer=app(\App\Services\InvoiceCancellationPermitIssuer::class);
+                    $args=[$issuerActor,(int) $reversalInvoice->id,$cancel['operation_uuid'],$cancel['reason']];
+                    $connection=app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                    $document=DB::transaction(fn ()=>$issuer->locked(...[...$args,$connection]));
+                    $cancelAuthority=['permit'=>$issuer->prepare(...$args),
+                        'payload'=>\App\Services\InvoiceCancellationPermitIssuer::payload($document)];
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
                 $beforeInvoiceCancel = $invoiceCancelState();
+                $this->postJson($cancelPath,$cancel,$requestHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $this->postJson($cancelPath,$cancel+['invoice_permit'=>str_repeat('0',64)],$requestHeaders)->assertStatus(409);
+                app('auth')->forgetGuards();
+                $this->postJson($cancelPath,array_replace($cancel,['reason'=>'Altered invoice cancellation reason',
+                    'invoice_permit'=>$cancelAuthority['permit']]),$requestHeaders)->assertStatus(409);
+                $this->assertEquals($beforeInvoiceCancel,$invoiceCancelState());
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cancelAuthority['permit']),
+                    'consumed_at'=>null]);
                 $cancelStamp = now()->utc()->format('Y-m-d H:i:s');
                 foreach ([
                     ['financial_append_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA isolated invoice reversal', $cancelStamp, $voidPeriod], 1644],
@@ -3437,10 +3471,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
                 DB::beginTransaction();
                 try {
-                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_cancel_invoice_atomic(?,?,?,?,?,?,?)');
+                    $stmt = DB::connection()->getPdo()->prepare('CALL financial_cancel_invoice_atomic(?,?,?,?,?,?,?,?,?)');
                     try {
                         $stmt->execute([$voidPeriod, $reversalInvoice->id, $actor->id, $cancel['reason'],
-                            '2027-01-31', $cancelStamp, $cancel['operation_uuid']]);
+                            '2027-01-31', $cancelStamp, $cancel['operation_uuid'],$cancelAuthority['permit'],$cancelAuthority['payload']]);
                         do {
                             if ($stmt->columnCount()>0) $stmt->fetchAll();
                         } while ($stmt->nextRowset());
@@ -3456,7 +3490,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     DB::rollBack();
                 }
                 $this->assertEquals($beforeInvoiceCancel, $invoiceCancelState());
-                $this->postJson($cancelPath, $cancel, $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cancelAuthority['permit']),
+                    'consumed_at'=>null]);
+                app('auth')->forgetGuards();
+                $this->postJson($cancelPath, $cancel+['invoice_permit'=>$cancelAuthority['permit']], $requestHeaders)->assertOk()->assertJsonPath('invoice.status', 'cancelled');
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelAuthority['permit']))->sole()->consumed_at);
                 $cancelAudit = \App\Models\AuditEvent::query()->where('event','invoice.cancelled')
                     ->where('after->reason',$cancel['reason'])->sole();
                 $this->assertSame('internal',$cancelAudit->source);
