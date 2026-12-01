@@ -2539,20 +2539,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $payoutBefore=$payoutState();
             $db->setDefaultConnection($admin);
             try {
-                DB::unprepared("CREATE TRIGGER qa_fail_held_payout_registry BEFORE INSERT ON financial_posting_events FOR EACH ROW BEGIN
-                    IF NEW.operation_uuid='10000008-1111-4111-8111-111111111111' AND NEW.leg='treasury' THEN
-                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA held payout registry failure';
+                DB::unprepared("CREATE TRIGGER qa_fail_held_payout_registry BEFORE INSERT ON treasury_postings FOR EACH ROW BEGIN
+                    IF NEW.held_cash_payout_uuid='10000008-1111-4111-8111-111111111111' THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA held payout treasury failure';
                     END IF; END");
             } finally { $use('runtime'); }
             try {
                 try {
                     $pay($payoutPermit);
-                    $this->fail('Held payout committed without complete registry.');
+                    $this->fail('Held payout committed without its treasury posting.');
                 } catch (DomainException $error) {
                     $this->assertSame('held_authority_permit_rejected',$error->getMessage());
                     $cause=$error;
                     while ($cause->getPrevious()!==null) $cause=$cause->getPrevious();
-                    $this->assertStringContainsString('QA held payout registry failure',$cause->getMessage());
+                    $this->assertStringContainsString('QA held payout treasury failure',$cause->getMessage());
                 }
                 $this->assertEquals($payoutBefore,$payoutState());
                 $this->assertSame(0,DB::transactionLevel());

@@ -474,8 +474,6 @@ final class FinancialHeldCashRoutine
                                     OR EXISTS (SELECT 1 FROM treasury_held_cash_payout_authorizations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE) THEN
                                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash assignment capacity invalid';
                                 END IF;
-                                INSERT INTO treasury_held_cash_assignments (operation_uuid,liability_id,subscriber_id,approved_by,
-                                    amount_minor,effective_on,reference,evidence) VALUES (p_uuid,v_lot,p_other,p_actor,p_minor,p_day,p_reference,p_evidence);
                                 SET assignment_source=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","liability_id":"',v_lot,
                                     '","original_hash":"',v_hash,'","subscriber_id":"',p_other,'","approved_by":"',p_actor,
                                     '","amount_minor":"',p_minor,'","effective_on":"',p_day,'","reference":',JSON_QUOTE(p_reference),
@@ -489,6 +487,8 @@ final class FinancialHeldCashRoutine
                                     '","currency":"YER","source_hash":"',assignment_hash,'"}]}');
                                 CALL financial_record_operation(p_uuid,'water',p_period,p_day,authority_epoch,authority_version,
                                     DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                                INSERT INTO treasury_held_cash_assignments (operation_uuid,liability_id,subscriber_id,approved_by,
+                                    amount_minor,effective_on,reference,evidence) VALUES (p_uuid,v_lot,p_other,p_actor,p_minor,p_day,p_reference,p_evidence);
                             ELSE
                                 SELECT COALESCE(SUM(amount_minor),0) INTO v_paid FROM treasury_held_cash_payouts
                                     WHERE BINARY assignment_uuid = BINARY v_assignment FOR UPDATE;
@@ -536,6 +536,15 @@ final class FinancialHeldCashRoutine
                                     IF NOT COALESCE(v_cash >= p_minor,0) THEN
                                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash payout liquidity invalid';
                                     END IF;
+                                    SET payout_hash=JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.source_hash'));
+                                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","scope":"water","period_id":',p_period,
+                                        ',"effective_on":"',p_day,'","epoch":',authority_epoch,',"version":',authority_version,
+                                        ',"legs":[{"source_type":"held_cash_payout","source_id":"',p_uuid,
+                                        '","leg":"identified_liability","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',payout_hash,
+                                        '"},{"source_type":"held_cash_payout","source_id":"',p_uuid,'","leg":"treasury","amount_minor":"',-p_minor,
+                                        '","currency":"YER","source_hash":"',payout_hash,'"}]}');
+                                    CALL financial_record_operation(p_uuid,'water',p_period,p_day,authority_epoch,authority_version,
+                                        DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                                     INSERT INTO treasury_held_cash_payouts (operation_uuid,assignment_uuid,approved_by,amount_minor,effective_on,reference,evidence)
                                         VALUES (p_uuid,v_assignment,p_actor,p_minor,p_day,p_reference,p_evidence);
                                     INSERT INTO treasury_postings (treasury_account_id,held_cash_payout_uuid,kind,amount_minor,effective_on,
@@ -546,15 +555,6 @@ final class FinancialHeldCashRoutine
                                             JSON_OBJECT('operation_uuid',p_uuid,'assignment_uuid',v_assignment,'approved_by',CAST(p_actor AS SIGNED),
                                                 'amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence),
                                             'internal',p_recorded,p_recorded,p_recorded);
-                                    SET payout_hash=JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.source_hash'));
-                                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","scope":"water","period_id":',p_period,
-                                        ',"effective_on":"',p_day,'","epoch":',authority_epoch,',"version":',authority_version,
-                                        ',"legs":[{"source_type":"held_cash_payout","source_id":"',p_uuid,
-                                        '","leg":"identified_liability","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',payout_hash,
-                                        '"},{"source_type":"held_cash_payout","source_id":"',p_uuid,'","leg":"treasury","amount_minor":"',-p_minor,
-                                        '","currency":"YER","source_hash":"',payout_hash,'"}]}');
-                                    CALL financial_record_operation(p_uuid,'water',p_period,p_day,authority_epoch,authority_version,
-                                        DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                                 ELSE
                                     IF NOT COALESCE(p_other = v_subscriber,0) OR p_stamp IS NOT NULL
                                         OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE)
