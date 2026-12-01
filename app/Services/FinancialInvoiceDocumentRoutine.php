@@ -23,7 +23,8 @@ final class FinancialInvoiceDocumentRoutine
         $sql = <<<'SQL'
             (IN p_period BIGINT UNSIGNED, IN p_subscriber BIGINT UNSIGNED, IN p_meter BIGINT UNSIGNED,
              IN p_number VARCHAR(150), IN p_date DATE, IN p_notes TEXT, IN p_readings LONGTEXT,
-             IN p_recorded DATETIME, IN p_actor BIGINT UNSIGNED, IN p_uuid VARCHAR(36), IN p_selected LONGTEXT)
+             IN p_recorded DATETIME, IN p_actor BIGINT UNSIGNED, IN p_uuid VARCHAR(36), IN p_selected LONGTEXT,
+             IN p_auto_reading BIGINT UNSIGNED, IN p_permit CHAR(64), IN p_payload LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
@@ -63,6 +64,7 @@ final class FinancialInvoiceDocumentRoutine
                 DECLARE minor_value BIGINT;
                 DECLARE ledger_bytes LONGTEXT;
                 DECLARE registry_bytes LONGTEXT;
+                DECLARE issue_document JSON;
                 SAVEPOINT water_invoice_document;
                 ROLLBACK TO SAVEPOINT water_invoice_document;
                 BEGIN
@@ -162,6 +164,32 @@ final class FinancialInvoiceDocumentRoutine
                     IF previous_value < 0 OR previous_value > 9999999999.99 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice amount outside storage range';
                     END IF;
+                    -- Transitional candidate path: enforce the independent
+                    -- authorization whenever supplied. Mandatory activation
+                    -- awaits isolated authority delivery for automatic readings.
+                    IF p_permit IS NOT NULL OR p_payload IS NOT NULL THEN
+                        SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO version_value FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
+                            AND BINARY LEFT(p_payload,CHAR_LENGTH(CONCAT('water.invoice-issue.v1',CHAR(10))))=
+                                BINARY CONCAT('water.invoice-issue.v1',CHAR(10))
+                            AND JSON_VALID(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.invoice-issue.v1',CHAR(10)))+1)),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issuance independent permit mismatch';
+                        END IF;
+                        SET issue_document=CAST(SUBSTRING(p_payload,CHAR_LENGTH(CONCAT('water.invoice-issue.v1',CHAR(10)))+1) AS JSON);
+                        IF NOT COALESCE(JSON_LENGTH(issue_document)=19 AND JSON_CONTAINS(issue_document,JSON_OBJECT(
+                            'operation','invoice_issue','scope','water','currency','YER','actor_id',p_actor,
+                            'subscriber_id',p_subscriber,'meter_id',p_meter,'operation_uuid',p_uuid,'effective_on',CAST(p_date AS CHAR),
+                            'notes',p_notes,'auto_reading_id',p_auto_reading,'total_minor',CAST(total_value*100 AS SIGNED),
+                            'previous_minor',CAST(previous_value*100 AS SIGNED),'credit_minor',CAST(credit_value*100 AS SIGNED),
+                            'period_id',p_period,'period_version',version_value,'fence_epoch',epoch_value))
+                            AND BINARY CAST(JSON_EXTRACT(issue_document,'$.reading_ids') AS CHAR)=BINARY CAST(CAST(p_readings AS JSON) AS CHAR)
+                            AND BINARY CAST(JSON_EXTRACT(issue_document,'$.selected_reading_ids') AS CHAR)=BINARY CAST(CAST(p_selected AS JSON) AS CHAR)
+                            AND BINARY CAST(JSON_EXTRACT(issue_document,'$.tariff_lines') AS CHAR)=BINARY CAST(CAST(tariff_payload AS JSON) AS CHAR),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issuance independent permit mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(p_permit,'invoice_issue',p_actor,p_period,SHA2(p_payload,256));
+                    END IF;
                     INSERT INTO invoices (subscriber_id, meter_id, invoice_type, bill_number, bill_date, billing_period_start,
                         billing_period_end, consumption_fee, previous_balance, credit_applied, total_amount, amount_paid,
                         status, notes, created_at, updated_at)
@@ -246,12 +274,13 @@ final class FinancialInvoiceDocumentRoutine
         }
         $authority = $writer->issueContext();
         $result = null;
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         try {
             $statement->execute([$context['period_id'], $expected->subscriber_id, $expected->meter_id,
                 $expected->bill_number, $expected->bill_date->toDateString(), $expected->notes,
                 json_encode(array_map('intval', $readingIds), JSON_THROW_ON_ERROR), now()->utc()->format('Y-m-d H:i:s'),
-                $authority['actor'], $authority['uuid'], json_encode($authority['selected'], JSON_THROW_ON_ERROR)]);
+                $authority['actor'], $authority['uuid'], json_encode($authority['selected'], JSON_THROW_ON_ERROR),
+                $authority['auto_reading'], $authority['permit'], $authority['payload']]);
             do {
                 if ($statement->columnCount()>0) {
                     foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
@@ -260,6 +289,11 @@ final class FinancialInvoiceDocumentRoutine
                 }
             } while ($statement->nextRowset());
             $id=(int) ($result['atomic_invoice_id'] ?? 0);
+        } catch (\PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0)===1644 && in_array($error->errorInfo[2] ?? '',[
+                'Invoice issuance independent permit mismatch','Financial permit missing, expired, used or mismatched',
+            ],true)) throw new \DomainException('invoice_issue_independent_permit_rejected',0,$error);
+            throw $error;
         } finally {
             $statement->closeCursor();
         }
