@@ -2425,9 +2425,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('treasury_held_cash_assignments', 1);
             $this->assertSame(0, DB::transactionLevel());
             $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
-            $pay = fn () => $held->payout($surplusCollector, $assignmentUuid, 200,
+            $pay = fn (?string $permit=null) => $held->payout($surplusCollector, $assignmentUuid, 200,
                 'QA-FULL-HELD-PAID', 'Synthetic signed receipt of cash by the owner',
-                $payoutUuid, $date, $postingNow);
+                $payoutUuid, $date, $postingNow,$permit);
             try {
                 $pay();
                 $this->fail('Payout accepted without independent authorization.');
@@ -2520,7 +2520,51 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($authorize($authorizePermit)['created']);
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$authorizePermit))->sole()->consumed_at);
             $this->assertFalse($authorize()['created']);
-            $paid = $pay();
+            try {
+                $pay();
+                $this->fail('Payout accepted without execution permit.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_independent_permit_required',$error->getMessage());
+            }
+            $payoutPermit=$issueHeldPermit($surplusCollector,fn($principal)=>$held->preparePayout($principal,$assignmentUuid,200,
+                'QA-FULL-HELD-PAID','Synthetic signed receipt of cash by the owner',$payoutUuid,$date,$postingNow));
+            $payoutState=fn()=>[
+                'documents'=>DB::table('treasury_held_cash_payouts')->orderBy('operation_uuid')->get()->all(),
+                'postings'=>DB::table('treasury_postings')->orderBy('id')->get()->all(),
+                'operations'=>DB::table('financial_posting_operations')->orderBy('operation_uuid')->get()->all(),
+                'events'=>DB::table('financial_posting_events')->orderBy('id')->get()->all(),
+                'audits'=>DB::table('audit_events')->orderBy('id')->get()->all(),
+                'permit'=>DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$payoutPermit))->sole(),
+            ];
+            $payoutBefore=$payoutState();
+            $db->setDefaultConnection($admin);
+            try {
+                DB::unprepared("CREATE TRIGGER qa_fail_held_payout_registry BEFORE INSERT ON financial_posting_events FOR EACH ROW BEGIN
+                    IF NEW.operation_uuid='10000008-1111-4111-8111-111111111111' AND NEW.leg='treasury' THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA held payout registry failure';
+                    END IF; END");
+            } finally { $use('runtime'); }
+            try {
+                try {
+                    $pay($payoutPermit);
+                    $this->fail('Held payout committed without complete registry.');
+                } catch (DomainException $error) {
+                    $this->assertSame('held_authority_permit_rejected',$error->getMessage());
+                    $cause=$error;
+                    while ($cause->getPrevious()!==null) $cause=$cause->getPrevious();
+                    $this->assertStringContainsString('QA held payout registry failure',$cause->getMessage());
+                }
+                $this->assertEquals($payoutBefore,$payoutState());
+                $this->assertSame(0,DB::transactionLevel());
+            } finally {
+                $db->setDefaultConnection($admin);
+                try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_held_payout_registry'); }
+                finally { $use('runtime'); }
+            }
+            $paid = $pay($payoutPermit);
+            $this->assertNotNull($payoutState()['permit']->consumed_at);
+            $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$payoutUuid,'leg'=>'treasury','amount_minor'=>-200]);
+            $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$payoutUuid,'leg'=>'identified_liability','amount_minor'=>-200]);
             $this->assertTrue($paid['created']);
             $this->assertSame(200, $paid['paid_minor']);
             $this->assertFalse($pay()['created']);

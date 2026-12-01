@@ -66,6 +66,7 @@ final class FinancialHeldCashRoutine
                 DECLARE authority_version BIGINT UNSIGNED;
                 DECLARE assignment_source LONGTEXT;
                 DECLARE assignment_hash VARCHAR(64);
+                DECLARE payout_hash VARCHAR(64);
                 DECLARE registry_bytes LONGTEXT;
                 DECLARE release_credit BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE release_revision BIGINT UNSIGNED DEFAULT NULL;
@@ -353,7 +354,7 @@ final class FinancialHeldCashRoutine
                             operation_uuid,amount_minor,source_hash) VALUES (v_adjustment,v_posting,p_uuid,v_total,v_hash);
                         SET v_result = LAST_INSERT_ID();
                     ELSE
-                        IF BINARY p_kind IN (BINARY 'assign', BINARY 'authorize', BINARY 'cancel') THEN
+                        IF BINARY p_kind IN (BINARY 'assign', BINARY 'authorize', BINARY 'cancel', BINARY 'payout') THEN
                             IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Independent held authority permit required';
                             END IF;
@@ -415,16 +416,19 @@ final class FinancialHeldCashRoutine
                         IF NOT COALESCE(v_total > 0 AND p_day >= v_source_day,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash lot invalid';
                         END IF;
-                        IF BINARY p_kind IN (BINARY 'assign',BINARY 'authorize',BINARY 'cancel') THEN
+                        IF BINARY p_kind IN (BINARY 'assign',BINARY 'authorize',BINARY 'cancel',BINARY 'payout') THEN
                             SELECT fence_epoch INTO authority_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
                             SELECT version INTO authority_version FROM financial_periods WHERE id=p_period FOR UPDATE;
-                            IF NOT COALESCE(JSON_LENGTH(authority_doc)=18
+                            IF NOT COALESCE(JSON_LENGTH(authority_doc)=IF(BINARY p_kind=BINARY 'payout',21,18)
                                 AND JSON_CONTAINS(authority_doc,JSON_OBJECT('operation',authority_kind,'scope','water','currency','YER',
                                     'actor_id',p_actor,'operation_uuid',p_uuid,'effective_on',CAST(p_day AS CHAR),'period_id',p_period,
                                     'period_version',authority_version,'fence_epoch',authority_epoch,'lot_id',v_lot,'original_hash',v_hash,
                                     'target_id',p_target,'assignment_uuid',p_assignment,'other_id',p_other,'amount_minor',p_minor,
                                     'reference',p_reference,'evidence',p_evidence))
-                                AND BINARY CAST(JSON_EXTRACT(authority_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0)
+                                AND BINARY CAST(JSON_EXTRACT(authority_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR)
+                                AND (BINARY p_kind<>BINARY 'payout' OR (JSON_EXTRACT(authority_doc,'$.account_id')=v_account
+                                    AND REGEXP_LIKE(JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.authorization_hash')),'^[0-9a-f]{64}$','c')
+                                    AND REGEXP_LIKE(JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.source_hash')),'^[0-9a-f]{64}$','c'))),0)
                                 OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held authority permit state invalid';
                             END IF;
@@ -542,6 +546,15 @@ final class FinancialHeldCashRoutine
                                             JSON_OBJECT('operation_uuid',p_uuid,'assignment_uuid',v_assignment,'approved_by',CAST(p_actor AS SIGNED),
                                                 'amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence),
                                             'internal',p_recorded,p_recorded,p_recorded);
+                                    SET payout_hash=JSON_UNQUOTE(JSON_EXTRACT(authority_doc,'$.source_hash'));
+                                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","scope":"water","period_id":',p_period,
+                                        ',"effective_on":"',p_day,'","epoch":',authority_epoch,',"version":',authority_version,
+                                        ',"legs":[{"source_type":"held_cash_payout","source_id":"',p_uuid,
+                                        '","leg":"identified_liability","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',payout_hash,
+                                        '"},{"source_type":"held_cash_payout","source_id":"',p_uuid,'","leg":"treasury","amount_minor":"',-p_minor,
+                                        '","currency":"YER","source_hash":"',payout_hash,'"}]}');
+                                    CALL financial_record_operation(p_uuid,'water',p_period,p_day,authority_epoch,authority_version,
+                                        DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                                 ELSE
                                     IF NOT COALESCE(p_other = v_subscriber,0) OR p_stamp IS NOT NULL
                                         OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid = BINARY p_uuid FOR UPDATE)
@@ -679,11 +692,18 @@ final class FinancialHeldCashRoutine
         return json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR);
     }
 
-    public function payout(array $row, int $account, \DateTimeImmutable $now): void
+    public function payout(array $row,int $account,\DateTimeImmutable $now,?string $permit=null,?string $payload=null): void
     {
-        $this->call('payout', $row['operation_uuid'], $row['approved_by'], assignment: $row['assignment_uuid'],
-            minor: $row['amount_minor'], reference: $row['reference'], evidence: $row['evidence'],
-            date: $row['effective_on'], now: $now, stamp: $now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
+        $envelope=$this->authorityEnvelope($permit,$payload);
+        try {
+            $this->call('payout',$row['operation_uuid'],$row['approved_by'],assignment:$row['assignment_uuid'],
+                minor:$row['amount_minor'],reference:$row['reference'],evidence:$envelope,date:$row['effective_on'],now:$now,
+                stamp:$now->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
+        } catch (\Throwable $error) {
+            throw new \DomainException('held_authority_permit_rejected',0,$error);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$row['operation_uuid'])->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$row['operation_uuid'],$operation->payload_hash,2);
         $this->verify('treasury_held_cash_payouts', $row);
         $posting = DB::table('treasury_postings')->where('held_cash_payout_uuid', $row['operation_uuid'])->sole();
         if ((int) $posting->treasury_account_id !== $account || (int) $posting->amount_minor !== -$row['amount_minor']) {
