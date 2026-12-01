@@ -686,7 +686,7 @@ final class FinancialReceiptCorrectionRoutine
                                 AND a.actor_user_id<>p_actor FOR UPDATE;
                             IF document_value IS NULL OR NOT COALESCE(document_value=CAST(document_bytes AS JSON)
                                 AND JSON_REMOVE(document_value,'$.recorded_on')=JSON_REMOVE(intent_value,'$.recorded_on')
-                                AND JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on'))<=CAST(p_day AS CHAR),0) THEN
+                                AND CAST(JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on')) AS DATE)<=p_day,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document source invalid';
                             END IF;
                             IF BINARY p_kind=BINARY 'review_doc' THEN
@@ -731,8 +731,8 @@ final class FinancialReceiptCorrectionRoutine
                                     AND JSON_EXTRACT(a.`after`,'$.bytes_matched')=JSON_EXTRACT('true','$')
                                     AND JSON_EXTRACT(a.`after`,'$.closure_authorized')=JSON_EXTRACT('false','$')
                                     AND JSON_EXTRACT(a.`after`,'$.external_authenticity_verified')=JSON_EXTRACT('false','$')
-                                    AND JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reviewed_on'))>=JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on'))
-                                    AND JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reviewed_on'))<=CAST(p_day AS CHAR) FOR UPDATE;
+                                    AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reviewed_on')) AS DATE)>=CAST(JSON_UNQUOTE(JSON_EXTRACT(document_value,'$.recorded_on')) AS DATE)
+                                    AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.reviewed_on')) AS DATE)<=p_day FOR UPDATE;
                                 IF review_value IS NULL OR EXISTS (SELECT 1 FROM audit_events a
                                     WHERE a.event='financial.completed_cash_refund_source_attested' AND (
                                         JSON_EXTRACT(a.`after`,'$.document_id')=p_destination
@@ -934,28 +934,28 @@ final class FinancialReceiptCorrectionRoutine
                             JOIN transactions l ON l.reference_id=r.id AND HEX(l.reference_type)='__REFUND_TYPE__'
                                 AND l.type='payment_refund' AND l.subscriber_id=r.subscriber_id
                                 AND l.amount=-r.amount AND l.deleted_at IS NULL
-                            JOIN financial_posting_operations o ON o.operation_uuid=p_reference AND o.scope_key='water'
+                            JOIN financial_posting_operations o ON BINARY o.operation_uuid=BINARY p_reference AND o.scope_key='water'
                                 AND o.period_id=p_period AND o.effective_on=p_day
-                            JOIN financial_posting_events e ON e.operation_uuid=o.operation_uuid AND e.scope_key='water'
+                            JOIN financial_posting_events e ON BINARY e.operation_uuid=BINARY o.operation_uuid AND e.scope_key='water'
                                 AND e.source_type='ledger_transaction' AND e.leg='subscriber'
-                                AND e.source_id=CAST(l.id AS CHAR) AND e.amount_minor=-r.amount*100 AND e.currency='YER'
-                            JOIN financial_posting_events f ON f.operation_uuid=o.operation_uuid AND f.scope_key='water'
+                                AND BINARY e.source_id=BINARY CAST(l.id AS CHAR) AND e.amount_minor=-r.amount*100 AND e.currency='YER'
+                            JOIN financial_posting_events f ON BINARY f.operation_uuid=BINARY o.operation_uuid AND f.scope_key='water'
                                 AND f.source_type='treasury_posting' AND f.leg='treasury'
-                                AND f.source_id=CAST(t.id AS CHAR) AND f.amount_minor=-r.amount*100 AND f.currency='YER'
+                                AND BINARY f.source_id=BINARY CAST(t.id AS CHAR) AND f.amount_minor=-r.amount*100 AND f.currency='YER'
                             JOIN audit_events q ON q.event='financial.completed_cash_refund_requested'
-                                AND q.entity_type='completed_cash_refund_request' AND q.entity_id=o.operation_uuid
+                                AND q.entity_type='completed_cash_refund_request' AND BINARY q.entity_id=BINARY o.operation_uuid
                                 AND q.source='internal' AND q.actor_user_id=r.recorded_by
                                 AND JSON_EXTRACT(q.`after`,'$.payment_id')=r.payment_id
                                 AND JSON_EXTRACT(q.`after`,'$.account_id')=a.id
-                                AND JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount'))=CAST(r.amount AS CHAR)
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount'))=BINARY CAST(r.amount AS CHAR)
                                 AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference'))=BINARY r.disbursement_reference
-                                AND JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date'))=CAST(r.disbursed_on AS CHAR)
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date'))=BINARY CAST(r.disbursed_on AS CHAR)
                                 AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reason'))=BINARY r.reason
                                 AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.evidence'))=BINARY r.evidence
                             WHERE r.id=p_payment AND r.method='treasury_cash' AND t.treasury_account_id=p_destination
                                 AND r.recorded_by<>p_actor AND p.user_id<>p_actor AND r.disbursed_on=p_day
                                 AND NOT EXISTS (SELECT 1 FROM cash_sessions s WHERE s.id=p.cash_session_id AND s.user_id=p_actor)
-                                AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE x.operation_uuid=o.operation_uuid
+                                AND NOT EXISTS (SELECT 1 FROM financial_posting_events x WHERE BINARY x.operation_uuid=BINARY o.operation_uuid
                                     AND x.id NOT IN (e.id,f.id)) FOR UPDATE;
                         IF intent_value IS NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund proof source invalid';
@@ -982,9 +982,9 @@ final class FinancialReceiptCorrectionRoutine
                                 OR EXISTS (SELECT 1 FROM audit_events WHERE event='treasury.held_release_activated'
                                     AND entity_type='held_cash_active_release' AND JSON_EXTRACT(`after`,'$.treasury_account_id')=p_destination FOR UPDATE))
                             OR EXISTS (SELECT 1 FROM audit_events WHERE event='financial.completed_cash_refund_requested'
-                                AND (entity_id=p_reference OR BINARY JSON_UNQUOTE(JSON_EXTRACT(`after`,'$.reference'))=BINARY p_method) FOR UPDATE)
+                                AND (BINARY entity_id=BINARY p_reference OR BINARY JSON_UNQUOTE(JSON_EXTRACT(`after`,'$.reference'))=BINARY p_method) FOR UPDATE)
                             OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference=BINARY p_method FOR UPDATE)
-                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE operation_uuid=p_reference FOR UPDATE) THEN
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_reference FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund request invalid';
                         END IF;
                         SET intent_value=JSON_OBJECT('payment_id',p_payment,'account_id',p_destination,

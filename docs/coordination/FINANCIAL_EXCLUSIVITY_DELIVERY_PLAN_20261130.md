@@ -176,3 +176,8 @@ All three workflows at a1ce4aabde6a371967ff0b1358900a57c6483db9 passed (46597433
 ## Signed incident group end-to-end verification candidate (2026-12-01)
 
 ad7db47ed4274e79960f1992cd1219da04bfe134: review isolation passed; SQLite integration passed; full-schema MySQL run 46600768640 rejected the obsolete split member call correctly but the test expected its previous message (1979 assertions, one failure). The new test expects the exact atomic-batch rejection, and adds two posting-required incident members through distinct actors, accepted cash observation, actual Ed25519 signatures and the isolated verifier-issued permit. It injects a disposable trigger rejecting the second refund and checks exact accounting state and permit rollback, removes the trigger, retries, and checks both registered legs, balances and exact replay. No production changes in this revision. The new positive flow and rollback evidence remain pending CI; do not certify final exclusivity until they pass.
+
+
+## Incident lifecycle MySQL text comparison fix (2026-12-01)
+
+1b14d9d7c8dd71aad5de3248ed7504bc1ad27369: review isolation and final accounting integration succeeded (46601534520, 46601534498). Full-schema run 46601534441 reached 2488 assertions and failed with MySQL 1267 when creating the incident request (CompletedCashRefundRequest::submit). This revision makes the request UUID checks byte-exact and aligns remaining proof joins, amount/date text checks and chronological document checks in the correction procedure. No relaxation of evidence predicates or expected errors. The full positive signed group and injected second-member rollback remain pending; no production activation.
