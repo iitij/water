@@ -3253,7 +3253,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($decisionPath, $decision, $requestHeaders)->assertForbidden();
                 $this->assertDatabaseCount('financial_posting_operations', 22);
                 $voidPeriod = (int) DB::table('financial_periods')->where('month', '2027-01')->sole()->id;
-                $voidState = fn () => array_map(fn ($table) => DB::table($table)->orderBy('id')->get()->all(),
+                $voidState = fn () => array_map(fn ($table) => DB::table($table)
+                    ->orderBy($table === 'financial_posting_operations' ? 'operation_uuid' : 'id')->get()->all(),
                     ['payments','transactions','payment_allocation_revisions','payment_allocations',
                         'invoices','meters','subscribers','audit_events','financial_posting_operations','financial_posting_events']);
                 $beforeAtomicVoid = $voidState();
