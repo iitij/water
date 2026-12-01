@@ -1286,7 +1286,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $sourceOnlyAuthority = $issueCashPermit($actor, [
                     'subscriber_id' => $copy['subscriber_id'], 'invoice_id' => $copy['invoice_id'],
                     'meter_id' => $copy['meter_id'], 'amount' => $copy['amount'],
-                    'payment_date' => $copy['payment_date'], 'sync_uuid' => $copy['sync_uuid'],
+                    'payment_date' => substr((string) $copy['payment_date'], 0, 10), 'sync_uuid' => $copy['sync_uuid'],
                     'cash_session_id' => $copy['cash_session_id'], 'reference_number' => $copy['reference_number'],
                     'notes' => $copy['notes'], 'reason' => $copy['reason'],
                 ]);
