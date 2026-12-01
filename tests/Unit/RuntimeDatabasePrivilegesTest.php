@@ -205,7 +205,6 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_source_ledger\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_record_operation\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_allocation_snapshot\x60 TO 'runtime'@'localhost'",
-            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_collection_treasury\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_issue_receipt_document\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_transition_receipt\x60 TO 'runtime'@'localhost'",
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_issue_invoice_document\x60 TO 'runtime'@'localhost'",
@@ -220,6 +219,8 @@ final class RuntimeDatabasePrivilegesTest extends TestCase
             "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_refresh_subscriber_balance\x60 TO 'runtime'@'localhost'",
             "GRANT UPDATE (\x60last_used_at\x60, \x60updated_at\x60) ON \x60water_test\x60.\x60personal_access_tokens\x60 TO 'runtime'@'localhost'"];
         self::assertTrue($service->evaluatePostingWriteManifest('water_test', $safe)['accepted']);
+        self::assertFalse($service->evaluatePostingWriteManifest('water_test', [...$safe,
+            "GRANT EXECUTE ON PROCEDURE \x60water_test\x60.\x60financial_append_collection_treasury\x60 TO 'runtime'@'localhost'"])['accepted']);
         foreach (["GRANT INSERT ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'",
             "GRANT INSERT, UPDATE (\x60updated_at\x60) ON \x60water_test\x60.\x60payments\x60 TO 'runtime'@'localhost'"] as $grant) {
             self::assertContains('runtime_manifest_forbidden:payments:insert',
