@@ -35,14 +35,14 @@ final class GatedInvoiceTransferWriter
     ) {}
 
     public function issue(User $actor, int $subscriberId, int $meterId, string $uuid,
-        DateTimeImmutable $now, ?string $notes = null, ?array $selectedReadingIds = null, ?int $autoReadingId = null): array
+        DateTimeImmutable $now, ?string $notes = null, ?array $selectedReadingIds = null, ?int $autoReadingId = null, ?string $permit = null): array
     {
         if ($selectedReadingIds !== null) {
             $this->need($selectedReadingIds !== [] && count($selectedReadingIds) === count(array_unique($selectedReadingIds)), 'gated_invoice_reading_selection');
             foreach ($selectedReadingIds as $id) $this->need(is_int($id) && $id > 0, 'gated_invoice_reading_selection');
             sort($selectedReadingIds, SORT_NUMERIC);
         }
-        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($subscriberId, $meterId, $uuid, $now, $notes, $selectedReadingIds, $autoReadingId): array {
+        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($subscriberId, $meterId, $uuid, $now, $notes, $selectedReadingIds, $autoReadingId,$permit): array {
             abort_unless($actor->hasRole('super_admin') || $actor->can('Create:Invoice'), 403);
             $subscriber = Subscriber::query()->lockForUpdate()->findOrFail($subscriberId);
             $meter = Meter::query()->where('subscriber_id', $subscriberId)->lockForUpdate()->findOrFail($meterId);
@@ -74,8 +74,17 @@ final class GatedInvoiceTransferWriter
             $balance = app(TransactionService::class);
             $before = $balance->accountBalanceMinor($subscriber);
             $this->need($this->invoiceIdentity === null && DB::transactionLevel() > 0, 'gated_invoice_mutation_scope');
+            $payload = null;
+            if ($permit !== null) {
+                $this->need(FinancialWriteGate::hasBoundWriter() && preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,
+                    'invoice_issue_independent_permit_invalid');
+                $document=app(InvoiceIssuePermitIssuer::class)->locked($actor,$subscriberId,$meterId,$uuid,$notes,
+                    $selectedReadingIds,$autoReadingId);
+                $payload=InvoiceIssuePermitIssuer::payload($document);
+            }
             $this->invoiceIdentity = ['issue', $subscriberId, $meterId];
-            $this->issueAuthority = ['actor'=>(int) $actor->id,'uuid'=>$uuid,'selected'=>$selectedReadingIds];
+            $this->issueAuthority = ['actor'=>(int) $actor->id,'uuid'=>$uuid,'selected'=>$selectedReadingIds,
+                'auto_reading'=>$autoReadingId,'permit'=>$permit,'payload'=>$payload];
             try {
                 $invoice = app(InvoiceService::class)->generateInvoice($subscriber, $meter, $notes, true, 'meter', $this);
             } finally {
