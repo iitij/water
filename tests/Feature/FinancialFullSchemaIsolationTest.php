@@ -4970,6 +4970,113 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $creditReceiptId=$adminAction($actor,'cash_receipt',(int)$autoSubscriber->id,$adminReceipt)['payment']['id'];
                 $ledger = app(\App\Services\TransactionService::class);
                 $this->assertSame(30, $ledger->accountBalanceMinor($autoSubscriber));
+
+                // Replace a billed meter with real registered invoice/receipt/ledger
+                // evidence. A rolled-back probe preserves the later scenario.
+                $historyInput=['subscriber_id'=>(int)$autoSubscriber->id,'old_meter_id'=>(int)$autoMeter->id,
+                    'unique_code'=>'QA-JAN-HISTORY-REPLACEMENT','path_number'=>null,'initial_reading'=>'1.25',
+                    'installed_at'=>'2027-01-31','removed_at'=>'2027-01-31','status'=>'active',
+                    'reason'=>'Synthetic billed meter replacement','sync_uuid'=>'7fd991c3-495f-466b-80c9-c4bfa2837ac1'];
+                $historyReply=$issueIndependentPermit($actor,function() use($historyInput,$requestHeaders) {
+                    app('auth')->forgetGuards();
+                    return $this->postJson('/api/financial-authority/reading-invoice',['meter'=>$historyInput],$requestHeaders)
+                        ->assertOk()->assertJsonPath('operation','meter_replace')->json();
+                });
+                $historyTicket=$historyReply['permit'];
+                $historySnapshot=function() use($autoSubscriber,$autoMeter,$historyTicket):array {
+                    $rows=[];
+                    foreach (['invoices','payments','transactions'] as $table) {
+                        $rows[$table]=DB::table($table)->where('subscriber_id',$autoSubscriber->id)->orderBy('id')->get()->all();
+                    }
+                    $rows['readings']=DB::table('readings')->where(fn($q)=>$q->where('meter_id',$autoMeter->id)
+                        ->orWhere('retired_meter_id',$autoMeter->id))->orderBy('id')->get()->all();
+                    $rows['tariffs']=DB::table('invoice_tariff_lines')->whereIn('invoice_id',
+                        array_map(fn($row)=>$row->id,$rows['invoices']))->orderBy('id')->get()->all();
+                    $rows['subscriber']=DB::table('subscribers')->where('id',$autoSubscriber->id)->sole();
+                    $rows['meters']=DB::table('meters')->where('subscriber_id',$autoSubscriber->id)->orderBy('id')->get()->all();
+                    $rows['registry']=DB::table('financial_posting_operations')->orderBy('operation_uuid')->get()->all();
+                    $rows['events']=DB::table('financial_posting_events')->orderBy('id')->get()->all();
+                    $rows['closures']=DB::table('financial_period_closures')->orderBy('period_id')->get()->all();
+                    $rows['audit']=DB::table('audit_events')->orderBy('id')->get()->all();
+                    $rows['permit']=DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$historyTicket))->sole();
+                    return $rows;
+                };
+                $historyBefore=$historySnapshot();
+                $this->assertNotEmpty(array_filter($historyBefore['invoices'],fn($row)=>(int)$row->meter_id===(int)$autoMeter->id));
+                $this->assertNotEmpty(array_filter($historyBefore['readings'],fn($row)=>(int)$row->meter_id===(int)$autoMeter->id && (int)$row->is_invoiced===1));
+                $this->assertNotEmpty(array_filter($historyBefore['transactions'],fn($row)=>(int)$row->meter_id===(int)$autoMeter->id));
+                $historyCall=function() use($actor,$historyInput,$historyTicket):int {
+                    $doc=app(\App\Services\MeterReplacementPermitIssuer::class)->locked($actor,$historyInput);
+                    $stmt=DB::connection()->getPdo()->prepare('CALL financial_replace_meter(?,?,?,?,?,?,?,?,?,?,?,?,?)');
+                    try {
+                        $stmt->execute([(int)$actor->id,$historyInput['subscriber_id'],$historyInput['unique_code'],
+                            $historyInput['path_number'],$historyInput['initial_reading'],$historyInput['installed_at'],
+                            $historyInput['status'],$historyInput['old_meter_id'],$historyInput['removed_at'],$historyInput['reason'],
+                            now()->utc()->format('Y-m-d H:i:s'),$historyTicket,\App\Services\CashRefundPermitIssuer::payload($doc)]);
+                        return (int)$stmt->fetchColumn();
+                    } finally {
+                        $stmt->closeCursor();
+                    }
+                };
+                $db->setDefaultConnection($admin);
+                try {
+                    DB::unprepared("CREATE TRIGGER qa_fail_meter_replacement_audit BEFORE INSERT ON audit_events FOR EACH ROW BEGIN
+                        IF NEW.event='meter.replaced' THEN SIGNAL SQLSTATE '45000'
+                            SET MESSAGE_TEXT='QA meter replacement audit failure'; END IF; END");
+                } finally { $use('runtime'); }
+                try {
+                    DB::beginTransaction();
+                    try {
+                        try {
+                            $historyCall();
+                            $this->fail('Meter replacement committed without audit.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644,(int)$error->errorInfo[1]);
+                            $this->assertSame('QA meter replacement audit failure',$error->errorInfo[2]);
+                        }
+                        $this->assertEquals($historyBefore,$historySnapshot());
+                    } finally { DB::rollBack(); }
+                } finally {
+                    $db->setDefaultConnection($admin);
+                    try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_meter_replacement_audit'); }
+                    finally { $use('runtime'); }
+                }
+                DB::beginTransaction();
+                try {
+                    $evidence=app(\App\Services\FinancialLedgerEvidence::class);
+                    $legsBefore=[];
+                    foreach ($historyBefore['transactions'] as $row) $legsBefore[$row->id]=$evidence->leg((int)$row->id);
+                    $historyId=$historyCall();
+                    $this->assertGreaterThan(0,$historyId);
+                    $this->assertNotEquals($autoMeter->id,$historyId);
+                    $historyAfter=$historySnapshot();
+                    foreach (['invoices','payments','transactions','readings'] as $table) {
+                        $expected=array_map(function($row) use($autoMeter) {
+                            $row=clone $row;
+                            if ((int)$row->meter_id===(int)$autoMeter->id) {
+                                $row->retired_meter_id=$row->meter_id;
+                                $row->retired_meter_code=$autoMeter->unique_code;
+                                $row->meter_id=null;
+                            }
+                            return $row;
+                        },$historyBefore[$table]);
+                        $this->assertEquals($expected,$historyAfter[$table],$table.' changed beyond meter provenance');
+                    }
+                    foreach (['tariffs','registry','events','closures'] as $key)
+                        $this->assertEquals($historyBefore[$key],$historyAfter[$key],$key.' changed during replacement');
+                    foreach ($legsBefore as $id=>$leg) $this->assertSame($leg,$evidence->leg((int)$id));
+                    $this->assertSame(30,$ledger->accountBalanceMinor($autoSubscriber));
+                    $this->assertSame('0.30',(string)\App\Models\Subscriber::findOrFail($autoSubscriber->id)->balance);
+                    $this->assertCount(1,$historyAfter['meters']);
+                    $this->assertSame('0.00',(string)\App\Models\Meter::findOrFail($historyId)->balance);
+                    $this->assertDatabaseMissing('meters',['id'=>$autoMeter->id]);
+                    $this->assertNotNull($historyAfter['permit']->consumed_at);
+                    $this->assertSame($historyId,(int)$historyAfter['permit']->meter_birth_id);
+                    $this->assertDatabaseHas('audit_events',['event'=>'meter.replaced','entity_id'=>(string)$historyId]);
+                } finally { DB::rollBack(); }
+                $this->assertEquals($historyBefore,$historySnapshot());
+                $this->assertSame(0,DB::transactionLevel());
+                app('auth')->forgetGuards();
                 $refundPath = '/api/payments/'.$creditReceiptId.'/refund';
                 $refundPayload = ['amount' => '0.10', 'disbursement_reference' => 'QA-JAN-BANK-REFUND',
                     'method' => 'bank_transfer', 'disbursed_on' => '2027-01-31',

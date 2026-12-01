@@ -45,6 +45,8 @@ final class FinancialMeterReplacementRoutine
                 DECLARE issuance_lock BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE discarded BIGINT UNSIGNED DEFAULT 0;
                 DECLARE has_history BOOLEAN DEFAULT FALSE;
+                DECLARE account_before DECIMAL(65,2);
+                DECLARE account_after DECIMAL(65,2);
                 SAVEPOINT water_meter_replace;
                 ROLLBACK TO SAVEPOINT water_meter_replace;
                 BEGIN
@@ -135,6 +137,8 @@ final class FinancialMeterReplacementRoutine
                                 WHERE r.meter_id=p_old AND NOT COALESCE(r.invoice_id=l.invoice_id AND r.is_invoiced=1,0) FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Meter replacement evidence conflict';
                         END IF;
+                        SELECT COALESCE(SUM(amount),0) INTO account_before FROM transactions
+                            WHERE subscriber_id=p_subscriber AND deleted_at IS NULL FOR UPDATE;
                         CALL financial_consume_operation_permit(p_permit,'meter_replace',p_actor,period_value,SHA2(p_payload,256));
                         SET has_history=EXISTS(SELECT 1 FROM invoices WHERE meter_id=p_old FOR UPDATE)
                             OR EXISTS(SELECT 1 FROM payments WHERE meter_id=p_old FOR UPDATE)
@@ -160,6 +164,14 @@ final class FinancialMeterReplacementRoutine
                             removed_at,created_at,updated_at) VALUES(p_subscriber,p_code,p_path,p_initial,p_installed,p_status,0,
                             NULL,p_recorded,p_recorded);
                         SET created_id=LAST_INSERT_ID();
+                        -- Relocated ledger rows now contribute to the general
+                        -- subscriber cache rather than the removed meter cache.
+                        CALL financial_refresh_subscriber_balance(p_subscriber,period_value);
+                        SELECT COALESCE(SUM(amount),0) INTO account_after FROM transactions
+                            WHERE subscriber_id=p_subscriber AND deleted_at IS NULL FOR UPDATE;
+                        IF NOT COALESCE(account_before=account_after,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Meter replacement changed account balance';
+                        END IF;
                         INSERT INTO audit_events(actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                             VALUES(p_actor,'meter.replaced','meter',CAST(created_id AS CHAR),JSON_OBJECT(
                                 'subscriber_id',p_subscriber,'old_meter_id',p_old,'old_meter_code',old_code,
