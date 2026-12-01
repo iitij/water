@@ -112,8 +112,13 @@ final class ProspectiveReadingAutoInvoice
         $meter = $reading->meter;
         if (! $meter || ! $meter->subscriber) throw new DomainException('gated_auto_invoice_meter_missing');
         $ids = array_column($data['pending'], 0);
+        $permit = null;
+        if (FinancialWriteGate::hasBoundWriter() && config('financial_candidate.reading_invoice_authority_url') !== null
+            && ! DB::table('financial_posting_operations')->where('operation_uuid',$data['operation_uuid'])->exists()) {
+            $permit = app(ReadingInvoiceAuthorityClient::class)->permit($reading,$actor,$data['operation_uuid']);
+        }
         return app(GatedInvoiceTransferWriter::class)->issue($actor, (int) $meter->subscriber_id, (int) $meter->id,
-            $data['operation_uuid'], now()->toDateTimeImmutable(), $notes, $ids, (int) $reading->id)['invoice'];
+            $data['operation_uuid'], now()->toDateTimeImmutable(), $notes, $ids, (int) $reading->id,$permit)['invoice'];
     }
 
     /** Recheck intent and frozen observation set under the financial writer's meter lock. */
