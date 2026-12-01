@@ -23,7 +23,7 @@ final class FinancialInvoiceDocumentRoutine
         $sql = <<<'SQL'
             (IN p_period BIGINT UNSIGNED, IN p_subscriber BIGINT UNSIGNED, IN p_meter BIGINT UNSIGNED,
              IN p_number VARCHAR(150), IN p_date DATE, IN p_notes TEXT, IN p_readings LONGTEXT,
-             IN p_recorded DATETIME)
+             IN p_recorded DATETIME, IN p_actor BIGINT UNSIGNED, IN p_uuid VARCHAR(36), IN p_selected LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
@@ -52,6 +52,17 @@ final class FinancialInvoiceDocumentRoutine
                 DECLARE credit_value DECIMAL(65,2);
                 DECLARE doc_id BIGINT UNSIGNED;
                 DECLARE tariff_payload LONGTEXT DEFAULT '[]';
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE version_value BIGINT UNSIGNED;
+                DECLARE allocation_payload LONGTEXT;
+                DECLARE allocation_revision BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE prior_hash CHAR(64) DEFAULT NULL;
+                DECLARE invoice_value BIGINT UNSIGNED DEFAULT 0;
+                DECLARE next_invoice BIGINT UNSIGNED;
+                DECLARE ledger_value BIGINT UNSIGNED;
+                DECLARE minor_value BIGINT;
+                DECLARE ledger_bytes LONGTEXT;
+                DECLARE registry_bytes LONGTEXT;
                 SAVEPOINT water_invoice_document;
                 ROLLBACK TO SAVEPOINT water_invoice_document;
                 BEGIN
@@ -66,6 +77,11 @@ final class FinancialInvoiceDocumentRoutine
                         AND JSON_VALID(p_readings), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice document request invalid';
+                    END IF;
+                    IF NOT COALESCE(p_actor>0 AND REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                        AND JSON_VALID(p_selected) AND JSON_TYPE(CAST(p_selected AS JSON)) IN ('NULL','ARRAY'),0)
+                        OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic invoice issue request invalid';
                     END IF;
                     SET count_value = JSON_LENGTH(p_readings);
                     IF JSON_TYPE(p_readings) <> 'ARRAY' OR count_value < 1 THEN
@@ -174,12 +190,50 @@ final class FinancialInvoiceDocumentRoutine
                             JSON_UNQUOTE(JSON_EXTRACT(tariff_payload, CONCAT('$[', index_value, '][7]'))));
                         SET index_value = index_value + 1;
                     END WHILE;
+                    CALL financial_link_invoice_observations(p_period,doc_id,'issue',p_recorded);
+                    CALL financial_derive_receipt_allocation(p_subscriber,allocation_payload);
+                    SELECT allocation_hash INTO prior_hash FROM payment_allocation_revisions
+                        WHERE subscriber_id=p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    IF prior_hash IS NULL OR BINARY prior_hash<>BINARY SHA2(allocation_payload,256) THEN
+                        CALL financial_append_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded);
+                        SELECT id INTO allocation_revision FROM payment_allocation_revisions
+                            WHERE subscriber_id=p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    END IF;
+                    invoice_loop: LOOP
+                        SELECT MIN(id) INTO next_invoice FROM invoices WHERE subscriber_id=p_subscriber
+                            AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
+                        IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
+                        SET invoice_value=next_invoice;
+                        CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,p_date,p_recorded);
+                        CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,p_date,p_recorded);
+                    END LOOP;
+                    CALL financial_apply_source_ledger('invoice',doc_id,CONCAT('إصدار فاتورة رقم ',p_number),p_recorded,p_period);
+                    CALL financial_refresh_meter_balance(p_meter,p_period);
+                    SELECT id INTO ledger_value FROM transactions WHERE reference_id=doc_id AND HEX(reference_type)='__INVOICE_TYPE__'
+                        AND type='invoice' AND deleted_at IS NULL FOR UPDATE;
+                    SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                    SELECT version INTO version_value FROM financial_periods WHERE id=p_period FOR UPDATE;
+                    SET minor_value=-total_value*100;
+                    SET ledger_bytes=CONCAT('{"format":1,"transaction_id":"',ledger_value,
+                        '","subscriber_id":"',p_subscriber,'","original_meter_id":"',p_meter,
+                        '","posting_type":"invoice","reference_type":',JSON_QUOTE(CONVERT(UNHEX('__INVOICE_TYPE__') USING utf8mb4)),
+                        ',"reference_id":"',doc_id,'","amount_minor":"',minor_value,'","currency":"YER"}');
+                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,
+                        '","scope":"water","period_id":',p_period,',"effective_on":"',p_date,
+                        '","epoch":',epoch_value,',"version":',version_value,
+                        ',"legs":[{"source_type":"ledger_transaction","source_id":"',ledger_value,
+                        '","leg":"subscriber","amount_minor":"',minor_value,'","currency":"YER","source_hash":"',
+                        SHA2(ledger_bytes,256),'"}]}');
+                    CALL financial_record_operation(p_uuid,'water',p_period,p_date,epoch_value,version_value,
+                        DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                    CALL financial_apply_invoice_projection(p_period,doc_id,'prove_issue',p_actor,
+                        JSON_OBJECT('operation_uuid',p_uuid,'selected_reading_ids',CAST(p_selected AS JSON)),p_date,p_recorded);
                     RELEASE SAVEPOINT water_invoice_document;
-                    SELECT doc_id AS id;
+                    SELECT doc_id AS atomic_invoice_id,allocation_revision AS allocation_revision;
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.$sql);
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__INVOICE_TYPE__',strtoupper(bin2hex(Invoice::class)),$sql));
     }
 
     public function issue(Invoice $expected, GatedInvoiceTransferWriter $writer, array $readingIds): Invoice
@@ -190,12 +244,22 @@ final class FinancialInvoiceDocumentRoutine
             || $expected->bill_date->toDateString() !== $context['effective_on']) {
             throw new \DomainException('invoice_document_context_invalid');
         }
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?)');
+        $authority = $writer->issueContext();
+        $result = null;
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         try {
             $statement->execute([$context['period_id'], $expected->subscriber_id, $expected->meter_id,
                 $expected->bill_number, $expected->bill_date->toDateString(), $expected->notes,
-                json_encode(array_map('intval', $readingIds), JSON_THROW_ON_ERROR), now()->utc()->format('Y-m-d H:i:s')]);
-            $id = (int) $statement->fetchColumn();
+                json_encode(array_map('intval', $readingIds), JSON_THROW_ON_ERROR), now()->utc()->format('Y-m-d H:i:s'),
+                $authority['actor'], $authority['uuid'], json_encode($authority['selected'], JSON_THROW_ON_ERROR)]);
+            do {
+                if ($statement->columnCount()>0) {
+                    foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        if (array_key_exists('atomic_invoice_id',$row)) $result=$row;
+                    }
+                }
+            } while ($statement->nextRowset());
+            $id=(int) ($result['atomic_invoice_id'] ?? 0);
         } finally {
             $statement->closeCursor();
         }
@@ -206,12 +270,15 @@ final class FinancialInvoiceDocumentRoutine
         foreach (['bill_date', 'billing_period_start', 'billing_period_end'] as $field) {
             if ($actual->$field->toDateString() !== $expected->$field->toDateString()) throw new \DomainException('invoice_document_result_mismatch');
         }
-        foreach (['bill_number', 'invoice_type', 'status', 'notes', 'consumption_fee', 'previous_balance',
-            'credit_applied', 'total_amount', 'amount_paid'] as $field) {
+        foreach (['bill_number', 'invoice_type', 'notes', 'consumption_fee', 'previous_balance',
+            'credit_applied', 'total_amount'] as $field) {
             if ($actual->$field !== $expected->$field) throw new \DomainException('invoice_document_result_mismatch');
         }
-        // Preserve the created-event accounting effect of the original model save.
-        (new PaymentService())->recalculateInvoices($actual->subscriber, $actual->meter_id);
+        if ((int) ($result['allocation_revision'] ?? 0)>0) {
+            FinancialWriteGate::recordAllocationRevision((int) $result['allocation_revision']);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$authority['uuid'])->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite($context,$authority['uuid'],$operation->payload_hash,1);
         return $actual;
     }
 }
