@@ -234,10 +234,24 @@ final class FinancialInvoiceProjectionRoutine
         $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
         DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                DECLARE wall_stamp DATETIME;
+                DECLARE wall_day DATE;
                 IF NOT COALESCE(BINARY p_action=BINARY 'status',0) THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice monetary transition requires atomic operation';
                 END IF;
-                CALL financial_apply_invoice_projection(p_period,p_id,p_action,p_actor,p_reason,p_day,p_recorded);
+                -- SYSDATE is independent of SET SESSION timestamp under the
+                -- supported MySQL wall-clock configuration. Reject timezone
+                -- drift and never persist a caller-selected recording time.
+                IF BINARY @@SESSION.time_zone<>BINARY '+00:00' THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice status clock timezone invalid';
+                END IF;
+                SET wall_stamp=SYSDATE();
+                SET wall_day=DATE(DATE_ADD(wall_stamp,INTERVAL 3 HOUR));
+                IF NOT COALESCE(p_day=wall_day AND p_recorded IS NOT NULL
+                    AND DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR))=wall_day,0) THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice status clock mismatch';
+                END IF;
+                CALL financial_apply_invoice_projection(p_period,p_id,p_action,p_actor,p_reason,wall_day,wall_stamp);
             END
             SQL);
         $this->installAtomicCancellation();
@@ -440,19 +454,28 @@ final class FinancialInvoiceProjectionRoutine
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
-        // Amount and cancellation projections must already exist in the
-        // atomic financial parent. Status-only refresh remains a separate
-        // derived operation because invoices can become overdue with time.
-        if ($action==='status') {
+        // Atomic parent operations already persist the status alongside
+        // allocations; do not write it again from a stale PHP model.
+        $actual = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
+        // Standalone time-driven refresh uses today's Aden calendar date;
+        // the database independently checks it against its actual wall clock.
+        if ($action==='status' && $actual->status!==$invoice->status) {
+            $stamp=now()->utc();
+            $day=$stamp->copy()->setTimezone('Asia/Aden')->toDateString();
             $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?)');
             try {
                 $statement->execute([$context['period_id'], $invoice->id, $action,
-                    null, null, today()->toDateString(), now()->utc()->format('Y-m-d H:i:s')]);
+                    null, null, $day, $stamp->format('Y-m-d H:i:s')]);
+            } catch (\PDOException $error) {
+                if ((int)($error->errorInfo[1]??0)===1644 && in_array($error->errorInfo[2]??'',[
+                    'Invoice status clock timezone invalid','Invoice status clock mismatch',
+                ],true)) throw new \DomainException('invoice_status_clock_mismatch',0,$error);
+                throw $error;
             } finally {
                 $statement->closeCursor();
             }
+            $actual=Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
         }
-        $actual = Invoice::query()->findOrFail($invoice->id);
         foreach ($invoice->getDirty() as $key => $value) {
             if ($key === 'updated_at') continue;
             $stored = $actual->getAttributes()[$key] ?? null;

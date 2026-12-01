@@ -4150,6 +4150,43 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$cancelAuthority['permit']),
                     'consumed_at'=>null]);
                 $cancelStamp = now()->utc()->format('Y-m-d H:i:s');
+                // A SQL caller must not choose the calendar day of a live
+                // status projection, even by overriding the session clock.
+                $fakeClock=DB::selectOne("SELECT UNIX_TIMESTAMP(DATE_ADD(SYSDATE(),INTERVAL 2 DAY)) AS epoch,
+                    DATE_FORMAT(DATE_ADD(SYSDATE(),INTERVAL 2 DAY),'%Y-%m-%d %H:%i:%s') AS stamp,
+                    DATE(DATE_ADD(SYSDATE(),INTERVAL 51 HOUR)) AS day");
+                try {
+                    DB::statement('SET SESSION timestamp = '.(int)$fakeClock->epoch);
+                    DB::transaction(function () use ($fakeClock,$voidPeriod,$reversalInvoice): void {
+                        try {
+                            $stmt=DB::connection()->getPdo()->prepare('CALL financial_transition_invoice(?,?,?,?,?,?,?)');
+                            try {
+                                $stmt->execute([$voidPeriod,$reversalInvoice->id,'status',null,null,$fakeClock->day,$fakeClock->stamp]);
+                            } finally { $stmt->closeCursor(); }
+                            $this->fail('Caller-selected invoice status clock accepted.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644,(int)$error->errorInfo[1]);
+                            $this->assertSame('Invoice status clock mismatch',$error->errorInfo[2]);
+                        }
+                    });
+                } finally { DB::statement('SET SESSION timestamp = 0'); }
+                $this->assertEquals($beforeInvoiceCancel,$invoiceCancelState());
+                try {
+                    DB::statement("SET SESSION time_zone = '+03:00'");
+                    DB::transaction(function () use ($voidPeriod,$reversalInvoice,$cancelStamp): void {
+                        try {
+                            $stmt=DB::connection()->getPdo()->prepare('CALL financial_transition_invoice(?,?,?,?,?,?,?)');
+                            try {
+                                $stmt->execute([$voidPeriod,$reversalInvoice->id,'status',null,null,'2027-01-31',$cancelStamp]);
+                            } finally { $stmt->closeCursor(); }
+                            $this->fail('Invoice status refresh with timezone drift accepted.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644,(int)$error->errorInfo[1]);
+                            $this->assertSame('Invoice status clock timezone invalid',$error->errorInfo[2]);
+                        }
+                    });
+                } finally { DB::statement("SET SESSION time_zone = '+00:00'"); }
+                $this->assertEquals($beforeInvoiceCancel,$invoiceCancelState());
                 foreach ([
                     ['financial_append_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA isolated invoice reversal', $cancelStamp, $voidPeriod], 1370],
                     ['financial_apply_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA private invoice reversal', $cancelStamp, $voidPeriod], 1370],

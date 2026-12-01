@@ -290,11 +290,13 @@ class Invoice extends Model
         $remaining = $this->getRemainingMinor();
         $gracePeriod = max(0, min(365, (int) Setting::get('grace_period', '14')));
         $strictOverdue = Setting::get('strict_overdue_on_new_invoice', '0') === '1';
+        $bound=is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '';
+        $calendarDay=$bound?now()->setTimezone('Asia/Aden')->toDateString():today()->toDateString();
 
         if ($remaining <= 0) {
             $status = 'paid';
         } elseif (($strictOverdue && ! $this->isLatestInvoice())
-            || ($this->bill_date && today()->gt($this->bill_date->copy()->startOfDay()->addDays($gracePeriod)))) {
+            || ($this->bill_date && $calendarDay > $this->bill_date->copy()->addDays($gracePeriod)->toDateString())) {
             $status = 'overdue';
         } elseif (AccountMoney::stored($this, 'amount_paid') > 0) {
             $status = 'partially_paid';
@@ -303,7 +305,7 @@ class Invoice extends Model
         }
 
         if ($this->status !== $status) {
-            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            if ($bound) {
                 $this->status = $status;
                 app(\App\Services\FinancialInvoiceProjectionRoutine::class)->status($this);
             } else {
