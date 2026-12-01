@@ -620,6 +620,7 @@ class PaymentService
         bool $clearedClaim = false,
         ?GatedCashReceiptWriter $gatedWriter = null,
         GatedCollectionWriter|GatedCountedCashWriter|null $settlementWriter = null,
+        ?GatedCollectionWriter $noncashSettlementWriter = null,
     ): Payment {
         $syncUuid = $syncUuid === null ? null : strtolower($syncUuid);
         if ($syncUuid !== null && ! \Illuminate\Support\Str::isUuid($syncUuid)) {
@@ -630,7 +631,7 @@ class PaymentService
             throw ValidationException::withMessages(['amount' => 'المبلغ يجب أن يكون موجباً وبحد أقصى منزلتين عشريتين.']);
         }
         $amount = $money->decimal();
-        return DB::transaction(function () use ($subscriber, $amount, $money, $invoiceId, $paymentMethod, $referenceNumber, $notes, $reason, $userId, $paymentDate, $requestedMeterId, $syncUuid, $requestedCashSessionId, $deferred, $lateReviewId, $clearedClaim, $gatedWriter, $settlementWriter) {
+        return DB::transaction(function () use ($subscriber, $amount, $money, $invoiceId, $paymentMethod, $referenceNumber, $notes, $reason, $userId, $paymentDate, $requestedMeterId, $syncUuid, $requestedCashSessionId, $deferred, $lateReviewId, $clearedClaim, $gatedWriter, $settlementWriter, $noncashSettlementWriter) {
             if ($paymentMethod === 'cash' && $lateReviewId !== null && ! $clearedClaim && $settlementWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                 throw new \DomainException('gated_late_cash_writer_required');
             }
@@ -780,7 +781,8 @@ class PaymentService
             try {
                 if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
                     app(FinancialReceiptDocumentRoutine::class)->issue($payment, $this,
-                        $lateReviewId !== null ? 'late' : ($clearedClaim ? 'claim' : 'cash'), $lateReviewId, $money->minor);
+                        $lateReviewId !== null ? 'late' : ($clearedClaim ? 'claim' : 'cash'), $lateReviewId, $money->minor,
+                        ($noncashSettlementWriter ?? ($settlementWriter instanceof GatedCollectionWriter ? $settlementWriter : null))?->treasuryAuthorization());
                 } elseif (! $payment->save(['financial_receipt_service' => $this])) {
                     throw new \RuntimeException('Receipt was not persisted.');
                 }
@@ -857,7 +859,7 @@ class PaymentService
             $payment = $this->postPayment($subscriber, MoneyBoundary::writeDecimal($minor, DecimalDomain::D12),
                 $claim->invoice_id ? (int) $claim->invoice_id : null, $claim->payment_method,
                 $claim->instrument_reference, $claim->notes, null, (int) $claim->submitted_by,
-                $line->booked_on, null, $claim->sync_uuid, null, false, null, true);
+                $line->booked_on, null, $claim->sync_uuid, null, false, null, true, noncashSettlementWriter: $gatedWriter);
             // Link the decision before bank validation so the bank audit can verify
             // the complete chain. The outer transaction rolls it back on any failure.
             $decision = ['status' => 'cleared', 'payment_id' => $payment->id, 'decided_by' => $actor->id,
@@ -940,7 +942,7 @@ class PaymentService
             $payment = $this->postPayment($subscriber, MoneyBoundary::writeDecimal($minor, DecimalDomain::D12),
                 $review->invoice_id ? (int) $review->invoice_id : null, $review->payment_method,
                 $review->reference_number, $review->notes, $review->reason, (int) $review->collector_id,
-                $line->booked_on, null, $review->sync_uuid, null, false, $id, true);
+                $line->booked_on, null, $review->sync_uuid, null, false, $id, true, noncashSettlementWriter: $gatedWriter);
             // The bank verifier checks the approved review against the receipt.
             // Both changes remain invisible until the outer transaction commits.
             $decision = ['status' => 'approved', 'payment_id' => $payment->id,
