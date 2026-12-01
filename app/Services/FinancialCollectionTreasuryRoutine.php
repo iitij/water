@@ -176,7 +176,15 @@ final class FinancialCollectionTreasuryRoutine
                             OR opening_value > p_date
                             OR EXISTS (SELECT 1 FROM bank_statement_matches WHERE bank_statement_line_id = p_destination FOR UPDATE)
                             OR EXISTS (SELECT 1 FROM treasury_bank_collections WHERE bank_statement_line_id = p_destination
-                                OR payment_id = payment_value FOR UPDATE) THEN
+                                OR payment_id = payment_value OR BINARY reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM cash_handovers WHERE BINARY reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY evidence_reference=BINARY p_reference FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM treasury_postings x WHERE x.treasury_account_id=account_value
+                                AND x.amount_minor=minor_value AND NOT EXISTS (SELECT 1 FROM bank_statement_matches m
+                                    WHERE m.treasury_posting_id=x.id) FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection treasury bank decision invalid';
                         END IF;
                         IF p_permit IS NOT NULL THEN
