@@ -376,6 +376,51 @@ final class FinancialReceiptLifecycleRoutine
         DB::unprepared(str_replace('__PAYMENT_TYPE__', strtoupper(bin2hex(Payment::class)), $sql));
     }
 
+    public function atomicVoid(Payment $payment, int $actor, string $reason, ?string $notes,
+        string $via, string $uuid, ?int $requestId): Payment
+    {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
+        $context = FinancialWriteGate::currentContext();
+        $stamp = now()->utc()->format('Y-m-d H:i:s');
+        $stmt = DB::connection()->getPdo()->prepare('CALL financial_void_receipt_atomic(?,?,?,?,?,?,?,?,?)');
+        $result = null;
+        try {
+            $stmt->execute([$context['period_id'], $payment->id, $actor, $reason, $notes,
+                $via, $stamp, $uuid, $requestId]);
+            do {
+                if ($stmt->columnCount() > 0) {
+                    foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        if (array_key_exists('atomic_void_id', $row)) $result = $row;
+                    }
+                }
+            } while ($stmt->nextRowset());
+        } finally {
+            $stmt->closeCursor();
+        }
+        if ((int) ($result['atomic_void_id'] ?? 0) !== (int) $payment->id) {
+            throw new \DomainException('atomic_void_result_missing');
+        }
+        $actual = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+        if (! $actual->isVoided() || (int) $actual->voided_by !== $actor
+            || $actual->void_reason !== $reason || $actual->voided_via !== $via
+            || ($via === 'approval' && ((int) $actual->void_decided_by !== $actor || $actual->void_decision_notes !== $notes))) {
+            throw new \DomainException('atomic_void_result_mismatch');
+        }
+        if ((int) ($result['allocation_revision'] ?? 0) > 0) {
+            FinancialWriteGate::recordAllocationRevision((int) $result['allocation_revision']);
+        }
+        $audits = \App\Models\AuditEvent::query()->where('id', '>', (int) $result['prior_audit'])
+            ->where('entity_type', Payment::class)->where('entity_id', (string) $payment->id)
+            ->whereIn('event', ['payment.voided', 'payment.void_approved'])->orderBy('id')->lockForUpdate()->get();
+        if ($audits->count() !== ($via === 'approval' ? 2 : 1)) {
+            throw new \DomainException('atomic_void_audit_mismatch');
+        }
+        foreach ($audits as $audit) FinancialWriteGate::recordReceiptVoidAudit($audit);
+        $operation = DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite($context, $uuid, $operation->payload_hash, 1);
+        return $actual;
+    }
+
     public function proveIntent(Payment $payment, int $actor, string $reason, string $uuid): void
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
