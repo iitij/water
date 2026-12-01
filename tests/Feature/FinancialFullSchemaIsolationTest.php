@@ -1195,6 +1195,41 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertEquals($batchAuditBefore, DB::table('audit_events')->where('event',
                     'financial.completed_cash_refund_batch_approved')->orderBy('id')->get()->all());
             }
+            // A valid group authorization issued against old source state must
+            // be rejected even before looking up its count or posting members.
+            $staleBinding=['version'=>1,'reviewer_id'=>(int)$actor->id,'effective_on'=>'2026-11-25',
+                'account_id'=>900000003,'count_id'=>900000004,'recorded_balance_minor'=>100,
+                'observed_balance_minor'=>95,'total_claimed_minor'=>5,'posting_required_minor'=>5,
+                'sources'=>[['operation_uuid'=>$sourceUuid,'proposal_id'=>900000005,'classification'=>'posting_required']]];
+            $staleBatchPayload=\App\Services\FinancialReceiptCorrectionRoutine::signedBatchPayload(
+                900000003,900000004,[$sourceUuid=>900000005],$staleBinding,$sourceEvidence,'2026-11-25',
+                ['margins'=>(object)[],'watermark'=>[]]);
+            $staleBatchTicket=bin2hex(random_bytes(32));
+            try {
+                $db->setDefaultConnection('full_refund_verifier');
+                DB::transaction(fn()=>$callPermit('financial_issue_refund_source_permit',
+                    [$staleBatchTicket,'refund_batch_approval',(int)$actor->id,$sourcePeriod,hash('sha256',$staleBatchPayload)]));
+            } finally {
+                $db->setDefaultConnection('full_runtime');
+                $db->purge('full_refund_verifier');
+            }
+            $batchFinancialState=fn()=>array_map(fn($table)=>DB::table($table)->count(),[
+                'payment_refunds','transactions','treasury_postings','payment_allocation_revisions','financial_posting_operations',
+                'financial_posting_events','audit_events']);
+            $beforeStaleBatch=$batchFinancialState();
+            try {
+                DB::transaction(fn()=>DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',[
+                    $sourcePeriod,'approve_batch',900000004,$actor->id,900000003,null,'signed settlement',null,'2026-11-25',
+                    json_encode(['permit'=>$staleBatchTicket,'payload'=>$staleBatchPayload],JSON_THROW_ON_ERROR),
+                    $sourceEvidence,'2026-11-25 08:30:00',
+                ]));
+                $this->fail('Stale group state was accepted.');
+            } catch (QueryException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Refund batch source state stale',$error->errorInfo[2]);
+            }
+            $this->assertSame($beforeStaleBatch,$batchFinancialState());
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$staleBatchTicket),'consumed_at'=>null]);
             $signedAuditBefore = DB::table('audit_events')->whereIn('event', [
                 'financial.completed_cash_refund_source_attested', 'financial.completed_cash_refund_batch_approved',
             ])->orderBy('id')->get()->all();

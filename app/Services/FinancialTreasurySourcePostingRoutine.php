@@ -78,19 +78,8 @@ final class FinancialTreasurySourcePostingRoutine
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
                     END IF;
                     IF BINARY p_kind=BINARY 'payment_refund' AND EXISTS (SELECT 1 FROM payment_refunds
-                        WHERE id=p_source AND BINARY method=BINARY 'treasury_cash' FOR UPDATE)
-                        AND NOT EXISTS (SELECT 1 FROM payment_refunds r JOIN audit_events q
-                            ON q.event='financial.completed_cash_refund_requested'
-                            AND q.entity_type='completed_cash_refund_request' AND q.actor_user_id=r.recorded_by
-                            AND JSON_EXTRACT(q.`after`,'$.payment_id')=r.payment_id
-                            AND JSON_EXTRACT(q.`after`,'$.account_id')=p_account
-                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference'))=BINARY r.disbursement_reference
-                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date')) AS DATE)<=r.disbursed_on
-                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reason'))=BINARY r.reason
-                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.evidence'))=BINARY r.evidence
-                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount')) AS DECIMAL(12,2))=r.amount
-                            WHERE r.id=p_source AND q.source='internal' FOR UPDATE) THEN
-                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Ordinary cash refund requires atomic operation';
+                        WHERE id=p_source AND BINARY method=BINARY 'treasury_cash' FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash refund requires atomic operation';
                     END IF;
                     IF BINARY p_kind = BINARY 'reserve_surplus' THEN
                         SELECT h.cash_session_id,a.id,t.id,CAST(s.variance_amount*100 AS SIGNED),o.operation_uuid

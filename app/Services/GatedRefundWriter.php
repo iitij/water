@@ -105,6 +105,7 @@ final class GatedRefundWriter
                 $this->batchPermit = $permit;
                 try {
                     foreach ($plan['items'] as $item) {
+                        if (FinancialCashControlRoutine::enabled()) break; // SQL commits the complete signed group.
                         if ($attestationIds !== null && $item['classification'] !== 'posting_required') continue;
                         $request = \App\Models\AuditEvent::query()->where('event', CompletedCashRefundRequest::EVENT)
                             ->where('entity_id', $item['operation_uuid'])->lockForUpdate()->sole();

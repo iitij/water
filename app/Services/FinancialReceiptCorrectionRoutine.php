@@ -88,6 +88,14 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE cash_margins JSON;
                 DECLARE cash_watermark JSON;
                 DECLARE refund_operation VARCHAR(32);
+                DECLARE batch_state JSON;
+                DECLARE batch_start_revision BIGINT UNSIGNED DEFAULT 0;
+                DECLARE batch_receipt BIGINT UNSIGNED;
+                DECLARE batch_requester BIGINT UNSIGNED;
+                DECLARE batch_reference VARCHAR(150);
+                DECLARE batch_reason TEXT;
+                DECLARE batch_evidence TEXT;
+                DECLARE batch_revisions JSON DEFAULT NULL;
                 DECLARE incident_binding JSON DEFAULT NULL;
                 DECLARE incident_member JSON DEFAULT NULL;
                 DECLARE incident_index INT DEFAULT 0;
@@ -143,7 +151,7 @@ final class FinancialReceiptCorrectionRoutine
                             AND JSON_VALID(source_payload),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Independent signed refund verification required';
                         END IF;
-                        IF NOT COALESCE(JSON_TYPE(source_payload)='ARRAY' AND JSON_LENGTH(source_payload)=5
+                        IF NOT COALESCE(JSON_TYPE(source_payload)='ARRAY' AND JSON_LENGTH(source_payload) IN (5,6)
                             AND JSON_EXTRACT(source_payload,'$[0]')=p_destination
                             AND JSON_EXTRACT(source_payload,'$[1]')=p_payment
                             AND BINARY JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[2]'))=BINARY CAST(p_day AS CHAR)
@@ -358,6 +366,13 @@ final class FinancialReceiptCorrectionRoutine
                             AND BINARY JSON_UNQUOTE(JSON_EXTRACT(batch_binding,'$.effective_on'))=BINARY CAST(p_day AS CHAR),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch binding invalid';
                         END IF;
+                        SET batch_state=JSON_EXTRACT(source_payload,'$[5]');
+                        IF NOT COALESCE(JSON_TYPE(batch_state)='OBJECT'
+                            AND JSON_TYPE(JSON_EXTRACT(batch_state,'$.margins'))='OBJECT'
+                            AND BINARY CAST(JSON_EXTRACT(batch_state,'$.watermark') AS CHAR)=BINARY CAST(__CASH_WATERMARK__ AS CHAR),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch source state stale';
+                        END IF;
+                        SELECT COALESCE(MAX(id),0) INTO batch_start_revision FROM payment_allocation_revisions FOR UPDATE;
                         SELECT c.recorded_minor,c.counted_minor INTO batch_recorded,batch_observed
                             FROM treasury_cash_counts c JOIN treasury_cash_count_reviews v ON v.treasury_cash_count_id=c.id AND v.accepted=1
                             JOIN treasury_accounts a ON a.id=c.treasury_account_id AND a.channel='cash'
@@ -369,6 +384,13 @@ final class FinancialReceiptCorrectionRoutine
                             OR NOT COALESCE(JSON_EXTRACT(batch_binding,'$.recorded_balance_minor')=batch_recorded
                                 AND JSON_EXTRACT(batch_binding,'$.observed_balance_minor')=batch_observed,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch count invalid';
+                        END IF;
+                        IF NOT COALESCE((SELECT opening_minor FROM treasury_accounts WHERE id=p_destination FOR UPDATE)
+                            +(SELECT COALESCE(SUM(amount_minor),0) FROM treasury_postings WHERE treasury_account_id=p_destination FOR UPDATE)=batch_recorded,0)
+                            OR EXISTS (SELECT 1 FROM treasury_postings WHERE treasury_account_id=p_destination AND effective_on>p_day FOR UPDATE)
+                            OR EXISTS (SELECT 1 FROM payment_refunds r WHERE r.method='treasury_cash'
+                                AND NOT EXISTS (SELECT 1 FROM treasury_postings x WHERE x.payment_refund_id=r.id AND x.kind='payment_refund') FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch recorded liquidity stale';
                         END IF;
                         WHILE batch_index<batch_count DO
                             SET batch_item=JSON_EXTRACT(batch_binding,CONCAT('$.sources[',batch_index,']'));
@@ -419,6 +441,133 @@ final class FinancialReceiptCorrectionRoutine
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch member source invalid';
                             END IF;
                             IF batch_posting THEN
+                                SET batch_receipt=NULL;
+                                SET subscriber_value=NULL;
+                                SET transfer_hash=NULL;
+                                SET transfer_revision_from=NULL;
+                                SELECT p.id,q.actor_user_id,p.subscriber_id,p.user_id,p.cash_session_id,p.meter_id,p.retired_meter_id,p.amount,p.payment_date,p.payment_method,
+                                    JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference')),
+                                    JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reason')),
+                                    JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.evidence'))
+                                    INTO batch_receipt,batch_requester,subscriber_value,collector_value,session_value,meter_value,retired_value,amount_value,date_value,method_value,
+                                        batch_reference,batch_reason,batch_evidence
+                                    FROM audit_events z JOIN audit_events q ON q.id=JSON_EXTRACT(z.`after`,'$.request_id')
+                                    JOIN payments p ON p.id=JSON_EXTRACT(q.`after`,'$.payment_id')
+                                    WHERE z.id=batch_proposal AND p.deleted_at IS NULL AND p.voided_at IS NULL AND p.void_requested_at IS NULL
+                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date'))=BINARY CAST(p_day AS CHAR) FOR UPDATE;
+                                IF batch_receipt IS NULL OR subscriber_value IS NULL OR batch_requester=collector_value OR batch_requester=p_actor
+                                    OR batch_minor>999999999999 OR batch_minor<=0 OR p_day<date_value
+                                    OR NOT COALESCE(CHAR_LENGTH(TRIM(batch_reference)) BETWEEN 3 AND 150
+                                        AND CHAR_LENGTH(TRIM(batch_reason)) BETWEEN 10 AND 1000
+                                        AND CHAR_LENGTH(TRIM(batch_evidence)) BETWEEN 10 AND 2000,0)
+                                    OR NOT EXISTS (SELECT 1 FROM users u JOIN model_has_roles m ON m.model_id=u.id
+                                        JOIN roles r ON r.id=m.role_id WHERE u.id=batch_requester AND u.disabled_at IS NULL
+                                        AND HEX(m.model_type)='__USER_TYPE__' AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web' FOR UPDATE)
+                                    OR NOT EXISTS (SELECT 1 FROM subscribers WHERE id=subscriber_value AND deleted_at IS NULL FOR UPDATE)
+                                    OR (session_value IS NOT NULL AND NOT EXISTS (SELECT 1 FROM cash_sessions WHERE id=session_value
+                                        AND state='approved' AND user_id<>batch_requester FOR UPDATE))
+                                    OR EXISTS (SELECT 1 FROM closed_cash_corrections WHERE duplicate_of_id=batch_receipt FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM payment_account_transfers WHERE payment_id=batch_receipt FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM transactions WHERE HEX(reference_type)='__PAYMENT_TYPE__'
+                                        AND reference_id=batch_receipt AND type='payment_reversal' FOR UPDATE)
+                                    OR NOT EXISTS (SELECT 1 FROM transactions t JOIN financial_posting_events e
+                                        ON e.source_type='ledger_transaction' AND e.leg='subscriber' AND e.scope_key='water'
+                                        AND BINARY e.source_id=BINARY CAST(t.id AS CHAR)
+                                        WHERE HEX(t.reference_type)='__PAYMENT_TYPE__' AND t.reference_id=batch_receipt
+                                        AND t.type='payment' AND t.deleted_at IS NULL AND t.subscriber_id=subscriber_value
+                                        AND t.meter_id<=>meter_value AND t.retired_meter_id<=>retired_value
+                                        AND t.amount=amount_value AND e.amount_minor=amount_value*100 FOR UPDATE)
+                                    OR (method_value IN ('check','bank_transfer') AND NOT EXISTS (
+                                        SELECT 1 FROM treasury_bank_collections c JOIN treasury_postings t ON t.treasury_bank_collection_id=c.id
+                                        JOIN financial_posting_events e ON e.source_type='treasury_posting' AND e.scope_key='water'
+                                            AND BINARY e.source_id=BINARY CAST(t.id AS CHAR)
+                                        WHERE c.payment_id=batch_receipt AND t.kind='bank_collection' AND t.amount_minor=amount_value*100 FOR UPDATE))
+                                    OR EXISTS (SELECT 1 FROM payment_refunds WHERE BINARY disbursement_reference=BINARY batch_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference=BINARY batch_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference=BINARY batch_reference FOR UPDATE)
+                                    OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY batch_uuid FOR UPDATE)
+                                    OR NOT EXISTS (SELECT 1 FROM held_cash_active_releases WHERE treasury_account_id=p_destination FOR UPDATE)
+                                    OR NOT EXISTS (SELECT 1 FROM financial_posting_events WHERE scope_key='water' AND source_type='treasury_opening'
+                                        AND leg='opening' AND BINARY source_id=BINARY CAST(p_destination AS CHAR) FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Incident refund source invalid';
+                                END IF;
+                                SELECT COALESCE(SUM(amount*100),0) INTO prior_value FROM payment_refunds WHERE payment_id=batch_receipt FOR UPDATE;
+                                SELECT COALESCE(SUM(amount*100),0) INTO balance_value FROM transactions WHERE subscriber_id=subscriber_value AND deleted_at IS NULL FOR UPDATE;
+                                IF batch_minor>amount_value*100-prior_value OR batch_minor>balance_value
+                                    OR EXISTS (SELECT 1 FROM invoices WHERE subscriber_id=subscriber_value AND deleted_at IS NULL
+                                        AND status NOT IN ('draft','cancelled') AND amount_paid<total_amount FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Incident refund capacity invalid';
+                                END IF;
+                                INSERT INTO payment_refunds (payment_id,subscriber_id,recorded_by,amount,disbursement_reference,
+                                    method,disbursed_on,reason,evidence,created_at,updated_at)
+                                VALUES (batch_receipt,subscriber_value,batch_requester,batch_minor/100.00,batch_reference,
+                                    'treasury_cash',p_day,batch_reason,batch_evidence,p_recorded,p_recorded);
+                                SET refund_channel='cash';
+                            SET doc_value=LAST_INSERT_ID();
+                            CALL financial_apply_source_ledger('payment_refund',doc_value,
+                                CONCAT('استرداد رصيد دائن - ',batch_reference),p_recorded,p_period);
+                            CALL financial_refresh_subscriber_balance(subscriber_value,p_period);
+                            CALL financial_derive_receipt_allocation(subscriber_value,transfer_allocation);
+                            SELECT allocation_hash INTO transfer_hash FROM payment_allocation_revisions
+                                WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                            IF transfer_hash IS NULL OR BINARY transfer_hash<>BINARY SHA2(transfer_allocation,256) THEN
+                                CALL financial_append_allocation_snapshot(subscriber_value,p_period,transfer_allocation,p_recorded);
+                                SELECT id INTO transfer_revision_from FROM payment_allocation_revisions
+                                    WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                            END IF;
+                            SET transfer_invoice=0;
+                            incident_invoice_loop: LOOP
+                                SELECT MIN(id) INTO transfer_next_invoice FROM invoices WHERE subscriber_id=subscriber_value
+                                    AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>transfer_invoice;
+                                IF transfer_next_invoice IS NULL THEN LEAVE incident_invoice_loop; END IF;
+                                SET transfer_invoice=transfer_next_invoice;
+                                CALL financial_transition_invoice(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                CALL financial_transition_invoice(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
+                            END LOOP;
+                            IF EXISTS (SELECT 1 FROM invoices WHERE subscriber_id=subscriber_value AND deleted_at IS NULL
+                                AND status NOT IN ('draft','cancelled') AND amount_paid<total_amount FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Incident refund affects settled invoices';
+                            END IF;
+                            INSERT INTO treasury_postings (treasury_account_id,payment_refund_id,kind,amount_minor,
+                                effective_on,evidence_reference,posted_by,created_at,updated_at)
+                            VALUES (p_destination,doc_value,'payment_refund',-batch_minor,p_day,batch_reference,batch_requester,p_recorded,p_recorded);
+                            SET refund_posting=LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (batch_requester,'treasury.posted','treasury_posting',CAST(refund_posting AS CHAR),
+                                JSON_OBJECT('treasury_account_id',p_destination,'cash_handover_id',NULL,'payment_refund_id',doc_value,
+                                    'kind','payment_refund','amount_minor',-batch_minor,'effective_on',CAST(p_day AS CHAR),'evidence_reference',batch_reference),
+                                'internal',p_recorded,p_recorded,p_recorded);
+                            SELECT id INTO transfer_out FROM transactions WHERE HEX(reference_type)='__REFUND_TYPE__'
+                                AND reference_id=doc_value AND type='payment_refund' AND deleted_at IS NULL FOR UPDATE;
+                            SELECT fence_epoch INTO transfer_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO transfer_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            SET transfer_out_bytes=CONCAT('{"format":1,"transaction_id":"',transfer_out,
+                                '","subscriber_id":"',subscriber_value,'","original_meter_id":null,"posting_type":"payment_refund","reference_type":',
+                                JSON_QUOTE(CONVERT(UNHEX('__REFUND_TYPE__') USING utf8mb4)),
+                                ',"reference_id":"',doc_value,'","amount_minor":"',-batch_minor,'","currency":"YER"}');
+                            SET refund_ledger_hash=SHA2(transfer_out_bytes,256);
+                            SET transfer_in_bytes=CONCAT('{"format":1,"posting_id":"',refund_posting,
+                                '","kind":"payment_refund","account_id":"',p_destination,'","channel":"',refund_channel,'","source_id":"',doc_value,
+                                '","parent":{"payment_id":"',batch_receipt,'","subscriber_id":"',subscriber_value,
+                                '","refund_ledger_hash":"',refund_ledger_hash,'","reason":',JSON_QUOTE(batch_reason),
+                                '},"source_actor":"',batch_requester,'","posted_by":"',batch_requester,'","amount_minor":"',-batch_minor,
+                                '","effective_on":"',p_day,'","reference":',JSON_QUOTE(batch_reference),
+                                ',"evidence":',JSON_QUOTE(batch_evidence),',"currency":"YER"}');
+                            SET transfer_out_leg=CONCAT('{"source_type":"ledger_transaction","source_id":"',transfer_out,
+                                '","leg":"subscriber","amount_minor":"',-batch_minor,'","currency":"YER","source_hash":"',refund_ledger_hash,'"}');
+                            SET transfer_in_leg=CONCAT('{"source_type":"treasury_posting","source_id":"',refund_posting,
+                                '","leg":"treasury","amount_minor":"',-batch_minor,'","currency":"YER","source_hash":"',SHA2(transfer_in_bytes,256),'"}');
+                            SET transfer_registry=CONCAT('{"format":1,"operation_uuid":"',batch_uuid,'","scope":"water","period_id":',p_period,
+                                ',"effective_on":"',p_day,'","epoch":',transfer_epoch,',"version":',transfer_version,',"legs":[',
+                                transfer_out_leg,',',transfer_in_leg,']}');
+                            CALL financial_record_operation(batch_uuid,'water',p_period,p_day,transfer_epoch,transfer_version,
+                                DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(transfer_registry,256),transfer_registry);
+
+                                INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                VALUES (p_actor,'financial.completed_cash_refund',CONVERT(UNHEX('__REFUND_TYPE__') USING utf8mb4),CAST(doc_value AS CHAR),
+                                    JSON_OBJECT('refund_id',doc_value,'payment_id',batch_receipt,'recorded_by',batch_requester,'account_id',p_destination,
+                                    'posting_id',refund_posting,'operation_uuid',batch_uuid,'amount_minor',batch_minor,'reference',batch_reference,
+                                    'effective_on',CAST(p_day AS CHAR),'confirmation',p_evidence),'internal',p_recorded,p_recorded,p_recorded);
                                 IF NOT EXISTS (SELECT 1 FROM financial_posting_operations o
                                     JOIN financial_posting_events e ON BINARY e.operation_uuid=BINARY o.operation_uuid AND e.source_type='treasury_posting' AND e.leg='treasury'
                                     JOIN treasury_postings x ON BINARY e.source_id=BINARY CAST(x.id AS CHAR) AND x.treasury_account_id=p_destination
@@ -443,6 +592,16 @@ final class FinancialReceiptCorrectionRoutine
                             AND batch_recorded-batch_posted=batch_observed,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch arithmetic invalid';
                         END IF;
+                        IF NOT COALESCE((SELECT opening_minor FROM treasury_accounts WHERE id=p_destination FOR UPDATE)
+                            +(SELECT COALESCE(SUM(amount_minor),0) FROM treasury_postings WHERE treasury_account_id=p_destination FOR UPDATE)=batch_observed,0)
+                            OR EXISTS (SELECT a.treasury_account_id FROM held_cash_shadow_reinstatements r
+                                JOIN held_cash_active_releases a ON a.journal_id=r.journal_id
+                                WHERE r.revision_id>batch_start_revision GROUP BY a.treasury_account_id
+                                HAVING NOT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(batch_state,
+                                    CONCAT('$.margins.a',a.treasury_account_id))) AS SIGNED)>=SUM(r.before_minor-r.after_minor)
+                                    +IF(a.treasury_account_id=p_destination,batch_posted,0),0)) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund batch final liquidity invalid';
+                        END IF;
                         SET intent_value=JSON_OBJECT('format',IF(batch_count=1 OR batch_total=batch_posted,'signed-v2','mixed-v1'),
                             'account_id',p_destination,'count_id',p_payment,'incident_count',batch_count,
                             'total_claimed_minor',CAST(batch_total AS SIGNED),'posting_required_minor',CAST(batch_posted AS SIGNED),
@@ -455,7 +614,7 @@ final class FinancialReceiptCorrectionRoutine
                             intent_value,'internal',p_recorded,p_recorded,p_recorded);
                         SET doc_value=LAST_INSERT_ID();
                         RELEASE SAVEPOINT water_receipt_correction;
-                        SELECT doc_value AS id;
+                        SELECT doc_value AS batch_approval_id;
                         LEAVE main;
                     END IF;
                     IF BINARY p_kind IN (BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source') THEN
@@ -1025,51 +1184,7 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT doc_value AS atomic_refund_id,transfer_revision_from AS allocation_revision;
                             LEAVE main;
                         END IF;
-                        IF NOT EXISTS (SELECT 1 FROM financial_operation_permits k
-                            JOIN financial_scopes s ON s.scope_key='water' AND s.fence_epoch=k.fence_epoch
-                            JOIN financial_periods f ON f.id=k.period_id AND f.version=k.period_version
-                            WHERE BINARY k.ticket_hash=BINARY SHA2(source_ticket,256)
-                            AND k.operation_type='refund_batch_approval' AND k.actor_id=incident_reviewer
-                            AND k.period_id=p_period AND BINARY k.payload_hash=BINARY SHA2(source_payload,256)
-                            AND k.consumed_at IS NULL AND k.expires_at>=UTC_TIMESTAMP(6) FOR UPDATE)
-                            OR NOT EXISTS (SELECT 1 FROM audit_events z
-                                JOIN audit_events t ON t.id=incident_attestation AND t.event='financial.completed_cash_refund_source_attested'
-                                    AND JSON_EXTRACT(t.`after`,'$.proposal_id')=z.id
-                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(t.`after`,'$.operation_uuid'))=BINARY refund_uuid
-                                JOIN audit_events q ON q.id=JSON_EXTRACT(z.`after`,'$.request_id')
-                                    AND q.event='financial.completed_cash_refund_requested' AND BINARY q.entity_id=BINARY refund_uuid
-                                WHERE z.id=incident_proposal
-                                AND z.event IN ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_revised')
-                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(z.`after`,'$.classification'))=BINARY 'posting_required'
-                                AND JSON_EXTRACT(q.`after`,'$.account_id')=incident_account
-                                AND q.actor_user_id=p_actor AND JSON_EXTRACT(q.`after`,'$.payment_id')=p_payment
-                                AND JSON_EXTRACT(t.`after`,'$.trusted_signature_verified')=JSON_EXTRACT('true','$')
-                                AND NOT EXISTS (SELECT 1 FROM audit_events h WHERE h.event IN
-                                    ('financial.completed_cash_refund_resolution_proposed','financial.completed_cash_refund_resolution_revised')
-                                    AND BINARY JSON_UNQUOTE(JSON_EXTRACT(h.`after`,'$.operation_uuid'))=BINARY refund_uuid AND h.id>z.id) FOR UPDATE) THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Signed incident posting permit invalid';
-                        END IF;
-                        -- The legacy split source is only for an explicitly recorded
-                        -- completed-cash incident. Ordinary cash needs the atomic permit.
-                        IF NOT EXISTS (SELECT 1 FROM audit_events q
-                            WHERE q.event='financial.completed_cash_refund_requested'
-                            AND q.entity_type='completed_cash_refund_request' AND q.source='internal'
-                            AND q.actor_user_id=p_actor AND BINARY q.entity_id=BINARY refund_uuid
-                            AND JSON_EXTRACT(q.`after`,'$.payment_id')=p_payment
-                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.amount')) AS DECIMAL(12,2))*100=p_minor
-                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reference'))=BINARY p_reference
-                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.reason'))=BINARY p_reason
-                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.evidence'))=BINARY p_evidence
-                            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(q.`after`,'$.date')) AS DATE)<=p_day FOR UPDATE) THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Ordinary cash refund requires atomic operation';
-                        END IF;
-                        SET doc_value=LAST_INSERT_ID();
-                        CALL financial_apply_source_ledger('payment_refund',doc_value,
-                            CONCAT('استرداد رصيد دائن - ',p_reference),p_recorded,p_period);
-                        CALL financial_refresh_subscriber_balance(subscriber_value,p_period);
-                        RELEASE SAVEPOINT water_receipt_correction;
-                        SELECT doc_value AS cash_refund_id;
-                        LEAVE main;
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Incident refund requires atomic batch';
                     ELSE
                         IF NOT COALESCE(p_destination > 0 AND p_destination <> subscriber_value
                             AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)), 0)
@@ -1221,13 +1336,36 @@ final class FinancialReceiptCorrectionRoutine
             $uuid, null, $context['effective_on'], 'Completed refund proof', $confirmation, now()->utc()->format('Y-m-d H:i:s')]);
     }
 
+    public static function signedBatchState(array $binding): array
+    {
+        FinancialWriteGate::currentContext();
+        $margins=[];
+        foreach ($binding['sources'] as $member) {
+            if ($member['classification']!=='posting_required') continue;
+            $request=DB::table('audit_events')->where('event',CompletedCashRefundRequest::EVENT)
+                ->where('entity_id',$member['operation_uuid'])->lockForUpdate()->sole();
+            $intent=json_decode($request->after,true,512,JSON_THROW_ON_ERROR);
+            $subscriber=DB::table('payments')->where('id',$intent['payment_id'])->lockForUpdate()->sole()->subscriber_id;
+            $accounts=DB::table('held_cash_active_releases as a')->join('treasury_held_cash_credits as c','c.id','=','a.credit_id')
+                ->where('c.subscriber_id',$subscriber)->select('a.treasury_account_id')->orderBy('a.treasury_account_id')
+                ->lockForUpdate()->get()->pluck('treasury_account_id')->unique();
+            foreach ($accounts as $account) {
+                $margins['a'.(int)$account]=app(ActiveHeldCashRelease::class)->currentLiquidity((int)$account)['margin_minor'];
+            }
+        }
+        ksort($margins,SORT_STRING);
+        return ['margins'=>(object)$margins,'watermark'=>json_decode(DB::selectOne('SELECT '.CashRefundPermitIssuer::watermarkSql().' AS evidence')->evidence,true,512,JSON_THROW_ON_ERROR)];
+    }
+
     public static function signedBatchPayload(int $accountId, int $countId, array $ids, array $binding,
-        string $confirmation, string $date): string
+        string $confirmation, string $date, ?array $state=null): string
     {
         ksort($ids);
         $body = json_encode(['ids' => json_encode($ids, JSON_THROW_ON_ERROR),
             'binding' => json_encode($binding, JSON_THROW_ON_ERROR)], JSON_THROW_ON_ERROR);
-        return json_encode([$accountId, $countId, $date, $body, $confirmation], JSON_THROW_ON_ERROR);
+        $payload=[$accountId,$countId,$date,$body,$confirmation];
+        if ($state!==null) $payload[]=$state;
+        return json_encode($payload, JSON_THROW_ON_ERROR);
     }
 
     public function approveSignedRefundBatch(int $accountId, int $countId, int $actor,
@@ -1237,16 +1375,37 @@ final class FinancialReceiptCorrectionRoutine
             throw new \DomainException('completed_refund_independent_verification_required');
         }
         $context = FinancialWriteGate::currentContext();
-        $payload = self::signedBatchPayload($accountId, $countId, $ids, $binding, $confirmation, $context['effective_on']);
+        $payload = self::signedBatchPayload($accountId, $countId, $ids, $binding, $confirmation, $context['effective_on'],self::signedBatchState($binding));
+        $revisionBefore=(int) DB::table('payment_allocation_revisions')->max('id');
         $envelope = json_encode(['permit' => $permit, 'payload' => $payload], JSON_THROW_ON_ERROR);
         try {
-            return \App\Models\AuditEvent::query()->findOrFail($this->call([
-                $context['period_id'], 'approve_batch', $countId, $actor, $accountId, null,
-                'signed settlement', null, $context['effective_on'], $envelope, $confirmation,
-                now()->utc()->format('Y-m-d H:i:s'),
-            ]));
-        } catch (\Throwable) {
-            throw new \DomainException('completed_refund_batch_permit_rejected');
+            FinancialWriteGate::requireConfiguredRuntimeContext();
+            $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
+            $id=null;
+            try {
+                $statement->execute([$context['period_id'],'approve_batch',$countId,$actor,$accountId,null,
+                    'signed settlement',null,$context['effective_on'],$envelope,$confirmation,now()->utc()->format('Y-m-d H:i:s')]);
+                do {
+                    if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        if (array_key_exists('batch_approval_id',$row)) $id=(int)$row['batch_approval_id'];
+                    }
+                } while ($statement->nextRowset());
+            } finally {
+                $statement->closeCursor();
+            }
+            $group=\App\Models\AuditEvent::query()->findOrFail($id);
+            foreach ($binding['sources'] as $member) {
+                if ($member['classification']!=='posting_required') continue;
+                $uuid=$member['operation_uuid'];
+                $op=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+                FinancialWriteGate::recordRegistryWrite($context,$uuid,$op->payload_hash,2);
+            }
+            foreach (DB::table('payment_allocation_revisions')->where('id','>',$revisionBefore)->orderBy('id')->lockForUpdate()->get() as $revision) {
+                FinancialWriteGate::recordAllocationRevision((int)$revision->id);
+            }
+            return $group;
+        } catch (\Throwable $error) {
+            throw new \DomainException('completed_refund_batch_permit_rejected',0,$error);
         }
     }
 

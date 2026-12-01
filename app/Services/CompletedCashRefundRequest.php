@@ -1018,7 +1018,7 @@ final class CompletedCashRefundRequest
             throw new DomainException('completed_cash_refund_confirmation');
         }
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return DB::transaction(function () use ($boundary, $connection, $reviewer, $accountId, $proposalIds,
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,function () use ($boundary, $connection, $reviewer, $accountId, $proposalIds,
             $attestationIds, $confirmation, $date): string {
             $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
             if ($scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null || $scope->currency !== 'YER'
@@ -1033,7 +1033,8 @@ final class CompletedCashRefundRequest
             $reviewer = User::query()->lockForUpdate()->findOrFail($reviewer->id);
             $plan = $this->signedPlanLocked($reviewer, $accountId, $proposalIds, $attestationIds, $date, $connection);
             $payload = FinancialReceiptCorrectionRoutine::signedBatchPayload($accountId, $plan['count_id'],
-                $proposalIds, $plan['source_binding'], $confirmation, $date);
+                $proposalIds, $plan['source_binding'], $confirmation, $date,
+                FinancialReceiptCorrectionRoutine::signedBatchState($plan['source_binding']));
             return $boundary->issueLocked($connection, (int) $reviewer->id, (int) $period->id,
                 $payload, 'refund_batch_approval');
         });
@@ -1223,7 +1224,8 @@ final class CompletedCashRefundRequest
         $ids = [];
         foreach ($plan['items'] as $item) $ids[$item['operation_uuid']] = $item['proposal_id'];
         ksort($ids);
-        if (app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId, $context['effective_on'])
+        if (! FinancialCashControlRoutine::enabled() &&
+            app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId, $context['effective_on'])
             !== $plan['observed_balance_minor']) {
             throw new DomainException('completed_refund_resolution_posting_balance');
         }
@@ -1244,6 +1246,10 @@ final class CompletedCashRefundRequest
                 throw new DomainException('completed_refund_batch_conflict');
             }
             FinancialWriteGate::recordRefundDocument($group);
+            if (app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId,$context['effective_on'])
+                !== $plan['observed_balance_minor']) {
+                throw new DomainException('completed_refund_resolution_posting_balance');
+            }
         } else {
             $group = $this->recordDocument(self::BATCH_APPROVED, [
                 'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
