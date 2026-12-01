@@ -19,7 +19,7 @@ final class CollectionSettlementDocument
         string $day, string $reference, ?string $bankReference, string $evidence, ?int $verifierConnection = null): array
     {
         if (DB::transactionLevel() !== 1 || ! DB::connection()->getPdo()->inTransaction()
-            || ! in_array($kind, ['claim', 'late_bank', 'late_cash'], true)) {
+            || ! in_array($kind, ['claim', 'late_bank', 'late_cash', 'already_counted'], true)) {
             throw new DomainException('settlement_document_context');
         }
         if ($verifierConnection !== null) {
@@ -79,8 +79,17 @@ final class CollectionSettlementDocument
                 throw new DomainException('settlement_document_session');
             }
         }
-        $cash = $kind === 'late_cash';
-        if ($cash) {
+        $counted = $kind === 'already_counted';
+        $cash = in_array($kind, ['late_cash', 'already_counted'], true);
+        if ($counted) {
+            if ($lineId !== null || $bankReference !== null || $source->payment_method !== 'cash'
+                || $sourceDay !== $day || (int) $session->id !== $destination) {
+                throw new DomainException('settlement_document_destination');
+            }
+            $capacity = app(GatedCountedCashWriter::class)->verifySession($destination);
+            if ($capacity['available_minor'] < $minor) throw new DomainException('gated_counted_capacity_exceeded');
+            $accountId = null;
+        } elseif ($cash) {
             if ($lineId !== null || $source->payment_method !== 'cash' || $sourceDay !== $day) {
                 throw new DomainException('settlement_document_destination');
             }
@@ -108,8 +117,8 @@ final class CollectionSettlementDocument
             }
             $accountId = (int) $statement->treasury_account_id;
         }
-        $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
-        if (! $account || $account->channel !== ($cash ? 'cash' : 'bank') || $account->opening_on > $day) {
+        $account = $counted ? null : DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
+        if (! $counted && (! $account || $account->channel !== ($cash ? 'cash' : 'bank') || $account->opening_on > $day)) {
             throw new DomainException('settlement_document_destination');
         }
         $identity = [
@@ -124,7 +133,12 @@ final class CollectionSettlementDocument
             'created_at' => $source->created_at,
         ];
         $identity['destination_account_id'] = $accountId;
-        $identity['destination_opening_on'] = $account->opening_on;
+        $identity['destination_opening_on'] = $account?->opening_on;
+        if ($counted) {
+            $identity['counted_session_id'] = $destination;
+            $identity['counted_capacity'] = $capacity;
+            $identity['counted_session_closed_at'] = $session->closed_at;
+        }
         $identity['statement_hash'] = $cash ? null : $statement->content_hash;
         $identity['bank_line_reference'] = $cash ? null : $line->bank_reference;
         ksort($identity, SORT_STRING);
