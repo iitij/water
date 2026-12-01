@@ -30,6 +30,10 @@ final class NonCashClaimController extends ApiController
         $data = $request->validate([
             'statement_id' => ['required', 'integer', 'min:1'], 'line_id' => ['required', 'integer', 'min:1'],
             'reference' => ['required', 'string', 'max:150'], 'evidence' => ['required', 'string', 'min:10', 'max:2000'],
+            'authorization' => ['sometimes', 'required', 'array:permit,issuer,signature'],
+            'authorization.permit' => ['required_with:authorization', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
+            'authorization.issuer' => ['required_with:authorization', 'string', 'regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+            'authorization.signature' => ['required_with:authorization', 'string', 'size:88'],
         ]);
         return response()->json($service->clearClaim($request->user(), $id, $data));
     }
