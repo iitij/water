@@ -1311,10 +1311,39 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                         substr($copy['payment_date'], 0, 10), $copy['payment_method'],
                                         $copy['reference_number'], $copy['notes'], $copy['reason'], $copy['sync_uuid'],
                                         $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'), $sourceOnlyAuthority['permit'], $sourceOnlyAuthority['payload']]);
-                                    $this->assertGreaterThan(0, (int) $statement->fetchColumn());
+                                    $newReceiptId = (int) $statement->fetchColumn();
+                                    $this->assertGreaterThan(0, $newReceiptId);
                                 } finally {
                                     $statement->closeCursor();
                                 }
+                                // The copied receipt and existing receipt each have four
+                                // minor units; the invoice has ten. A conserved but
+                                // deliberately unapplied snapshot must not be accepted.
+                                $allocationState = fn () => [
+                                    DB::table('payment_allocation_revisions')->orderBy('id')->get()->all(),
+                                    DB::table('payment_allocations')->orderBy('id')->get()->all(),
+                                ];
+                                $beforeInvalidAllocation = $allocationState();
+                                $receiptRows = DB::table('payments')->where('subscriber_id', $copy['subscriber_id'])
+                                    ->whereNull('voided_at')->whereNull('deleted_at')->orderBy('payment_date')->orderBy('id')->get();
+                                $invalidRows = $receiptRows->map(fn ($row) => [
+                                    'payment_id' => (int) $row->id, 'account_transfer_id' => null,
+                                    'invoice_id' => null, 'amount_minor' => \App\Support\FinancialAmount::parse($row->amount)->minor,
+                                ])->all();
+                                $available = array_sum(array_column($invalidRows, 'amount_minor'));
+                                $invalidAllocation = json_encode([(int) $copy['subscriber_id'], $available, 0, $available, $invalidRows], JSON_THROW_ON_ERROR);
+                                $allocationStmt = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?,?,?,?)');
+                                try {
+                                    $allocationStmt->execute([$copy['subscriber_id'], $context['period_id'], $invalidAllocation,
+                                        $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
+                                    $this->fail('Conserved but misordered receipt allocation accepted.');
+                                } catch (\PDOException $error) {
+                                    $this->assertSame(1644, (int) $error->errorInfo[1]);
+                                    $this->assertSame('Allocation deterministic order mismatch', $error->errorInfo[2]);
+                                } finally {
+                                    $allocationStmt->closeCursor();
+                                }
+                                $this->assertEquals($beforeInvalidAllocation, $allocationState());
                             } else {
                                 DB::table($table)->insert($copy);
                             }
