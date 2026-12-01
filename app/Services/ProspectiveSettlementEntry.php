@@ -54,11 +54,12 @@ final class ProspectiveSettlementEntry
             $statement = (int) $data['statement_id'];
             $line = (int) $data['line_id'];
             if (! $this->enabled('noncash_settlements')) {
+                if (isset($data['authorization'])) throw new DomainException('settlement_independent_runtime_required');
                 return app(PaymentService::class)->clearNonCashClaim($actor, $id, $statement, $line, $data['reference'], $data['evidence']);
             }
             $source = $this->source('noncash_collection_claims', $id);
             $result = app(GatedCollectionWriter::class)->clearClaim($actor, $id, $statement, $line,
-                $this->bankDate($statement, $line), $data['reference'], $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable());
+                $this->bankDate($statement, $line), $data['reference'], $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable(), $data['authorization'] ?? null);
             unset($result['transaction_id'], $result['registry_created']);
             return $result;
         });
@@ -71,13 +72,14 @@ final class ProspectiveSettlementEntry
             $statement = (int) $data['statement_id'];
             $line = (int) $data['line_id'];
             if (! $this->enabled('noncash_settlements')) {
+                if (isset($data['authorization'])) throw new DomainException('settlement_independent_runtime_required');
                 return app(PaymentService::class)->clearLateNonCash($actor, $id, $statement, $line,
                     $data['evidence_reference'], $data['bank_clearance_reference'], $data['evidence']);
             }
             $source = $this->source('late_receipt_reviews', $id);
             $result = app(GatedCollectionWriter::class)->clearLateBank($actor, $id, $statement, $line,
                 $this->bankDate($statement, $line), $data['evidence_reference'], $data['bank_clearance_reference'],
-                $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable());
+                $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable(), $data['authorization'] ?? null);
             unset($result['transaction_id'], $result['registry_created']);
             return $result;
         });
@@ -89,12 +91,13 @@ final class ProspectiveSettlementEntry
         return $this->conflict(function () use ($actor, $id, $data): array {
             $account = (int) $data['treasury_account_id'];
             if (! $this->enabled('late_cash_settlements')) {
+                if (isset($data['authorization'])) throw new DomainException('settlement_independent_runtime_required');
                 return app(LateReceiptReviewService::class)->receiveCash($id, $actor, $account,
                     $data['received_on'], $data['evidence_reference'], $data['evidence']);
             }
             $source = $this->source('late_receipt_reviews', $id);
             $result = app(GatedCollectionWriter::class)->receiveLateCash($actor, $id, $account,
-                $data['received_on'], $data['evidence_reference'], $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable());
+                $data['received_on'], $data['evidence_reference'], $data['evidence'], $source->sync_uuid, now()->toDateTimeImmutable(), $data['authorization'] ?? null);
             unset($result['transaction_id'], $result['registry_created']);
             return $result;
         });
