@@ -3829,8 +3829,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $this->assertStringContainsString('Financial settlement registry incomplete', $error->getMessage());
                         }
                         $this->assertSame($before, $snapshot());
-                        // A raw SQL caller cannot bypass the independent issuer
-                        // even if the PHP feature flag is disabled.
+                        // The treasury component is internal-only; runtime has no EXECUTE grant.
                         config(['financial_candidate.signed_collection_settlements' => false]);
                         $raw = [$kind === 'late_cash' ? 'cash' : 'bank', $document['period_id'], $id,
                             $lineId ?? $destination, $reviewer->id, $bankReference ?? $reference, $evidence,
@@ -3842,8 +3841,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             });
                             $this->fail('Raw unsigned treasury settlement succeeded.');
                         } catch (\PDOException $error) {
-                            $this->assertSame(1644, (int) $error->errorInfo[1]);
-                            $this->assertStringContainsString('Settlement independent permit required', $error->getMessage());
+                            $this->assertSame(1370, (int) $error->errorInfo[1]);
                         }
                         $this->assertSame($before, $snapshot());
                         foreach ([null, array_replace($authorization, ['permit' => str_repeat('0', 64)])] as $invalid) {
