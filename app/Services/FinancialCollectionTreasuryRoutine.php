@@ -304,15 +304,19 @@ final class FinancialCollectionTreasuryRoutine
     }
 
     public function append(string $kind, int $subject, int $destination, int $actor,
-        string $reference, string $evidence, string $date): array
+        string $reference, string $evidence, string $date, ?array $authorization = null): array
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
         if ($context['effective_on'] !== $date) throw new \DomainException('collection_treasury_date_mismatch');
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?)');
+        if (config('financial_candidate.signed_collection_settlements') === true && $authorization === null) {
+            throw new \DomainException('settlement_independent_permit_required');
+        }
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
         try {
             $statement->execute([$kind, $context['period_id'], $subject, $destination, $actor,
-                $reference, $evidence, $date, now()->format('Y-m-d H:i:s')]);
+                $reference, $evidence, $date, now()->format('Y-m-d H:i:s'),
+                $authorization['permit'] ?? null, $authorization['payload'] ?? null]);
             $row = $statement->fetch(\PDO::FETCH_ASSOC);
         } finally {
             $statement->closeCursor();
