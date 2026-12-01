@@ -1467,6 +1467,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 return $paymentService->allocationPlanLocked($subscriber);
             });
             $this->assertSame(4, $plan['available']);
+            // The shared nonmonetary entrypoint cannot approve/prove a
+            // receipt; the monetary decision helper has no runtime grant.
+            foreach (['approve', 'prove'] as $action) {
+                foreach (['financial_record_collection_evidence' => 1644, 'financial_apply_collection_evidence' => 1370] as $routine => $code) {
+                    try {
+                        DB::transaction(function () use ($routine, $action, $periodId): void {
+                            $stmt = DB::connection()->getPdo()->prepare('CALL '.$routine.'('.implode(',', array_fill(0, 24, '?')).')');
+                            try {
+                                $stmt->execute(array_replace(array_fill(0, 24, null), [
+                                    0 => $periodId, 1 => '2026-11-25', 2 => 'late', 3 => $action,
+                                ]));
+                            } finally {
+                                $stmt->closeCursor();
+                            }
+                        });
+                        $this->fail('Runtime independently invoked monetary collection decision.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame($code, (int) $error->errorInfo[1]);
+                        if ($code === 1644) $this->assertSame('Collection approval requires atomic receipt', $error->errorInfo[2]);
+                    }
+                }
+            }
             try {
                 DB::statement('CALL financial_derive_receipt_allocation(?, @allocation_probe)', [$subscriber->id]);
                 $this->fail('Runtime gained direct EXECUTE on the internal receipt planner.');
