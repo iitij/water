@@ -75,12 +75,15 @@ final class GatedInvoiceTransferWriter
             $before = $balance->accountBalanceMinor($subscriber);
             $this->need($this->invoiceIdentity === null && DB::transactionLevel() > 0, 'gated_invoice_mutation_scope');
             $payload = null;
-            if ($permit !== null) {
+            if (FinancialWriteGate::hasBoundWriter()) {
+                $this->need($permit !== null,'invoice_issue_independent_permit_required');
                 $this->need(FinancialWriteGate::hasBoundWriter() && preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,
                     'invoice_issue_independent_permit_invalid');
                 $document=app(InvoiceIssuePermitIssuer::class)->locked($actor,$subscriberId,$meterId,$uuid,$notes,
                     $selectedReadingIds,$autoReadingId);
                 $payload=InvoiceIssuePermitIssuer::payload($document);
+            } elseif ($permit !== null) {
+                throw new DomainException('invoice_issue_independent_permit_invalid');
             }
             $this->invoiceIdentity = ['issue', $subscriberId, $meterId];
             $this->issueAuthority = ['actor'=>(int) $actor->id,'uuid'=>$uuid,'selected'=>$selectedReadingIds,
