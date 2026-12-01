@@ -3539,8 +3539,79 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('treasury_postings', $beforeBankPostings);
                 $this->assertSame($beforeBankCredit, $ledger->accountBalanceMinor($autoSubscriber));
                 $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $claim['sync_uuid']]);
-                $cleared = $this->postJson($clearPath, $clear, $reviewHeaders)->assertOk()
-                    ->assertJsonPath('claim.status', 'cleared')->json();
+                // Exercise the new permit transport internally with two real PDO identities.
+                $signedSettlement = function (string $kind, int $id, int $destination, ?int $lineId, string $day,
+                    string $reference, ?string $bankReference, string $evidence, string $uuid)
+                    use ($db, $use, $verifierSettings, $receiver): array {
+                    $pair = sodium_crypto_sign_keypair();
+                    $issuer = 'qa-collection-settlement';
+                    $settings = array_replace($verifierSettings, [
+                        'database.financial_http_write_worker' => false,
+                        'database.financial_close_worker' => false,
+                        'database.financial_review_worker' => false,
+                        'database.financial_bank_import_worker' => false,
+                        'database.financial_front_read_worker' => false,
+                        'financial_candidate.signed_collection_settlements' => true,
+                        'financial_candidate.settlement_source_public_keys' => [
+                            $issuer => base64_encode(sodium_crypto_sign_publickey($pair)),
+                        ],
+                    ]);
+                    $prior = [];
+                    foreach ($settings as $key => $value) $prior[$key] = config($key);
+                    config($settings);
+                    try {
+                        $db->setDefaultConnection('full_refund_verifier');
+                        app('auth')->forgetGuards();
+                        $reviewer = \App\Models\User::findOrFail($receiver->id);
+                        $this->actingAs($reviewer, 'sanctum');
+                        $connection = app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                        $document = DB::transaction(fn () => app(\App\Services\CollectionSettlementDocument::class)
+                            ->locked($reviewer, $kind, $id, $destination, $lineId, $day, $reference, $bankReference, $evidence, $connection));
+                        $signature = base64_encode(sodium_crypto_sign_detached(
+                            \App\Services\CollectionSettlementSignature::statement($document, $issuer), sodium_crypto_sign_secretkey($pair)));
+                        $permit = app(\App\Services\CollectionSettlementPermitIssuer::class)->prepare($reviewer, $kind, $id,
+                            $destination, $lineId, $day, $reference, $bankReference, $evidence, $issuer, $signature);
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        $reviewer = \App\Models\User::findOrFail($receiver->id);
+                        $writer = app(\App\Services\GatedCollectionWriter::class);
+                        $now = now()->toDateTimeImmutable();
+                        $execute = fn (?array $authorization) => match ($kind) {
+                            'claim' => $writer->clearClaim($reviewer, $id, $destination, $lineId, $day, $reference, $evidence, $uuid, $now, $authorization),
+                            'late_bank' => $writer->clearLateBank($reviewer, $id, $destination, $lineId, $day, $reference, $bankReference, $evidence, $uuid, $now, $authorization),
+                            'late_cash' => $writer->receiveLateCash($reviewer, $id, $destination, $day, $reference, $evidence, $uuid, $now, $authorization),
+                        };
+                        $authorization = ['permit' => $permit, 'issuer' => $issuer, 'signature' => $signature];
+                        $tables = ['payments', 'transactions', 'treasury_postings', 'financial_posting_operations', 'financial_posting_events'];
+                        $snapshot = fn () => array_map(fn ($table) => DB::table($table)->count(), $tables);
+                        $before = $snapshot();
+                        foreach ([null, array_replace($authorization, ['permit' => str_repeat('0', 64)])] as $invalid) {
+                            try {
+                                $execute($invalid);
+                                $this->fail('Unsigned or forged settlement succeeded.');
+                            } catch (\DomainException|\Illuminate\Database\QueryException|\PDOException $error) {
+                                $this->assertTrue(str_contains($error->getMessage(), 'settlement_independent_permit_required')
+                                    || str_contains($error->getMessage(), 'Financial permit missing, expired, used or mismatched'), $error->getMessage());
+                            }
+                            $this->assertSame($before, $snapshot());
+                            $this->assertDatabaseHas('financial_operation_permits', ['ticket_hash' => hash('sha256', $permit), 'consumed_at' => null]);
+                        }
+                        $result = $execute($authorization);
+                        $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $permit))->sole()->consumed_at);
+                        $this->assertTrue($result['registry_created']);
+                        $after = $snapshot();
+                        $this->assertFalse($execute($authorization)['registry_created']);
+                        $this->assertSame($after, $snapshot());
+                        return $result;
+                    } finally {
+                        $use('runtime');
+                        $db->purge('full_refund_verifier');
+                        config($prior);
+                        app('auth')->forgetGuards();
+                    }
+                };
+                $cleared = $signedSettlement('claim', (int) $claimId, (int) $clear['statement_id'], (int) $clear['line_id'],
+                    '2027-01-31', $clear['reference'], null, $clear['evidence'], $claim['sync_uuid']);
                 $this->postJson($clearPath, $clear, $reviewHeaders)->assertOk()
                     ->assertJsonPath('payment_id', $cleared['payment_id']);
                 $this->assertDatabaseHas('payments', ['id' => $cleared['payment_id'], 'sync_uuid' => $claim['sync_uuid'],
@@ -3612,8 +3683,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame($lateBefore, $ledger->accountBalanceMinor($autoSubscriber));
                 $this->assertDatabaseCount('transactions', $lateLedgerBefore);
                 $this->assertDatabaseCount('treasury_postings', $latePostingBefore);
-                $lateResult = $this->postJson($latePath, $lateClear, $reviewHeaders)->assertOk()
-                    ->assertJsonPath('review.status', 'approved')->assertJsonPath('review.settlement_method', 'separate_handover')->json();
+                $lateResult = $signedSettlement('late_cash', (int) $lateId, (int) $lateClear['treasury_account_id'], null,
+                    $lateClear['received_on'], $lateClear['evidence_reference'], null, $lateClear['evidence'], $late['sync_uuid']);
                 $this->postJson($latePath, $lateClear, $reviewHeaders)->assertOk()
                     ->assertJsonPath('receipt.id', $lateResult['receipt']['id'])->assertJsonPath('posting.id', $lateResult['posting']['id']);
                 $atomicCash = \App\Models\AuditEvent::query()->where('event', 'treasury.late_cash_received')
@@ -3664,8 +3735,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertDatabaseCount('treasury_postings', $lateBankPostings);
                 $this->assertSame($lateBankBefore, $ledger->accountBalanceMinor($autoSubscriber));
                 $lateBankDocumentBefore = (array) DB::table('late_receipt_reviews')->where('id', $lateBankId)->sole();
-                $lateBankResult = $this->postJson($lateBankPath, $bankClear, $reviewHeaders)->assertOk()
-                    ->assertJsonPath('review.status', 'approved')->assertJsonPath('review.settlement_method', 'verified_non_cash')->json();
+                $lateBankResult = $signedSettlement('late_bank', (int) $lateBankId, (int) $bankClear['statement_id'], (int) $bankClear['line_id'],
+                    '2027-01-31', $bankClear['evidence_reference'], $bankClear['bank_clearance_reference'], $bankClear['evidence'], $lateBank['sync_uuid']);
                 $this->postJson($lateBankPath, $bankClear, $reviewHeaders)->assertOk()
                     ->assertJsonPath('review.payment_id', $lateBankResult['review']['payment_id'])
                     ->assertJsonPath('bank.collection.id', $lateBankResult['bank']['collection']['id']);
