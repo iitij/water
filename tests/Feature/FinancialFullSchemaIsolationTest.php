@@ -2283,7 +2283,53 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'evidence' => 'Synthetic independently verified counted receipt evidence'];
             $treasuryHttp($decisionPath, $decisionPayload, $surplusToken)->assertForbidden();
             $this->assertDatabaseCount('payments', 1);
-            $approvedCountedResponse = $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken);
+            $treasuryHttp($decisionPath, $decisionPayload, $treasuryReceiverToken)->assertStatus(409);
+            $this->assertDatabaseCount('payments', 1);
+            $countedKeys = sodium_crypto_sign_keypair();
+            $countedIssuer = 'qa-counted-cash';
+            $priorCountedKeys = config('financial_candidate.settlement_source_public_keys');
+            config(['financial_candidate.settlement_source_public_keys' => [
+                $countedIssuer => base64_encode(sodium_crypto_sign_publickey($countedKeys)),
+            ]]);
+            $countedSettings = array_replace($verifierSettings, [
+                'database.financial_http_write_worker' => false,
+                'database.financial_close_worker' => false,
+                'database.financial_review_worker' => false,
+                'database.financial_bank_import_worker' => false,
+                'database.financial_front_read_worker' => false,
+            ]);
+            $priorCountedSettings = [];
+            foreach ($countedSettings as $key => $value) $priorCountedSettings[$key] = config($key);
+            try {
+                $db->setDefaultConnection('full_refund_verifier');
+                config($countedSettings);
+                app('auth')->forgetGuards();
+                $verifier = \App\Models\User::findOrFail($receiver->id);
+                $this->actingAs($verifier, 'sanctum');
+                $connection = app(\App\Services\RefundSourcePermitIssuer::class)->enter();
+                $document = DB::transaction(fn () => app(\App\Services\CollectionSettlementDocument::class)->locked(
+                    $verifier, 'already_counted', (int) $submitted['id'], (int) $surplusSession->id, null,
+                    $date, $decisionPayload['evidence_reference'], null, $decisionPayload['evidence'], $connection));
+                $signature = base64_encode(sodium_crypto_sign_detached(
+                    \App\Services\CollectionSettlementSignature::statement($document, $countedIssuer),
+                    sodium_crypto_sign_secretkey($countedKeys)));
+                $countedPermit = app(\App\Services\CollectionSettlementPermitIssuer::class)->prepare(
+                    $verifier, 'already_counted', (int) $submitted['id'], (int) $surplusSession->id, null,
+                    $date, $decisionPayload['evidence_reference'], null, $decisionPayload['evidence'], $countedIssuer, $signature);
+            } finally {
+                config($priorCountedSettings);
+                $use('runtime');
+                $db->purge('full_refund_verifier');
+                app('auth')->forgetGuards();
+            }
+            try {
+                $approvedCountedResponse = $treasuryHttp($decisionPath, $decisionPayload + ['authorization' => [
+                    'permit' => $countedPermit, 'issuer' => $countedIssuer, 'signature' => $signature,
+                ]], $treasuryReceiverToken);
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $countedPermit))->sole()->consumed_at);
+            } finally {
+                config(['financial_candidate.settlement_source_public_keys' => $priorCountedKeys]);
+            }
             $this->assertSame(200, $approvedCountedResponse->getStatusCode(),
                 (string) $approvedCountedResponse->json('message'));
             $approvedCountedResponse->assertJsonPath('review.status', 'approved');
