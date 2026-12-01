@@ -264,6 +264,13 @@ final class FinancialReceiptDocumentRoutine
                 $payment->reference_number, $payment->notes, $payment->reason, $payment->sync_uuid,
                 now()->utc()->format('Y-m-d H:i:s'), $authorization['permit'] ?? null, $authorization['payload'] ?? null]);
             $id = (int) $statement->fetchColumn();
+        } catch (\PDOException $error) {
+            if ($mode === 'cash' && (int) ($error->errorInfo[1] ?? 0) === 1644
+                && in_array($error->errorInfo[2] ?? '', ['Cash receipt independent permit mismatch',
+                    'Cash receipt permit binding failed', 'Financial permit missing, expired, used or mismatched'], true)) {
+                throw new \DomainException('cash_receipt_independent_permit_rejected', 0, $error);
+            }
+            throw $error;
         } finally {
             $statement->closeCursor();
         }
