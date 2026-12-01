@@ -290,6 +290,30 @@ final class FinancialCollectionEvidenceRoutine
                                 AND payment_date >= v_source_day FOR UPDATE) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection approval receipt invalid';
                             END IF;
+                            -- Approval must match the authorization bound by receipt issuance,
+                            -- including the independent actor and the exact evidence.
+                            IF NOT EXISTS (SELECT 1 FROM financial_operation_permits t
+                                JOIN financial_scopes s ON s.scope_key='water'
+                                JOIN financial_periods p ON p.id=t.period_id AND p.scope_key=s.scope_key
+                                WHERE t.operation_type='collection_settlement' AND t.settlement_receipt_id=p_payment
+                                AND t.actor_id=p_actor AND t.period_id=p_period
+                                AND t.fence_epoch=s.fence_epoch AND t.period_version=p.version
+                                AND BINARY t.settlement_evidence_hash=BINARY SHA2(p_evidence,256)
+                                AND ((p_family='claim' AND t.settlement_kind='claim' AND t.consumed_at IS NULL)
+                                    OR (p_family='late' AND p_settlement='verified_non_cash'
+                                        AND t.settlement_kind='late_bank' AND t.consumed_at IS NULL
+                                        AND BINARY t.settlement_reference=BINARY p_evidence_reference
+                                        AND BINARY t.settlement_bank_reference=BINARY p_bank_reference)
+                                    OR (p_family='late' AND p_settlement='separate_handover'
+                                        AND t.settlement_kind='late_cash' AND t.consumed_at IS NULL
+                                        AND BINARY t.settlement_reference=BINARY p_evidence_reference)
+                                    OR (p_family='late' AND p_settlement='already_counted'
+                                        AND t.settlement_kind='already_counted' AND t.consumed_at IS NOT NULL
+                                        AND BINARY t.settlement_reference=BINARY p_evidence_reference))
+                                AND (t.expires_at>=UTC_TIMESTAMP(6) OR (t.settlement_kind='already_counted'
+                                    AND t.consumed_at<=t.expires_at)) FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Collection approval independent permit mismatch';
+                            END IF;
                             IF BINARY p_family = BINARY 'claim' THEN
                                 IF p_settlement IS NOT NULL OR p_evidence_reference IS NOT NULL OR p_bank_reference IS NOT NULL
                                     OR NOT EXISTS (SELECT 1 FROM payments WHERE id=p_payment AND payment_date=p_day
