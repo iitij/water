@@ -2512,7 +2512,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app('auth')->forgetGuards();
                     $this->postJson('/api/payments',[],[$header=>$proof])->assertForbidden();
                     app('auth')->forgetGuards();
-                    $result=$this->postJson($path,$body,[$header=>$proof])->assertStatus($expectedStatus)->json();
+                    // For synthetic birth fixtures only, preserve the exception chain
+                    // in CI rather than hiding the precise cause behind HTTP 409.
+                    if ($birth) $this->withoutExceptionHandling();
+                    try {
+                        $result=$this->postJson($path,$body,[$header=>$proof])->assertStatus($expectedStatus)->json();
+                    } finally {
+                        if ($birth) $this->withExceptionHandling();
+                    }
                     $this->assertSame(1,$calls);
                     $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$ticket))->sole()->consumed_at);
                     app('auth')->forgetGuards();
@@ -4087,6 +4094,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertStatus(409);
                 $this->assertDatabaseMissing('meters',['subscriber_id'=>$autoSubscriber->id]);
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$meterReply['permit']),'consumed_at'=>null]);
+                // Isolate the real SQL procedure from the signed HTTP transport.
+                // A valid independent permit must succeed, and rolling back the
+                // probe must remove both the meter and its consumed UUID receipt.
+                DB::beginTransaction();
+                try {
+                    $meterDoc=app(\App\Services\MeterBirthPermitIssuer::class)->locked($actor,$meterInput);
+                    $meterBytes=\App\Services\CashRefundPermitIssuer::payload($meterDoc);
+                    $probe=DB::connection()->getPdo()->prepare('CALL financial_create_meter(?,?,?,?,?,?,?,?,?,?)');
+                    try {
+                        $probe->execute([(int)$actor->id,$meterInput['subscriber_id'],$meterInput['unique_code'],
+                            $meterInput['path_number'],$meterInput['initial_reading'],$meterInput['installed_at'],
+                            $meterInput['status'],now()->utc()->format('Y-m-d H:i:s'),$meterReply['permit'],$meterBytes]);
+                        $probeId=(int)$probe->fetchColumn();
+                    } finally {
+                        $probe->closeCursor();
+                    }
+                    $this->assertGreaterThan(0,$probeId);
+                    $this->assertDatabaseHas('meters',['id'=>$probeId,'subscriber_id'=>$autoSubscriber->id,'balance'=>'0.00']);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$meterReply['permit']))->sole()->consumed_at);
+                } finally {
+                    DB::rollBack();
+                }
+                $this->assertDatabaseMissing('meters',['subscriber_id'=>$autoSubscriber->id]);
+                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$meterReply['permit']),
+                    'consumed_at'=>null,'meter_birth_uuid'=>null]);
                 $meterResult=$adminAction($actor,'meter_birth',(int)$autoSubscriber->id,
                     \Illuminate\Support\Arr::except($meterInput,['subscriber_id']));
                 $meterId=$meterResult['meter']['id'];
