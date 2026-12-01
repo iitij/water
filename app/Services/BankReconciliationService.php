@@ -788,6 +788,12 @@ final class BankReconciliationService
                 }
                 $posting = DB::table('treasury_postings')->where('treasury_bank_collection_id', $existing->id)->first();
                 abort_unless($posting && $this->checkCollectionPosting($posting), 409, 'إثبات التحصيل السابق غير متطابق.');
+                if ($gatedWriter !== null && FinancialWriteGate::hasBoundWriter()
+                    && $gatedWriter->treasuryAuthorization() !== null) {
+                    $match = DB::table('bank_statement_matches')->where('bank_statement_line_id', $lineId)
+                        ->where('treasury_posting_id', $posting->id)->lockForUpdate()->sole();
+                    FinancialWriteGate::recordBankEvidenceWrite('match', (int) $match->id);
+                }
                 return ['collection' => (array) $existing, 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];
             }
             abort_if(DB::table('treasury_bank_collections')->where('bank_statement_line_id', $lineId)->exists()
@@ -805,9 +811,7 @@ final class BankReconciliationService
                 ->whereNotIn('id', DB::table('bank_statement_matches')->select('treasury_posting_id'))->exists(),
                 409, 'يوجد إيداع غير مطابق بالقيمة نفسها؛ يلزم مراجعة احتمال الازدواجية.');
             if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-                [$collectionId, $postingId, $matchId] = app(FinancialCollectionTreasuryRoutine::class)
-                    ->append('bank', $paymentId, $lineId, (int) $actor->id, $reference, $evidence, $line->booked_on,
-                        $gatedWriter?->treasuryAuthorization());
+                throw new \DomainException('atomic_bank_collection_missing');
             } else {
                 $collectionId = DB::table('treasury_bank_collections')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
                 $postingId = DB::table('treasury_postings')->insertGetId([
