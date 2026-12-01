@@ -5822,6 +5822,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                     ->assertJsonPath('operation','collection_settlement_preview')
                                     ->assertJsonPath('operation_uuid',$uuid)->assertJsonMissingPath('permit')->json();
                                 $this->assertSame($statement,$preview['statement']);
+                                $args = $intent['body']['financial_request']['arguments'];
+                                \App\Services\FinancialAdminBridge::verifySettlementPreview($preview, $args, (int) $reviewer->id);
+                                $otherDocument = $document;
+                                $otherDocument['line_id']++;
+                                $otherStatement = \App\Services\CollectionSettlementSignature::statement($otherDocument, $issuer);
+                                try {
+                                    \App\Services\FinancialAdminBridge::verifySettlementPreview(array_replace($preview, [
+                                        'statement' => $otherStatement, 'statement_sha256' => hash('sha256', $otherStatement),
+                                    ]), $args, (int) $reviewer->id);
+                                    $this->fail('A statement for a different bank line was accepted for export.');
+                                } catch (\DomainException $error) {
+                                    $this->assertSame('admin_collection_preview_rejected', $error->getMessage());
+                                }
                                 $this->assertSame(hash('sha256',$statement),$preview['statement_sha256']);
                                 $this->assertSame(hash('sha256',sodium_crypto_sign_publickey($pair)),$preview['issuer_key_fingerprint']);
                                 $this->assertEquals($beforePreview,$previewSnapshot());
