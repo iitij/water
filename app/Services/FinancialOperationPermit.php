@@ -77,7 +77,16 @@ final class FinancialOperationPermit
             END IF;
             IF NOT EXISTS (SELECT 1 FROM model_has_roles m JOIN roles r ON r.id = m.role_id
                 WHERE m.model_id = p_actor AND BINARY m.model_type = BINARY CONVERT(UNHEX('".strtoupper(bin2hex(\App\Models\User::class))."') USING utf8mb4)
-                AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE) THEN
+                AND BINARY r.name = BINARY 'super_admin' AND BINARY r.guard_name = BINARY 'web' FOR UPDATE)
+                AND NOT (BINARY p_operation = BINARY 'cash_receipt'
+                    AND (EXISTS (SELECT 1 FROM model_has_roles m JOIN role_has_permissions rp ON rp.role_id=m.role_id
+                        JOIN permissions q ON q.id=rp.permission_id WHERE m.model_id=p_actor
+                        AND BINARY m.model_type=BINARY CONVERT(UNHEX('".strtoupper(bin2hex(\App\Models\User::class))."') USING utf8mb4)
+                        AND BINARY q.name=BINARY 'Create:Payment' AND BINARY q.guard_name=BINARY 'web' FOR UPDATE)
+                    OR EXISTS (SELECT 1 FROM model_has_permissions m JOIN permissions q ON q.id=m.permission_id
+                        WHERE m.model_id=p_actor
+                        AND BINARY m.model_type=BINARY CONVERT(UNHEX('".strtoupper(bin2hex(\App\Models\User::class))."') USING utf8mb4)
+                        AND BINARY q.name=BINARY 'Create:Payment' AND BINARY q.guard_name=BINARY 'web' FOR UPDATE))) THEN
                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial permit actor unauthorized';
             END IF;";
         // Both calls must be made inside an explicit transaction. In
@@ -87,7 +96,7 @@ final class FinancialOperationPermit
             ROLLBACK TO SAVEPOINT water_operation_permit;
             RELEASE SAVEPOINT water_operation_permit;";
         $bankKinds = "BINARY p_operation IN (BINARY 'bank_statement_import', BINARY 'bank_statement_match', BINARY 'bank_fee_record')";
-        $sourceKind = "BINARY p_operation IN (BINARY 'refund_source_attestation', BINARY 'refund_batch_approval', BINARY 'held_release_activation', BINARY 'collection_settlement')";
+        $sourceKind = "BINARY p_operation IN (BINARY 'refund_source_attestation', BINARY 'refund_batch_approval', BINARY 'held_release_activation', BINARY 'collection_settlement', BINARY 'cash_receipt')";
         $sourceCommon = str_replace($bankKinds, $sourceKind, $common);
         $consumeCommon = str_replace($bankKinds, "({$bankKinds} OR {$sourceKind})", $common);
         DB::unprepared('CREATE PROCEDURE '.self::ISSUE_REFUND_SOURCE.$parameters." MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
