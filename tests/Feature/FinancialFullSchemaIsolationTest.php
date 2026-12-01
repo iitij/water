@@ -3428,9 +3428,49 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $document = DB::transaction(fn () => app(\App\Services\CollectionSettlementDocument::class)->locked(
                     $verifier, 'already_counted', (int) $submitted['id'], (int) $surplusSession->id, null,
                     $date, $decisionPayload['evidence_reference'], null, $decisionPayload['evidence'], $connection));
-                $signature = base64_encode(sodium_crypto_sign_detached(
-                    \App\Services\CollectionSettlementSignature::statement($document, $countedIssuer),
-                    sodium_crypto_sign_secretkey($countedKeys)));
+                $statement=\App\Services\CollectionSettlementSignature::statement($document,$countedIssuer);
+                $delegation=sodium_crypto_sign_keypair();
+                $previewSettings=['database.financial_admin_bridge_worker'=>true,
+                    'database.financial_refund_verifier_worker'=>false,
+                    'financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($delegation)),
+                    'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($delegation)),
+                    'financial_candidate.admin_action_audience'=>'qa-counted-settlement-preview'];
+                $previewPrior=[];
+                foreach ($previewSettings as $key=>$value) $previewPrior[$key]=config($key);
+                $previewTables=['financial_operation_permits','payments','transactions','treasury_postings',
+                    'financial_posting_operations','financial_posting_events','late_receipt_reviews','cash_sessions','audit_events'];
+                $previewSnapshot=fn()=>array_map(fn($table)=>DB::table($table)->get()->all(),$previewTables);
+                $beforePreview=$previewSnapshot();
+                try {
+                    config($previewSettings);
+                    $use('reader');
+                    $intent=\App\Services\FinancialAdminActionProof::intent('collection_counted_preview',(int)$submitted['id'],[
+                        'evidence_reference'=>$decisionPayload['evidence_reference'],'evidence'=>$decisionPayload['evidence'],
+                        'authorization'=>['issuer'=>$countedIssuer]]);
+                    $proof=\App\Services\FinancialAdminActionProof::sign($verifier,$intent);
+                    config(['database.financial_admin_bridge_worker'=>false,'database.financial_refund_verifier_worker'=>true,
+                        'financial_candidate.admin_action_secret_key'=>null]);
+                    $db->setDefaultConnection('full_refund_verifier');
+                    app('auth')->forgetGuards();
+                    $header=[\App\Services\FinancialAdminActionProof::HEADER=>$proof];
+                    $changed=$intent['body'];
+                    $changed['financial_request']['arguments']['kind']='late_cash';
+                    $this->postJson('/'.$intent['path'],$changed,$header)->assertForbidden();
+                    $preview=$this->postJson('/'.$intent['path'],$intent['body'],$header)->assertOk()
+                        ->assertJsonPath('operation','collection_settlement_preview')
+                        ->assertJsonPath('operation_uuid',$lateUuid)->assertJsonMissingPath('permit')->json();
+                    $this->assertSame($statement,$preview['statement']);
+                    \App\Services\FinancialAdminBridge::verifySettlementPreview($preview,
+                        $intent['body']['financial_request']['arguments'],(int)$verifier->id);
+                    $this->assertEquals($beforePreview,$previewSnapshot());
+                    $statement=$preview['statement'];
+                } finally {
+                    config($previewPrior);
+                    $db->setDefaultConnection('full_refund_verifier');
+                    app('auth')->forgetGuards();
+                    $this->actingAs($verifier,'sanctum');
+                }
+                $signature = base64_encode(sodium_crypto_sign_detached($statement,sodium_crypto_sign_secretkey($countedKeys)));
                 $countedArgs=['kind'=>'already_counted','id'=>(int)$submitted['id'],'destination'=>(int)$surplusSession->id,
                     'line_id'=>null,'day'=>$date,'reference'=>$decisionPayload['evidence_reference'],'bank_reference'=>null,
                     'evidence'=>$decisionPayload['evidence'],'issuer'=>$countedIssuer,'signature'=>$signature,'uuid'=>$lateUuid];

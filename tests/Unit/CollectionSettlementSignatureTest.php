@@ -57,6 +57,25 @@ final class CollectionSettlementSignatureTest extends TestCase
         $verifier->verifyCurrent($document, $issuer, $signature);
     }
 
+    public function test_deployment_public_key_configuration_rejects_private_keys_and_malformed_maps(): void
+    {
+        $pair=sodium_crypto_sign_keypair();
+        $public=base64_encode(sodium_crypto_sign_publickey($pair));
+        $this->assertSame([],CollectionSettlementSignature::configuredPublicKeys('{}'));
+        $this->assertSame(['independent-issuer'=>$public],CollectionSettlementSignature::configuredPublicKeys(
+            json_encode(['independent-issuer'=>$public],JSON_THROW_ON_ERROR)));
+        foreach (['[]','null','bad json','{"issuer":123}',json_encode(['BAD'=>$public]),
+            json_encode(['issuer'=>base64_encode(sodium_crypto_sign_secretkey($pair))]),
+            json_encode(['issuer'=>rtrim($public,'=')]),false] as $invalid) {
+            try {
+                CollectionSettlementSignature::configuredPublicKeys($invalid);
+                $this->fail('Invalid settlement deployment key configuration accepted.');
+            } catch (DomainException $error) {
+                $this->assertSame('settlement_key_configuration',$error->getMessage());
+            }
+        }
+    }
+
     public function test_malformed_documents_rejected_before_verification(): void
     {
         $document = $this->document();

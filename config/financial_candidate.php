@@ -7,7 +7,8 @@ return [
     // Empty by default. Reviewed deployment must provision external Ed25519 public keys only.
     'refund_source_public_keys' => [],
     // Separate current trust roots for collection settlement evidence; no refund key fallback.
-    'settlement_source_public_keys' => [],
+    'settlement_source_public_keys' => \App\Services\CollectionSettlementSignature::configuredPublicKeys(
+        env('WATER_SETTLEMENT_SOURCE_PUBLIC_KEYS_JSON', '{}')),
     // Enable only with a provisioned isolated issuer and signed settlement transport.
     'signed_collection_settlements' => false,
     // Pilot until every ordinary cash entry and atomic execution boundary is migrated.

@@ -13,6 +13,26 @@ use DomainException;
  */
 final class CollectionSettlementSignature
 {
+    /** Deployment input only. Fail closed on malformed or private key material. */
+    public static function configuredPublicKeys(mixed $json): array
+    {
+        if (!is_string($json) || strlen($json)>32768) throw new DomainException('settlement_key_configuration');
+        try {
+            $decoded=json_decode($json,false,8,JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw new DomainException('settlement_key_configuration');
+        }
+        if (!$decoded instanceof \stdClass) throw new DomainException('settlement_key_configuration');
+        $keys=(array)$decoded;
+        foreach ($keys as $issuer=>$encoded) {
+            $key=is_string($encoded)?base64_decode($encoded,true):false;
+            if (!is_string($issuer) || !preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/',$issuer)
+                || $key===false || strlen($key)!==32 || base64_encode($key)!==$encoded)
+                throw new DomainException('settlement_key_configuration');
+        }
+        return $keys;
+    }
+
     public static function statement(array $document, string $issuer): string
     {
         $fields = ['operation', 'actor_id', 'source_id', 'source_uuid', 'source_hash',
