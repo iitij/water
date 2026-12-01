@@ -45,7 +45,7 @@ final class ProspectiveInvoiceEntry
         }
     }
 
-    public function cancel(User $actor, Invoice $invoice, string $reason, ?string $uuid, string $source): Invoice
+    public function cancel(User $actor, Invoice $invoice, string $reason, ?string $uuid, string $source, ?string $permit=null): Invoice
     {
         if (! $actor->hasRole('super_admin')) Gate::forUser($actor)->authorize('delete', $invoice);
         Validator::make(['reason' => $reason], ['reason' => ['required', 'string', 'min:10', 'max:1000']])->validate();
@@ -53,7 +53,7 @@ final class ProspectiveInvoiceEntry
             if ($this->enabled()) {
                 Validator::make(['operation_uuid' => $uuid], ['operation_uuid' => ['required', 'uuid']])->validate();
                 return app(GatedInvoiceTransferWriter::class)->cancel($actor, (int) $invoice->id,
-                    $reason, strtolower($uuid), now()->toDateTimeImmutable())['invoice'];
+                    $reason, strtolower($uuid), now()->toDateTimeImmutable(),$permit)['invoice'];
             }
             if ($uuid !== null) throw new DomainException('gated_invoice_entry_disabled');
             return app(InvoiceCancellationService::class)->cancel($invoice, $reason, (int) $actor->id, $source);
