@@ -561,3 +561,8 @@ Expose read-only `financial:database-preflight --review` and `--close` using the
 ## Isolated signed review document transport candidate (2026-12-02)
 
 Add a fixed dedicated review endpoint and admin bridge destination, with six explicit carry/recoverable document actions and exact signed body/actor binding. Review process cannot route the ordinary API; other roles cannot reach the review endpoint. Require actual review worker grants, staging/testing, and existing authenticated writer checks. Replace positive transit proposal/approval in existing full-schema scenario with signed transport and reject changed body; retain direct replay and independent-actor assertions. Other review document actions, Filament integration and live target process acceptance still need verification. No close HTTP endpoint, no new grants, no production changes. CI pending.
+
+
+## Read-only financial review administration page candidate (2026-12-02)
+
+Expose the six explicit review actions in a dedicated Filament page admitted by the existing read-only admin bridge. Select recorded sources and immutable proposal ID/hash pairs; display source amount, reference, due date and evidence/proposal fingerprints. Candidate lists are bounded, not certified available balances. No direct review writer calls, no close capability, no grant changes. Add all-six exact-action contract checks to the existing review policy suite. Full signed transport coverage for remaining four operations and live browser/host acceptance are not yet established. CI pending.
