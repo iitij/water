@@ -1466,6 +1466,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 return $paymentService->allocationPlanLocked($subscriber);
             });
             $this->assertSame(4, $plan['available']);
+            try {
+                DB::statement('CALL financial_derive_receipt_allocation(?, @allocation_probe)', [$subscriber->id]);
+                $this->fail('Runtime gained direct EXECUTE on the internal receipt planner.');
+            } catch (\Illuminate\Database\QueryException $error) {
+                $this->assertSame(1370, (int) $error->errorInfo[1]);
+            }
             $this->assertEquals($allocationBefore, $allocationSnapshot());
 
             $this->assertSame(-6, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
