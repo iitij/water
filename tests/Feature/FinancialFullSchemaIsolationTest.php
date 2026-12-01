@@ -2265,13 +2265,20 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $countPayload = ['counted_amount' => '125.25', 'reference' => 'QA-FULL-HELD-COUNT',
                 'evidence' => 'Synthetic independent physical treasury count'];
             $countPath = '/api/treasury/accounts/'.$toId.'/cash-counts';
-            $count = $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()->json();
+            $treasuryHttp($countPath,$countPayload,$issued->plainTextToken)->assertStatus(409);
+            $countPermit=$issueIndependentPermit($actor,fn($principal)=>$counts->prepareCount($principal,(int)$toId,
+                $countPayload['counted_amount'],$countPayload['reference'],$countPayload['evidence']));
+            $treasuryHttp($countPath,array_replace($countPayload,['counted_amount'=>'125.24','observation_permit'=>$countPermit]),
+                $issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$countPermit),'consumed_at'=>null]);
+            $count = $treasuryHttp($countPath, $countPayload+['observation_permit'=>$countPermit], $issued->plainTextToken)->assertOk()->json();
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$countPermit))->sole()->consumed_at);
             $countId = (int) $count['count']['id'];
             $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('count.id', $countId);
             $this->assertSame(500, (int) $count['count']['variance_minor']);
-            // Raw count and review documents inside a gate are still
-            // rejected unless the reviewed service tracked their creation.
+            // Unsigned raw count and review calls are rejected by SQL itself,
+            // before any untracked document can reach the application gate.
             $rawCount = (array) DB::table('treasury_cash_counts')->where('id', $countId)->sole();
             unset($rawCount['id']);
             $rawCount['reference'] = 'QA-UNTRACKED-CASH-COUNT';
@@ -2300,9 +2307,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     app(FinancialWriteGate::class)->withinOpenPeriod('water',
                         $postingNow->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'), $postingNow,
                         fn (array $context) => $rawObservation($context));
-                    $this->fail('Untracked cash observation committed.');
-                } catch (DomainException $error) {
-                    $this->assertSame('financial_gate_cash_observation_mismatch', $error->getMessage());
+                    $this->fail('Unsigned cash observation committed.');
+                } catch (\PDOException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertStringContainsString('Cash observation independent permit required',$error->getMessage());
                 }
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertDatabaseMissing('treasury_cash_counts', ['reference' => $rawCount['reference']]);
@@ -2311,10 +2319,26 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $reviewPath = '/api/treasury/cash-counts/'.$countId.'/review';
             $reviewPayload = ['accept' => true, 'evidence' => 'Synthetic independent review of treasury count'];
             $treasuryHttp($reviewPath, $reviewPayload, $issued->plainTextToken)->assertForbidden();
-            $treasuryHttp($reviewPath, $reviewPayload, $treasuryReceiverToken)->assertOk();
+            $treasuryHttp($reviewPath,$reviewPayload,$treasuryReceiverToken)->assertStatus(409);
+            $reviewPermit=$issueIndependentPermit($receiver,fn($principal)=>$counts->prepareReview($principal,$countId,true,$reviewPayload['evidence']));
+            $treasuryHttp($reviewPath,array_replace($reviewPayload,['accept'=>false,'observation_permit'=>$reviewPermit]),
+                $treasuryReceiverToken)->assertStatus(409);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$reviewPermit),'consumed_at'=>null]);
+            $treasuryHttp($reviewPath, $reviewPayload+['observation_permit'=>$reviewPermit], $treasuryReceiverToken)->assertOk();
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$reviewPermit))->sole()->consumed_at);
             $treasuryHttp($reviewPath, $reviewPayload, $treasuryReceiverToken)->assertOk();
             $treasuryHttp($reviewPath, array_replace($reviewPayload, ['accept' => false]), $treasuryReceiverToken)
                 ->assertStatus(409);
+            $authorizedCount=function(\App\Models\User $principal,int $account,string $amount,string $reference,string $evidence) use ($counts,$issueIndependentPermit): array {
+                $ticket=$issueIndependentPermit($principal,fn($actor)=>$counts->prepareCount($actor,$account,$amount,$reference,$evidence));
+                $this->actingAs($principal,'sanctum');
+                return $counts->record($principal,$account,$amount,$reference,$evidence,$ticket);
+            };
+            $authorizedReview=function(\App\Models\User $principal,int $id,bool $accept,string $evidence) use ($counts,$issueIndependentPermit): array {
+                $ticket=$issueIndependentPermit($principal,fn($actor)=>$counts->prepareReview($actor,$id,$accept,$evidence));
+                $this->actingAs($principal,'sanctum');
+                return $counts->review($principal,$id,$accept,$evidence,$ticket);
+            };
             $adjuster = app(\App\Services\GatedCashCountAdjustmentWriter::class);
             $adjust = fn () => $adjuster->adjust($receiver, $countId, 'QA-FULL-HELD-ADJ',
                 'unattributed_cash_held', 'Synthetic confirmed unexplained physical surplus',
@@ -3141,10 +3165,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $use('runtime');
             $this->travelTo(\Carbon\Carbon::parse('2026-11-30T15:00:00Z'));
             foreach ([$fromId => '77.25', $toId => '123.25'] as $accountId => $amount) {
-                $count = $counts->record($actor, $accountId, $amount, 'QA-FINAL-COUNT-'.$accountId,
+                $count = $authorizedCount($actor, $accountId, $amount, 'QA-FINAL-COUNT-'.$accountId,
                     'Synthetic independent final-day physical count');
                 $this->assertSame(0, (int) $count['count']['variance_minor']);
-                $counts->review($receiver, (int) $count['count']['id'], true, 'Synthetic independent final-day count review');
+                $authorizedReview($receiver, (int) $count['count']['id'], true, 'Synthetic independent final-day count review');
             }
             $use('close');
             $this->assertDatabaseHas('financial_carry_terms', ['id' => $proposal['proposal_id'],
@@ -3555,10 +3579,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(12825, $register->inspect($actor, $toId)['provisional_recorded_balance_minor']);
             $this->travelTo(\Carbon\Carbon::parse('2026-12-31T15:00:00Z'));
             foreach ([$fromId => '77.25', $toId => '128.25'] as $accountId => $amount) {
-                $count = $counts->record($actor, $accountId, $amount, 'QA-DEC-FINAL-'.$accountId,
+                $count = $authorizedCount($actor, $accountId, $amount, 'QA-DEC-FINAL-'.$accountId,
                     'Synthetic next-period independent cash count');
                 $this->assertSame(0, (int) $count['count']['variance_minor']);
-                $counts->review($receiver, (int) $count['count']['id'], true,
+                $authorizedReview($receiver, (int) $count['count']['id'], true,
                     'Synthetic next-period independent count review');
             }
             $use('close');
@@ -5302,15 +5326,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->travelTo(\Carbon\Carbon::parse('2027-01-31T15:00:00Z'));
                 foreach ([$fromId => '77.25', $toId => '128.25', $lossAccountId => '9.80'] as $accountId => $amount) {
                     app('auth')->forgetGuards();
-                    $finalCount = $this->postJson('/api/treasury/accounts/'.$accountId.'/cash-counts', [
-                        'counted_amount' => $amount, 'reference' => 'QA-JAN-FINAL-'.$accountId,
-                        'evidence' => 'Synthetic independently observed January final cash count',
-                    ], $requestHeaders)->assertOk()->json('count');
+                    $countData=['counted_amount'=>$amount,'reference'=>'QA-JAN-FINAL-'.$accountId,
+                        'evidence'=>'Synthetic independently observed January final cash count'];
+                    $ticket=$issueIndependentPermit($actor,fn($principal)=>$counts->prepareCount($principal,(int)$accountId,
+                        $countData['counted_amount'],$countData['reference'],$countData['evidence']));
+                    $finalCount = $this->postJson('/api/treasury/accounts/'.$accountId.'/cash-counts',
+                        $countData+['observation_permit'=>$ticket],$requestHeaders)->assertOk()->json('count');
                     $this->assertSame(0, (int) $finalCount['variance_minor']);
                     app('auth')->forgetGuards();
-                    $this->postJson('/api/treasury/cash-counts/'.$finalCount['id'].'/review', [
-                        'accept' => true, 'evidence' => 'Synthetic independently reviewed January final cash count',
-                    ], $reviewHeaders)->assertOk();
+                    $reviewEvidence='Synthetic independently reviewed January final cash count';
+                    $ticket=$issueIndependentPermit($receiver,fn($principal)=>$counts->prepareReview($principal,
+                        (int)$finalCount['id'],true,$reviewEvidence));
+                    $this->postJson('/api/treasury/cash-counts/'.$finalCount['id'].'/review',[
+                        'accept'=>true,'evidence'=>$reviewEvidence,'observation_permit'=>$ticket],$reviewHeaders)->assertOk();
                 }
                 $this->travelTo(\Carbon\Carbon::parse('2027-02-01T00:00:00+03:00'));
                 $cutoffEvidence = DB::transaction(fn () =>
@@ -5523,11 +5551,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->assertTrue($incidents->close($as('decision'),$uuid,'rejected',
                             'Synthetic independent original decision',$incidentNow)['created']);
                     }
-                    $observation=$counts->record($as('counter'),(int)$toId,'128.15','QA-INCIDENT-ATOMIC-COUNT',
+                    $observation=$authorizedCount($as('counter'),(int)$toId,'128.15','QA-INCIDENT-ATOMIC-COUNT',
                         'Synthetic independent cash count after both incidents');
                     $countId=(int)$observation['count']['id'];
                     $this->assertSame(-10,(int)$observation['count']['variance_minor']);
-                    $counts->review($as('count_reviewer'),$countId,true,'Synthetic independent review of the observed cash count');
+                    $authorizedReview($as('count_reviewer'),$countId,true,'Synthetic independent review of the observed cash count');
                     $proposalIds=$attestationIds=[];
                     foreach ($members as $uuid=>$reference) {
                         $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',
@@ -5613,11 +5641,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $negativeOpening['operation_uuid'],$incidentNow)['account']['id'];
                     $lossBefore=$register->inspect($as('counter'),(int)$negativeAccountId)['provisional_recorded_balance_minor'];
                     $this->assertSame(980,$lossBefore);
-                    $negative=$counts->record($as('counter'),(int)$negativeAccountId,'9.75','QA-ATOMIC-COUNT-LOSS',
+                    $negative=$authorizedCount($as('counter'),(int)$negativeAccountId,'9.75','QA-ATOMIC-COUNT-LOSS',
                         'Synthetic independently observed negative cash variance');
                     $negativeId=(int)$negative['count']['id'];
                     $this->assertSame(-5,(int)$negative['count']['variance_minor']);
-                    $counts->review($as('count_reviewer'),$negativeId,true,'Synthetic independent cash loss review');
+                    $authorizedReview($as('count_reviewer'),$negativeId,true,'Synthetic independent cash loss review');
                     $negativeUuid='79000000-0000-4000-8000-000000000003';
                     $negativeArgs=[$negativeId,'QA-ATOMIC-CASH-LOSS','confirmed_cash_loss',
                         'Synthetic independently investigated physical cash loss','Synthetic retained cash loss evidence',$negativeUuid,$incidentNow];

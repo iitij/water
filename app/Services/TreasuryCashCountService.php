@@ -209,7 +209,20 @@ final class TreasuryCashCountService
         }
     }
 
-    public function record(User $actor, int $id, string $amount, string $reference, string $evidence): array
+    public function record(User $actor,int $id,string $amount,string $reference,string $evidence,?string $permit=null): array
+    {
+        return $this->recordProcess($actor,$id,$amount,$reference,$evidence,$permit,null);
+    }
+
+    public function prepareCount(User $actor,int $id,string $amount,string $reference,string $evidence): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->recordProcess($actor,$id,$amount,$reference,$evidence,null,$connection)['permit'];
+    }
+
+    private function recordProcess(User $actor,int $id,string $amount,string $reference,string $evidence,
+        ?string $permit,?int $verifier): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
         $reference = mb_strtoupper(trim($reference));
@@ -219,11 +232,13 @@ final class TreasuryCashCountService
             throw ValidationException::withMessages(['count' => 'مبلغ الجرد أو مرجع الإثبات غير صالح.']);
         }
         $minor = Cash::input($amount, 'count', DecimalDomain::D14, digitsOnly: true);
-        return $this->observationTransaction($actor, function (User $actor, bool $gated) use ($id, $minor, $reference, $evidence): array {
+        return $this->observationTransaction($actor, function (User $actor, bool $gated) use ($id, $minor, $reference, $evidence,$permit,$verifier): array {
+            if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
             $this->lock();
             $account = $this->account($id);
             $existing = DB::table('treasury_cash_counts')->where('reference', $reference)->lockForUpdate()->first();
             if ($existing) {
+                if ($verifier!==null) throw new \DomainException('cash_observation_permit_source_invalid');
                 abort_unless((int) $existing->treasury_account_id === $id
                     && (int) $existing->counted_by === (int) $actor->id
                     && Money::document($existing->counted_minor) === $minor && $existing->evidence === $evidence,
@@ -236,9 +251,16 @@ final class TreasuryCashCountService
                 'counted_minor' => $minor, 'variance_minor' => Money::variance($minor, $snapshot['recorded_minor']),
                 'evidence' => $evidence, 'counted_by' => $actor->id, 'observed_at' => now(),
             ] + $snapshot;
-            $countId = FinancialCashControlRoutine::enabled()
-                ? app(FinancialCashControlRoutine::class)->count($record)
-                : DB::table('treasury_cash_counts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            $bound=FinancialCashControlRoutine::enabled();
+            if ($verifier!==null || $bound) {
+                $document=array_diff_key($record,['observed_at'=>true]);
+                $document['counted_by']=(int)$actor->id;
+                $authority=FinancialCashControlRoutine::observationAuthority('count',$id,(int)$actor->id,$document,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+                $countId=app(FinancialCashControlRoutine::class)->count($record,$permit,$authority);
+            } else {
+                $countId=DB::table('treasury_cash_counts')->insertGetId($record+['created_at'=>now(),'updated_at'=>now()]);
+            }
             if (! FinancialCashControlRoutine::enabled()) {
                 app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_recorded', [
                     'entity_type' => 'treasury_cash_count', 'entity_id' => $countId,
@@ -276,11 +298,24 @@ final class TreasuryCashCountService
         ];
     }
 
-    public function review(User $actor, int $id, bool $accept, string $evidence): array
+    public function review(User $actor,int $id,bool $accept,string $evidence,?string $permit=null): array
+    {
+        return $this->reviewProcess($actor,$id,$accept,$evidence,$permit,null);
+    }
+
+    public function prepareReview(User $actor,int $id,bool $accept,string $evidence): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->reviewProcess($actor,$id,$accept,$evidence,null,$connection)['permit'];
+    }
+
+    private function reviewProcess(User $actor,int $id,bool $accept,string $evidence,?string $permit,?int $verifier): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
         $evidence = $this->evidence($evidence);
-        return $this->observationTransaction($actor, function (User $actor, bool $gated) use ($id, $accept, $evidence): array {
+        return $this->observationTransaction($actor, function (User $actor, bool $gated) use ($id, $accept, $evidence,$permit,$verifier): array {
+            if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
             $this->lock();
             $count = DB::table('treasury_cash_counts')->where('id', $id)->lockForUpdate()->first();
             abort_unless($count, 404);
@@ -288,6 +323,7 @@ final class TreasuryCashCountService
             abort_if((int) $count->counted_by === (int) $actor->id, 403, 'لا يجوز لمُسجّل الجرد مراجعة جرده بنفسه.');
             $report = $this->report($count, $account);
             if ($report['review']) {
+                if ($verifier!==null) throw new \DomainException('cash_observation_permit_source_invalid');
                 $review = $report['review'];
                 abort_unless((int) $review['reviewed_by'] === (int) $actor->id
                     && (bool) $review['accepted'] === $accept && $review['evidence'] === $evidence,
@@ -300,9 +336,18 @@ final class TreasuryCashCountService
                 'treasury_cash_count_id' => $id, 'reviewed_by' => $actor->id,
                 'accepted' => $accept, 'evidence' => $evidence,
             ];
-            $reviewId = FinancialCashControlRoutine::enabled()
-                ? app(FinancialCashControlRoutine::class)->review($record)
-                : DB::table('treasury_cash_count_reviews')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            $bound=FinancialCashControlRoutine::enabled();
+            if ($verifier!==null || $bound) {
+                $document=$record+['ledger_hash'=>$count->ledger_hash,'counted_minor'=>Money::document($count->counted_minor),
+                    'recorded_minor'=>Money::signed($count->recorded_minor),'variance_minor'=>Money::signed($count->variance_minor),
+                    'counted_by'=>(int)$count->counted_by];
+                $document['reviewed_by']=(int)$actor->id;
+                $authority=FinancialCashControlRoutine::observationAuthority('review',$id,(int)$actor->id,$document,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+                $reviewId=app(FinancialCashControlRoutine::class)->review($record,$permit,$authority);
+            } else {
+                $reviewId=DB::table('treasury_cash_count_reviews')->insertGetId($record+['created_at'=>now(),'updated_at'=>now()]);
+            }
             if (! FinancialCashControlRoutine::enabled()) {
                 app(TreasuryRegisterService::class)->requiredAudit('treasury.cash_count_reviewed', [
                     'entity_type' => 'treasury_cash_count_review', 'entity_id' => $reviewId,

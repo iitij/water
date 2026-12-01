@@ -26,10 +26,11 @@ final class TreasuryCashCountController extends ApiController
             'reference' => ['required', 'string', 'max:150'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'observed_at' => ['prohibited'],
+            'observation_permit'=>['sometimes','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         try {
             return response()->json($service->record($request->user(), $id, (string) $data['counted_amount'],
-                $data['reference'], $data['evidence']));
+                $data['reference'], $data['evidence'],$data['observation_permit']??null));
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
         }
@@ -73,9 +74,10 @@ final class TreasuryCashCountController extends ApiController
         $data = $request->validate([
             'accept' => ['required', 'boolean'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
+            'observation_permit'=>['sometimes','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         try {
-            return response()->json($service->review($request->user(), $id, (bool) $data['accept'], $data['evidence']));
+            return response()->json($service->review($request->user(), $id, (bool) $data['accept'], $data['evidence'],$data['observation_permit']??null));
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
         }

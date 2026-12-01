@@ -415,6 +415,33 @@ final class FinancialCashControlRoutine
                         CALL financial_record_operation(v_uuid,'water',p_period,p_day,recovery_epoch,recovery_version,
                             DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                     ELSE
+                        IF BINARY p_kind IN (BINARY 'count',BINARY 'review') THEN
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash observation independent permit required';
+                            END IF;
+                            SET decision_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET decision_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(decision_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(decision_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash observation independent permit required';
+                            END IF;
+                            SET decision_doc=CAST(decision_payload AS JSON);
+                            SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.document.evidence'));
+                            SELECT fence_epoch INTO decision_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO decision_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(decision_doc)=11
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.operation'))=BINARY CONCAT('cash_',p_kind)
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.scope'))=BINARY 'water'
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.currency'))=BINARY 'YER'
+                                AND JSON_EXTRACT(decision_doc,'$.actor_id')=p_actor
+                                AND JSON_EXTRACT(decision_doc,'$.target_id')=p_target
+                                AND BINARY JSON_UNQUOTE(JSON_EXTRACT(decision_doc,'$.effective_on'))=BINARY CAST(p_day AS CHAR)
+                                AND JSON_EXTRACT(decision_doc,'$.period_id')=p_period
+                                AND JSON_EXTRACT(decision_doc,'$.period_version')=decision_version
+                                AND JSON_EXTRACT(decision_doc,'$.fence_epoch')=decision_epoch
+                                AND BINARY CAST(JSON_EXTRACT(decision_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash observation permit state invalid';
+                            END IF;
+                        END IF;
                         IF BINARY p_kind=BINARY 'adjust' THEN
                             IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash adjustment independent permit required';
@@ -453,6 +480,13 @@ final class FinancialCashControlRoutine
                                 OR EXISTS (SELECT 1 FROM treasury_cash_counts WHERE BINARY reference = BINARY p_reference FOR UPDATE) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash observation invalid';
                             END IF;
+                            IF NOT COALESCE(CAST(JSON_EXTRACT(decision_doc,'$.document') AS JSON)=JSON_OBJECT(
+                                'treasury_account_id',v_account,'reference',p_reference,'counted_minor',p_minor,
+                                'recorded_minor',p_balance,'variance_minor',p_minor-p_balance,'ledger_hash',p_hash,
+                                'evidence',p_evidence,'counted_by',p_actor),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash count permit document mismatch';
+                            END IF;
+                            CALL financial_consume_operation_permit(decision_ticket,'cash_count',p_actor,p_period,SHA2(decision_payload,256));
                             INSERT INTO treasury_cash_counts (treasury_account_id,reference,counted_minor,recorded_minor,
                                 variance_minor,ledger_hash,evidence,counted_by,observed_at,created_at,updated_at)
                                 VALUES (v_account,p_reference,p_minor,p_balance,p_minor-p_balance,p_hash,p_evidence,p_actor,
@@ -477,6 +511,14 @@ final class FinancialCashControlRoutine
                                     OR EXISTS (SELECT 1 FROM treasury_cash_count_reviews WHERE treasury_cash_count_id = v_count FOR UPDATE) THEN
                                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash review invalid';
                                 END IF;
+                                IF NOT COALESCE(CAST(JSON_EXTRACT(decision_doc,'$.document') AS JSON)=JSON_OBJECT(
+                                    'treasury_cash_count_id',v_count,'reviewed_by',p_actor,
+                                    'accepted',JSON_EXTRACT(IF(p_accept=1,'true','false'),'$'),'evidence',p_evidence,
+                                    'ledger_hash',v_count_hash,'counted_minor',v_counted,'recorded_minor',v_book,
+                                    'variance_minor',v_variance,'counted_by',v_counter),0) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash review permit document mismatch';
+                                END IF;
+                                CALL financial_consume_operation_permit(decision_ticket,'cash_review',p_actor,p_period,SHA2(decision_payload,256));
                                 INSERT INTO treasury_cash_count_reviews (treasury_cash_count_id,reviewed_by,accepted,evidence,created_at,updated_at)
                                     VALUES (v_count,p_actor,p_accept,p_evidence,p_recorded,p_recorded);
                                 SET v_document = LAST_INSERT_ID();
@@ -580,19 +622,45 @@ final class FinancialCashControlRoutine
             [strtoupper(bin2hex(User::class)), strtoupper(bin2hex(CashSession::class)),CashRefundPermitIssuer::watermarkSql()], $sql));
     }
 
-    public function count(array $record): int
+    public static function observationAuthority(string $kind,int $target,int $actor,array $document,
+        ?string $permit,?int $verifier): string
     {
-        [$id] = $this->call('count', (int) $record['counted_by'], (int) $record['treasury_account_id'],
-            (int) $record['counted_minor'], (int) $record['recorded_minor'], $record['ledger_hash'],
-            $record['reference'], $record['evidence']);
+        $context=FinancialWriteGate::currentContext();
+        $watermark=json_decode(DB::selectOne('SELECT '.CashRefundPermitIssuer::watermarkSql().' AS evidence')->evidence,
+            true,512,JSON_THROW_ON_ERROR);
+        $payload=CashRefundPermitIssuer::payload(['operation'=>'cash_'.$kind,'scope'=>'water','currency'=>'YER',
+            'actor_id'=>$actor,'target_id'=>$target,'effective_on'=>$context['effective_on'],
+            'period_id'=>$context['period_id'],'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],
+            'document'=>$document,'source_watermark'=>$watermark]);
+        if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,$actor,
+            $context['period_id'],$payload,'cash_'.$kind);
+        if (! is_string($permit) || ! preg_match('/\A[0-9a-f]{64}\z/',$permit)) {
+            throw new \DomainException('cash_observation_independent_permit_required');
+        }
+        return $payload;
+    }
+
+    public function count(array $record,string $permit,string $payload): int
+    {
+        try {
+            [$id]=$this->call('count',(int)$record['counted_by'],(int)$record['treasury_account_id'],
+                (int)$record['counted_minor'],(int)$record['recorded_minor'],$record['ledger_hash'],
+                $record['reference'],json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR));
+        } catch (\Throwable $error) {
+            throw new \DomainException('cash_observation_permit_rejected',0,$error);
+        }
         $this->verify('treasury_cash_counts', $id, $record);
         return $id;
     }
 
-    public function review(array $record): int
+    public function review(array $record,string $permit,string $payload): int
     {
-        [$id] = $this->call('review', (int) $record['reviewed_by'], (int) $record['treasury_cash_count_id'],
-            evidence: $record['evidence'], accept: (int) $record['accepted']);
+        try {
+            [$id]=$this->call('review',(int)$record['reviewed_by'],(int)$record['treasury_cash_count_id'],
+                evidence:json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR),accept:(int)$record['accepted']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('cash_observation_permit_rejected',0,$error);
+        }
         $this->verify('treasury_cash_count_reviews', $id, $record);
         return $id;
     }
