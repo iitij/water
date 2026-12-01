@@ -8,7 +8,7 @@ use App\Models\Meter;
 use Illuminate\Support\Facades\DB;
 
 /** Narrow definer capability: derive a meter cache from its own ledger.
- * It does not accept a balance, create ledger entries, or certify raw SQL exclusivity.
+ * Only the atomic SQL parents may invoke the definer routine; the bound PHP path verifies its result.
  * Install with the deployment identity, never the runtime account. */
 final class FinancialMeterBalanceRoutine
 {
@@ -55,13 +55,8 @@ final class FinancialMeterBalanceRoutine
     public function refresh(Meter $meter, string $expected): void
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
-        $context = FinancialWriteGate::currentContext();
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?)');
-        try {
-            $statement->execute([(int) $meter->id, $context['period_id']]);
-        } finally {
-            $statement->closeCursor();
-        }
+        // Bound runtime only verifies the projection already persisted by
+        // the atomic source operation. No independent SQL write is allowed.
         $meter->refresh();
         if ((string) $meter->balance !== $expected) {
             throw new \DomainException('financial_meter_projection_routine_mismatch');

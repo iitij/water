@@ -1302,24 +1302,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame(0, DB::transactionLevel());
                 $this->assertEquals($cacheBefore, DB::table($cacheTable)->where('id', $cacheId)->sole());
             }
-            $beforeRoutine = DB::table('meters')->where('id', $cacheMeterId)->sole();
-            try {
-                DB::statement('CALL financial_refresh_meter_balance(?, ?)', [$cacheMeterId, 0]);
-                $this->fail('Meter refresh accepted a missing accounting period.');
-            } catch (QueryException $error) {
-                $this->assertSame(1644, (int) $error->errorInfo[1]);
-                $this->assertStringContainsString('Meter projection period is not open', $error->getMessage());
+            $projectionPeriod = (int) DB::table('financial_periods')->where('month','2026-11')->sole()->id;
+            foreach (['meter'=>['meters',$cacheMeterId],'subscriber'=>['subscribers',$cacheSubscriberId]] as $kind=>[$table,$id]) {
+                $beforeRoutine=DB::table($table)->where('id',$id)->sole();
+                foreach ([0,$projectionPeriod] as $period) {
+                    foreach ([false,true] as $insideTransaction) {
+                        $call=fn()=>DB::statement('CALL financial_refresh_'.$kind.'_balance(?, ?)',[$id,$period]);
+                        try {
+                            if ($insideTransaction) DB::transaction($call);
+                            else $call();
+                            $this->fail('Independent balance refresh was accepted.');
+                        } catch (QueryException $error) {
+                            $this->assertSame(1370,(int)$error->errorInfo[1]);
+                        }
+                        $this->assertSame(0,DB::transactionLevel());
+                        $this->assertEquals($beforeRoutine,DB::table($table)->where('id',$id)->sole());
+                    }
+                }
             }
-            $this->assertEquals($beforeRoutine, DB::table('meters')->where('id', $cacheMeterId)->sole());
-            $beforeSubscriberRoutine = DB::table('subscribers')->where('id', $cacheSubscriberId)->sole();
-            try {
-                DB::statement('CALL financial_refresh_subscriber_balance(?, ?)', [$cacheSubscriberId, 0]);
-                $this->fail('Subscriber refresh accepted a missing accounting period.');
-            } catch (QueryException $error) {
-                $this->assertSame(1644, (int) $error->errorInfo[1]);
-                $this->assertStringContainsString('Subscriber projection period is not open', $error->getMessage());
-            }
-            $this->assertEquals($beforeSubscriberRoutine, DB::table('subscribers')->where('id', $cacheSubscriberId)->sole());
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);

@@ -8,7 +8,7 @@ use App\Models\Subscriber;
 use Illuminate\Support\Facades\DB;
 
 /** Narrow definer capability: derive the subscriber-level cache from ledger rows without a meter.
- * It does not accept a balance, create ledger entries, or certify raw SQL exclusivity.
+ * Only the atomic SQL parents may invoke the definer routine; the bound PHP path verifies its result.
  * Install with the deployment identity, never the runtime account. */
 final class FinancialSubscriberBalanceRoutine
 {
@@ -55,13 +55,8 @@ final class FinancialSubscriberBalanceRoutine
     public function refresh(Subscriber $subscriber, string $expected): void
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
-        $context = FinancialWriteGate::currentContext();
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?)');
-        try {
-            $statement->execute([(int) $subscriber->id, $context['period_id']]);
-        } finally {
-            $statement->closeCursor();
-        }
+        // Bound runtime only verifies the projection already persisted by
+        // the atomic source operation. No independent SQL write is allowed.
         $subscriber->refresh();
         if ((string) $subscriber->balance !== $expected) {
             throw new \DomainException('financial_subscriber_projection_routine_mismatch');
