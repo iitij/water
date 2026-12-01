@@ -125,7 +125,9 @@ final class GatedInvoiceTransferWriter
             $readingIds = $invoice->readings()->lockForUpdate()->pluck('id')->all();
             $this->invoiceIdentity = ['cancel', $invoiceId, (int) $actor->id];
             try {
-                $invoice = app(InvoiceCancellationService::class)->cancel($invoice, $reason, (int) $actor->id, 'api', $this);
+                $invoice = ! $replay && FinancialWriteGate::hasBoundWriter()
+                    ? app(FinancialInvoiceProjectionRoutine::class)->atomicCancel($invoice, (int) $actor->id, $reason, $uuid)
+                    : app(InvoiceCancellationService::class)->cancel($invoice, $reason, (int) $actor->id, 'api', $this);
             } finally {
                 $this->invoiceIdentity = null;
             }
@@ -134,9 +136,9 @@ final class GatedInvoiceTransferWriter
                 && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $replay ? 0 : $leg['amount_minor']),
                 'gated_invoice_effect_mismatch');
             $created = $this->registry->record($context, $uuid, [$leg], $now);
-            $this->need($created === ! $replay, 'gated_invoice_operation_conflict');
-            if ($created) FinancialWriteGate::recordInvoiceDetails($invoiceId, 'cancel', $readingIds);
-            return ['invoice' => $invoice, 'registry_created' => $created];
+            $this->need($created === (! $replay && ! FinancialWriteGate::hasBoundWriter()), 'gated_invoice_operation_conflict');
+            if (! $replay) FinancialWriteGate::recordInvoiceDetails($invoiceId, 'cancel', $readingIds);
+            return ['invoice' => $invoice, 'registry_created' => ! $replay];
         });
     }
 
