@@ -226,7 +226,16 @@ final class LateReceiptReviewService
             $decision = ['status' => $status, 'payment_id' => $paymentId, 'decided_by' => $actor->id,
                 'decided_at' => now(), 'settlement_method' => $method,
                 'evidence_reference' => $reference, 'evidence' => $evidence, 'updated_at' => now()];
-            if (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
+            if ($approve && $method === 'already_counted' && $gatedWriter instanceof GatedCountedCashWriter
+                && FinancialWriteGate::hasBoundWriter()) {
+                $stored = DB::table('late_receipt_reviews')->where('id', $id)->lockForUpdate()->sole();
+                if ($stored->status !== 'approved' || (int) $stored->payment_id !== (int) $paymentId
+                    || (int) $stored->decided_by !== (int) $actor->id || $stored->settlement_method !== $method
+                    || $stored->evidence_reference !== $reference || $stored->evidence !== $evidence
+                    || $stored->bank_clearance_reference !== null) {
+                    throw new \DomainException('counted_atomic_decision_mismatch');
+                }
+            } elseif (FinancialCollectionEvidenceRoutine::enabled()) app(FinancialCollectionEvidenceRoutine::class)->decide('late', $id, $decision);
             else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             if (! FinancialCollectionEvidenceRoutine::enabled()) {
                 $this->requiredAudit('late_receipt.'.$status, [
