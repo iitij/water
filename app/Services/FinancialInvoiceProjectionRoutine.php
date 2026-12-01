@@ -234,8 +234,8 @@ final class FinancialInvoiceProjectionRoutine
         $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
         DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
-                IF BINARY p_action=BINARY 'cancel' THEN
-                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice cancellation requires atomic operation';
+                IF BINARY p_action IN (BINARY 'cancel',BINARY 'prove_issue') THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice monetary transition requires atomic operation';
                 END IF;
                 CALL financial_apply_invoice_projection(p_period,p_id,p_action,p_actor,p_reason,p_day,p_recorded);
             END
