@@ -1,0 +1,51 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+use App\Models\Reading;
+use App\Models\User;
+use DomainException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+
+/** Runtime has only a fixed HTTPS authority URL, never its DB credentials.
+ * Bearer authentication is forwarded only to the configured trusted origin.
+ * No redirects, response details or ticket logging. */
+final class ReadingInvoiceAuthorityClient
+{
+    public function permit(Reading $reading, User $actor, string $uuid): string
+    {
+        if (DB::transactionLevel()!==0 || config('database.financial_http_write_worker')!==true
+            || config('database.financial_refund_verifier_worker')===true) {
+            throw new DomainException('invoice_authority_runtime_context');
+        }
+        $url=config('financial_candidate.reading_invoice_authority_url');
+        $parts=is_string($url) ? parse_url($url) : false;
+        if (! is_array($parts) || ($parts['scheme'] ?? null)!=='https'
+            || empty($parts['host']) || ($parts['path'] ?? '')!=='/'.ReadingInvoiceAuthorityEndpoint::PATH
+            || isset($parts['user']) || isset($parts['pass']) || isset($parts['query']) || isset($parts['fragment'])) {
+            throw new DomainException('invoice_authority_url_unavailable');
+        }
+        $request=request();
+        $bearer=$request->bearerToken();
+        if (! is_string($bearer) || $bearer==='' || (int) $request->user()?->id!==(int) $actor->id) {
+            throw new DomainException('invoice_authority_actor_unavailable');
+        }
+        try {
+            $client=Http::acceptJson()->asJson()->withToken($bearer)->withoutRedirecting()->connectTimeout(3)->timeout(10);
+            $device=$request->header('X-Device-Id');
+            if (is_string($device) && $device!=='') $client=$client->withHeaders(['X-Device-Id'=>$device]);
+            $response=$client->post($url,['reading_id'=>(int) $reading->id]);
+            $ticket=$response->json('permit');
+            if ($response->status()!==200 || $response->json('operation_uuid')!==$uuid
+                || ! is_string($ticket) || ! preg_match('/\A[0-9a-f]{64}\z/',$ticket)) {
+                throw new DomainException('invoice_authority_response_invalid');
+            }
+            return $ticket;
+        } catch (\Throwable) {
+            throw new DomainException('invoice_authority_request_rejected');
+        }
+    }
+}
