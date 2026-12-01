@@ -19,6 +19,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedCashCountAdjustmentWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $authority=null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -31,11 +32,28 @@ final class GatedCashCountAdjustmentWriter
     ) {}
 
     public function adjust(User $actor, int $countId, string $reference, string $classification,
-        string $reason, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $reason, string $evidence, string $uuid, DateTimeImmutable $now,?string $permit=null): array
     {
+        return $this->process($actor,$countId,$reference,$classification,$reason,$evidence,$uuid,$now,$permit,null);
+    }
+
+    public function prepare(User $actor,int $countId,string $reference,string $classification,
+        string $reason,string $evidence,string $uuid,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->process($actor,$countId,$reference,$classification,$reason,$evidence,$uuid,$now,null,$connection)['permit'];
+    }
+
+    private function process(User $actor,int $countId,string $reference,string $classification,string $reason,
+        string $evidence,string $uuid,DateTimeImmutable $now,?string $permit,?int $verifier): array
+    {
+        $reference=mb_strtoupper(trim($reference));
+        $reason=trim($reason); $evidence=trim($evidence);
         $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return $this->gate->withinOpenPeriod('water', $date, $now,
-            function (array $context) use ($actor, $countId, $reference, $classification, $reason, $evidence, $uuid, $now): array {
+            function (array $context) use ($actor, $countId, $reference, $classification, $reason, $evidence, $uuid, $now,$permit,$verifier): array {
+                if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 app(TreasuryFinancialWriteProtection::class)->requireActive();
                 try {
                     $active = app(CashCountPeriodProtection::class)->active()
@@ -48,6 +66,8 @@ final class GatedCashCountAdjustmentWriter
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
                     'gated_cash_count_issuance_lock_missing');
                 $actor = FinancialActorBoundary::lock($actor);
+                abort_if($actor->isDisabled(),403);
+                $actor->setRelation('roles',$actor->roles()->lockForUpdate()->get());
                 $this->treasury->authorize($actor);
                 $count = DB::table('treasury_cash_counts')->where('id', $countId)->lockForUpdate()->first();
                 $this->need($count !== null, 'gated_cash_count_missing');
@@ -125,10 +145,28 @@ final class GatedCashCountAdjustmentWriter
 
                 $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_cash_count_mutation_scope');
                 $this->mutationIdentity = [$countId, (int) $actor->id];
+                $bound=FinancialCashControlRoutine::enabled();
                 try {
+                    if ($verifier!==null || ($bound && $existing===null)) {
+                        $this->need($existing===null,'cash_adjustment_permit_source_invalid');
+                        // This is the exact service validation, with no write on the verifier connection.
+                        $validated=$this->counts->adjust($actor,$countId,$reference,$classification,$reason,$evidence,$this,true);
+                        $watermark=json_decode(DB::selectOne('SELECT '.CashRefundPermitIssuer::watermarkSql().' AS evidence')->evidence,true,512,JSON_THROW_ON_ERROR);
+                        $document=['operation'=>'cash_adjustment','scope'=>'water','currency'=>'YER','actor_id'=>(int)$actor->id,
+                            'operation_uuid'=>$uuid,'effective_on'=>$context['effective_on'],'period_id'=>$context['period_id'],
+                            'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],'record'=>$validated['record'],
+                            'ledger_hash'=>$count->ledger_hash,'observed_id'=>(int)$observed->id,'decision_id'=>(int)$decision->id,
+                            'source_watermark'=>$watermark];
+                        $payload=CashRefundPermitIssuer::payload($document);
+                        if ($verifier!==null) return ['permit'=>app(RefundSourcePermitIssuer::class)->issueLocked($verifier,
+                            (int)$actor->id,$context['period_id'],$payload,'cash_adjustment')];
+                        $this->need(is_string($permit) && preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,'cash_adjustment_independent_permit_required');
+                        $this->authority=[$uuid,$permit,$payload];
+                    }
                     $result = $this->counts->adjust($actor, $countId, $reference, $classification, $reason, $evidence, $this);
                 } finally {
                     $this->mutationIdentity = null;
+                    $this->authority=null;
                 }
                 $adjustment = $result['adjustment'];
                 $posting = $result['posting'];
@@ -153,10 +191,14 @@ final class GatedCashCountAdjustmentWriter
                     && ($audit->after['subscriber_posting_created'] ?? null) === false,
                     'gated_cash_count_audit_mismatch');
                 $created = $this->registry->record($context, $uuid, [$leg], $now);
+                if ($bound) {
+                    $this->need(! $created,'cash_adjustment_atomic_registry_missing');
+                    $created=$existing===null;
+                }
                 $result['registry_created'] = $created;
                 if ($classification === 'unattributed_cash_held') {
                     $result['held_liability_id'] = app(TreasuryHeldCashLiabilityService::class)
-                        ->recognize((int) $adjustment['id'], $uuid, $created);
+                        ->recognize((int) $adjustment['id'], $uuid, $created && ! $bound);
                 }
                 // A confirmed physical loss is factual, not an optional outflow.
                 // Keep the source-backed posting even when liquidity is negative;
@@ -168,6 +210,12 @@ final class GatedCashCountAdjustmentWriter
                 }
                 return $result;
             });
+    }
+
+    public function operationAuthority(): array
+    {
+        $this->need($this->mutationIdentity!==null && $this->authority!==null,'cash_adjustment_independent_permit_required');
+        return $this->authority;
     }
 
     public function allowsMutation(int $countId, int $actorId): bool

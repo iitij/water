@@ -80,7 +80,7 @@ final class RefundSourcePermitIssuer
         string $operation = 'refund_source_attestation'): string
     {
         $this->assertLocked($connection);
-        if ($payload === '' || ! in_array($operation, ['refund_source_attestation', 'refund_batch_approval', 'held_release_activation', CollectionSettlementPermitIssuer::OPERATION, 'cash_receipt', ReceiptVoidPermitIssuer::OPERATION, InvoiceCancellationPermitIssuer::OPERATION, InvoiceIssuePermitIssuer::OPERATION, ReceiptTransferPermitIssuer::OPERATION, BankRefundPermitIssuer::OPERATION, CashRefundPermitIssuer::OPERATION, TreasuryTransferPermitIssuer::DISPATCH, TreasuryTransferPermitIssuer::RECEIVE, TreasuryOpeningFundingPermitIssuer::OPEN, TreasuryOpeningFundingPermitIssuer::FUND, 'cash_handover'], true)) {
+        if ($payload === '' || ! in_array($operation, ['refund_source_attestation', 'refund_batch_approval', 'held_release_activation', CollectionSettlementPermitIssuer::OPERATION, 'cash_receipt', ReceiptVoidPermitIssuer::OPERATION, InvoiceCancellationPermitIssuer::OPERATION, InvoiceIssuePermitIssuer::OPERATION, ReceiptTransferPermitIssuer::OPERATION, BankRefundPermitIssuer::OPERATION, CashRefundPermitIssuer::OPERATION, TreasuryTransferPermitIssuer::DISPATCH, TreasuryTransferPermitIssuer::RECEIVE, TreasuryOpeningFundingPermitIssuer::OPEN, TreasuryOpeningFundingPermitIssuer::FUND, 'cash_handover', 'cash_adjustment'], true)) {
             throw new DomainException('refund_source_verifier_context');
         }
         $ticket = bin2hex(random_bytes(32));

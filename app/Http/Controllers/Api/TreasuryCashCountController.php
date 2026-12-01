@@ -44,6 +44,7 @@ final class TreasuryCashCountController extends ApiController
             'reason' => ['required', 'string', 'min:20', 'max:500'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'adjustment_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'amount' => ['prohibited'], 'effective_on' => ['prohibited'], 'account_id' => ['prohibited'],
         ]);
         try {
@@ -54,7 +55,7 @@ final class TreasuryCashCountController extends ApiController
                 $request->validate(['operation_uuid' => ['required', 'uuid']]);
                 $result = app(\App\Services\GatedCashCountAdjustmentWriter::class)->adjust(
                     $request->user(), $id, $data['reference'], $data['classification'],
-                    $data['reason'], $data['evidence'], strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
+                    $data['reason'], $data['evidence'], strtolower($data['operation_uuid']), now()->toDateTimeImmutable(),$data['adjustment_permit']??null);
                 unset($result['registry_created']);
                 return response()->json($result);
             }

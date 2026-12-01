@@ -2266,15 +2266,46 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             ]], $postingNow));
                     });
                 $this->fail('Cash surplus committed without a liability.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Cash adjustment independent permit required',$error->errorInfo[2]);
             }
             $this->assertDatabaseMissing('treasury_cash_adjustments', ['reference' => 'QA-MISSING-LOT']);
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $missingLotUuid]);
             $this->assertDatabaseCount('treasury_postings', $before);
             $this->assertDatabaseCount('treasury_held_cash_liabilities', 0);
             $this->assertSame(0, DB::transactionLevel());
-            $adjusted = $treasuryHttp($adjustmentPath, $adjustmentPayload, $treasuryReceiverToken)->assertOk()->json();
+            $issueAdjustmentPermit=function(\App\Models\User $principal,int $id,array $data) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    return app(\App\Services\GatedCashCountAdjustmentWriter::class)->prepare($principal,$id,
+                        $data['reference'],$data['classification'],$data['reason'],$data['evidence'],$data['operation_uuid'],now()->toDateTimeImmutable());
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
+            $treasuryHttp($adjustmentPath,$adjustmentPayload,$treasuryReceiverToken)->assertStatus(409);
+            $adjustmentPermit=$issueAdjustmentPermit($receiver,$countId,$adjustmentPayload);
+            $treasuryHttp($adjustmentPath,array_replace($adjustmentPayload,['reason'=>'Changed synthetic physical surplus investigation',
+                'adjustment_permit'=>$adjustmentPermit]),$treasuryReceiverToken)->assertStatus(409);
+            $this->assertDatabaseCount('treasury_held_cash_liabilities',0);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$adjustmentPermit),'consumed_at'=>null]);
+            $adjusted = $treasuryHttp($adjustmentPath,$adjustmentPayload+['adjustment_permit'=>$adjustmentPermit],$treasuryReceiverToken)->assertOk()->json();
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$adjustmentPermit))->sole()->consumed_at);
             $lotId = (int) $adjusted['held_liability_id'];
             $this->assertGreaterThan(0, $lotId);
             $treasuryHttp($adjustmentPath, $adjustmentPayload, $treasuryReceiverToken)->assertOk()

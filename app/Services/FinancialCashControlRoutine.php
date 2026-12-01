@@ -68,6 +68,21 @@ final class FinancialCashControlRoutine
                 DECLARE v_loss_payload TEXT;
                 DECLARE v_loss_proposal BIGINT UNSIGNED;
                 DECLARE v_recovery_count INT;
+                DECLARE adjustment_ticket VARCHAR(64);
+                DECLARE adjustment_payload LONGTEXT;
+                DECLARE adjustment_doc JSON;
+                DECLARE adjustment_uuid VARCHAR(36);
+                DECLARE adjustment_epoch BIGINT UNSIGNED;
+                DECLARE adjustment_version BIGINT UNSIGNED;
+                DECLARE observed_audit BIGINT UNSIGNED;
+                DECLARE reviewed_audit BIGINT UNSIGNED;
+                DECLARE source_bytes LONGTEXT;
+                DECLARE source_hash VARCHAR(64);
+                DECLARE registry_bytes LONGTEXT;
+                DECLARE count_reference VARCHAR(150);
+                DECLARE count_evidence TEXT;
+                DECLARE review_evidence TEXT;
+                DECLARE review_actor BIGINT UNSIGNED;
                 SAVEPOINT water_cash_control;
                 ROLLBACK TO SAVEPOINT water_cash_control;
                 BEGIN
@@ -314,6 +329,19 @@ final class FinancialCashControlRoutine
                                 p_day,v_ref,v_uuid,v_evidence,p_recorded,p_recorded);
                         SET v_document = LAST_INSERT_ID();
                     ELSE
+                        IF BINARY p_kind=BINARY 'adjust' THEN
+                            IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash adjustment independent permit required';
+                            END IF;
+                            SET adjustment_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                            SET adjustment_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                            IF NOT COALESCE(REGEXP_LIKE(adjustment_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(adjustment_payload),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash adjustment independent permit required';
+                            END IF;
+                            SET adjustment_doc=CAST(adjustment_payload AS JSON);
+                            SET adjustment_uuid=JSON_UNQUOTE(JSON_EXTRACT(adjustment_doc,'$.operation_uuid'));
+                            SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(adjustment_doc,'$.record.evidence'));
+                        END IF;
                         IF NOT COALESCE(CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash observation evidence invalid';
                         END IF;
@@ -393,6 +421,30 @@ final class FinancialCashControlRoutine
                                     OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY evidence_reference = BINARY p_reference FOR UPDATE) THEN
                                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash adjustment invalid';
                                 END IF;
+                                SELECT fence_epoch INTO adjustment_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                                SELECT version INTO adjustment_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                                SELECT reference,evidence INTO count_reference,count_evidence FROM treasury_cash_counts WHERE id=v_count FOR UPDATE;
+                                SELECT reviewed_by,evidence INTO review_actor,review_evidence FROM treasury_cash_count_reviews WHERE id=v_review FOR UPDATE;
+                                SELECT id INTO observed_audit FROM audit_events WHERE event='treasury.cash_count_recorded'
+                                    AND entity_type='treasury_cash_count' AND BINARY entity_id=BINARY CAST(v_count AS CHAR)
+                                    AND actor_user_id=v_counter AND source='internal' FOR UPDATE;
+                                SELECT id INTO reviewed_audit FROM audit_events WHERE event='treasury.cash_count_reviewed'
+                                    AND entity_type='treasury_cash_count_review' AND BINARY entity_id=BINARY CAST(v_review AS CHAR)
+                                    AND actor_user_id=review_actor AND source='internal' FOR UPDATE;
+                                IF NOT COALESCE(JSON_LENGTH(adjustment_doc)=14 AND observed_audit IS NOT NULL AND reviewed_audit IS NOT NULL
+                                    AND REGEXP_LIKE(adjustment_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                                    AND JSON_CONTAINS(adjustment_doc,JSON_OBJECT('operation','cash_adjustment','scope','water','currency','YER',
+                                        'actor_id',p_actor,'operation_uuid',adjustment_uuid,'effective_on',CAST(p_day AS CHAR),
+                                        'period_id',p_period,'period_version',adjustment_version,'fence_epoch',adjustment_epoch,
+                                        'ledger_hash',v_count_hash,'observed_id',observed_audit,'decision_id',reviewed_audit,
+                                        'record',JSON_OBJECT('treasury_account_id',v_account,'treasury_cash_count_id',v_count,
+                                            'treasury_cash_count_review_id',v_review,'amount_minor',v_variance,'classification',p_classification,
+                                            'reference',p_reference,'reason',p_reason,'evidence',p_evidence,'approved_by',p_actor)))
+                                    AND BINARY CAST(JSON_EXTRACT(adjustment_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0)
+                                    OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY adjustment_uuid FOR UPDATE) THEN
+                                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash adjustment permit state invalid';
+                                END IF;
+                                CALL financial_consume_operation_permit(adjustment_ticket,'cash_adjustment',p_actor,p_period,SHA2(adjustment_payload,256));
                                 INSERT INTO treasury_cash_adjustments (treasury_account_id,treasury_cash_count_id,treasury_cash_count_review_id,
                                     amount_minor,classification,reference,reason,evidence,approved_by,adjusted_on,created_at,updated_at)
                                     VALUES (v_account,v_count,v_review,v_variance,p_classification,p_reference,p_reason,p_evidence,p_actor,
@@ -410,6 +462,25 @@ final class FinancialCashControlRoutine
                                         'adjusted_on',CAST(p_day AS CHAR),'posting_id',v_posting,
                                         'subscriber_posting_created',JSON_EXTRACT('false','$')),
                                     'internal',p_recorded,p_recorded,p_recorded);
+                                SET source_bytes=CONCAT('{"format":1,"posting_id":"',v_posting,'","kind":"cash_count_adjustment","account_id":"',v_account,
+                                    '","amount_minor":"',v_variance,'","effective_on":"',p_day,'","reference":',JSON_QUOTE(p_reference),
+                                    ',"actor_id":"',p_actor,'","source":{"adjustment_id":"',v_document,'","classification":',JSON_QUOTE(p_classification),
+                                    ',"count_id":"',v_count,'","counted_by":"',v_counter,'","count_reference":',JSON_QUOTE(count_reference),
+                                    ',"observed_at":',JSON_QUOTE(CAST(v_observed AS CHAR)),',"counted_minor":"',v_counted,'","recorded_minor":"',v_book,
+                                    '","variance_minor":"',v_variance,'","ledger_hash":',JSON_QUOTE(v_count_hash),',"count_evidence":',JSON_QUOTE(count_evidence),
+                                    ',"review_id":"',v_review,'","reviewed_by":"',review_actor,'","review_evidence":',JSON_QUOTE(review_evidence),
+                                    ',"reason":',JSON_QUOTE(p_reason),',"evidence":',JSON_QUOTE(p_evidence),'},"currency":"YER"}');
+                                SET source_hash=SHA2(source_bytes,256);
+                                SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',adjustment_uuid,'","scope":"water","period_id":',p_period,
+                                    ',"effective_on":"',p_day,'","epoch":',adjustment_epoch,',"version":',adjustment_version,
+                                    ',"legs":[{"source_type":"treasury_posting","source_id":"',v_posting,
+                                    '","leg":"treasury","amount_minor":"',v_variance,'","currency":"YER","source_hash":"',source_hash,'"}]}');
+                                CALL financial_record_operation(adjustment_uuid,'water',p_period,p_day,adjustment_epoch,adjustment_version,
+                                    DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                                IF v_variance>0 THEN
+                                    INSERT INTO treasury_held_cash_liabilities (treasury_cash_adjustment_id,treasury_posting_id,operation_uuid,amount_minor,source_hash)
+                                    VALUES (v_document,v_posting,adjustment_uuid,v_variance,source_hash);
+                                END IF;
                             END IF;
                         END IF;
                     END IF;
@@ -419,8 +490,8 @@ final class FinancialCashControlRoutine
             END
             SQL;
         DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace(
-            ['__USER_TYPE__', '__SESSION_TYPE__'],
-            [strtoupper(bin2hex(User::class)), strtoupper(bin2hex(CashSession::class))], $sql));
+            ['__USER_TYPE__', '__SESSION_TYPE__','__SOURCE_WATERMARK__'],
+            [strtoupper(bin2hex(User::class)), strtoupper(bin2hex(CashSession::class)),CashRefundPermitIssuer::watermarkSql()], $sql));
     }
 
     public function count(array $record): int
@@ -445,9 +516,16 @@ final class FinancialCashControlRoutine
         if (! $writer->allowsMutation((int) $record['treasury_cash_count_id'], (int) $record['approved_by'])) {
             throw new \DomainException('gated_cash_count_adjustment_writer_required');
         }
-        [$id, $posting] = $this->call('adjust', (int) $record['approved_by'], (int) $record['treasury_cash_count_id'],
-            reference: $record['reference'], evidence: $record['evidence'], classification: $record['classification'],
-            reason: $record['reason'], date: $date);
+        [$uuid,$permit,$payload]=$writer->operationAuthority();
+        try {
+            [$id,$posting]=$this->call('adjust',(int)$record['approved_by'],(int)$record['treasury_cash_count_id'],
+                reference:$record['reference'],evidence:json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR),
+                classification:$record['classification'],reason:$record['reason'],date:$date);
+        } catch (\Throwable $error) {
+            throw new \DomainException('cash_adjustment_permit_rejected',0,$error);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$uuid,$operation->payload_hash,1);
         $this->verify('treasury_cash_adjustments', $id, $record + ['adjusted_on' => $date]);
         return [$id, $posting];
     }
@@ -485,9 +563,14 @@ final class FinancialCashControlRoutine
         try {
             $statement->execute([$context['period_id'], $kind, $actor, $target, $minor, $balance, $hash, $reference,
                 $evidence, $accept, $classification, $reason, $context['effective_on'], now()->utc()->format('Y-m-d H:i:s')]);
-            $row = $statement->fetch(\PDO::FETCH_ASSOC);
-            if (! $row || (int) $row['id'] <= 0) throw new \DomainException('cash_control_result_missing');
-            return [(int) $row['id'], $row['posting_id'] === null ? null : (int) $row['posting_id']];
+            $result=null;
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    if (array_key_exists('id',$row) && array_key_exists('posting_id',$row)) $result=$row;
+                }
+            } while ($statement->nextRowset());
+            if ($result===null || (int)$result['id']<=0) throw new \DomainException('cash_control_result_missing');
+            return [(int)$result['id'],$result['posting_id']===null?null:(int)$result['posting_id']];
         } finally {
             $statement->closeCursor();
         }

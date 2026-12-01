@@ -315,9 +315,10 @@ final class TreasuryCashCountService
     }
 
     /** Records a proven cause, not an arbitrary balancing plug or a complete GL journal. */
-    public function adjust(User $actor, int $id, string $reference, string $classification, string $reason, string $evidence, ?GatedCashCountAdjustmentWriter $writer = null): array
+    public function adjust(User $actor, int $id, string $reference, string $classification, string $reason, string $evidence, ?GatedCashCountAdjustmentWriter $writer = null,bool $validateOnly=false): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
+        if ($validateOnly && ($writer===null || ! $writer->allowsMutation($id,(int)$actor->id))) throw new \DomainException('gated_cash_count_adjustment_writer_required');
         $reference = mb_strtoupper(trim($reference));
         $reason = trim($reason);
         $evidence = $this->evidence($evidence);
@@ -326,7 +327,7 @@ final class TreasuryCashCountService
             || ! in_array($classification, ['confirmed_cash_loss', 'unattributed_cash_held'], true)) {
             throw ValidationException::withMessages(['adjustment' => 'يلزم تصنيف محدد وسبب مثبت ومرجع مستقل.']);
         }
-        return DB::transaction(function () use ($actor, $id, $reference, $classification, $reason, $evidence, $writer): array {
+        return DB::transaction(function () use ($actor, $id, $reference, $classification, $reason, $evidence, $writer,$validateOnly): array {
             // Serialize against scope configuration and require the registered writer.
             $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
             if ($scope && ! ($writer !== null && $writer->allowsMutation($id, (int) $actor->id))) {
@@ -398,6 +399,11 @@ final class TreasuryCashCountService
                 || DB::table('late_receipt_reviews')->where('evidence_reference', $reference)->exists(),
                 409, 'مرجع التسوية مستخدم مسبقاً.');
             $date = today()->toDateString();
+            if ($validateOnly) {
+                $record['treasury_cash_count_review_id']=(int)$record['treasury_cash_count_review_id'];
+                $record['approved_by']=(int)$record['approved_by'];
+                return ['record'=>$record];
+            }
             if (FinancialCashControlRoutine::enabled()) {
                 if ($writer === null) throw new \DomainException('gated_cash_count_adjustment_writer_required');
                 [$adjustmentId, $postingId] = app(FinancialCashControlRoutine::class)->adjust($record, $date, $writer);
