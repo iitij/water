@@ -183,6 +183,7 @@ class PaymentController extends ApiController
             'reason' => ['required', 'string', 'min:10', 'max:1000'],
             'operation_uuid' => ['nullable', 'uuid'],
             'intent_uuid' => ['nullable', 'uuid'],
+            'void_permit' => ['nullable', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
 
         $intent = isset($data['intent_uuid']) ? strtolower($data['intent_uuid']) : null;
@@ -194,7 +195,7 @@ class PaymentController extends ApiController
         $result = $candidate
             ? $this->voidCandidateCall(fn () => app(\App\Services\GatedReceiptVoidWriter::class)->request(
                 $request->user(), $id, (string) $data['reason'], now()->toDateTimeImmutable(),
-                isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null, $intent))
+                isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null, $intent, $data['void_permit'] ?? null))
             : $paymentService->requestVoid(
                 $payment, (string) $data['reason'], $request->user()->id,
                 $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api',
@@ -275,6 +276,7 @@ class PaymentController extends ApiController
             'notes' => ['nullable', 'string', 'max:1000'],
             ...($candidate ? [
                 'request_id' => ['required', 'integer', 'min:1'],
+                'void_permit' => ['nullable', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
                 'operation_uuid' => [\Illuminate\Validation\Rule::requiredIf($request->boolean('approve')), 'nullable', 'uuid'],
             ] : []),
         ]);
@@ -285,7 +287,7 @@ class PaymentController extends ApiController
                 $request->user(), $id, (bool) $data['approve'], $data['notes'] ?? null,
                 now()->toDateTimeImmutable(),
                 isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null,
-                (int) $data['request_id']))['payment']
+                (int) $data['request_id'], $data['void_permit'] ?? null))['payment']
             : $paymentService->decideVoidRequest(
                 $payment, (bool) $data['approve'], $request->user(), $data['notes'] ?? null,
                 $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api',
