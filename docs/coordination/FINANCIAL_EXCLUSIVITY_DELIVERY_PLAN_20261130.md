@@ -461,3 +461,8 @@ All three workflows passed at e936458b35b3322a5a9e7244eaf7d100170e437a (46724791
 ## Meter birth rejection localization (2026-12-01)
 
 098ea76: review and integration succeeded; full-schema reached 2,051 assertions, signed subscriber birth succeeded, and signed meter birth returned HTTP 409 at line 4090. The output did not expose the internal cause. Add a direct valid-permit SQL probe with rollback in the existing synthetic fixture before signed transport; preserve the exception chain for the two synthetic positive birth HTTP requests only. This distinguishes procedure rejection from authority transport without changing application error redaction, authorization, or acceptance requirements. CI pending. Meter birth is not accepted; no production writes.
+
+
+## Meter code collation correction (2026-12-01)
+
+cff91fa review and integration passed; direct valid-permit SQL probe failed at 2,040 assertions with MySQL 1267 (utf8mb4_unicode_ci vs utf8mb4_0900_ai_ci). Explicitly compare the incoming meter code using the Laravel column collation, retaining case/accent-insensitive uniqueness and the unique index. Add an independent valid-permit negative probe for a case-equivalent existing meter code, requiring exact business rejection 1644 and no meter or permit consumption. Existing positive SQL rollback and signed transport acceptance remain mandatory. No permission changes, production changes, or historical corrections. CI pending.

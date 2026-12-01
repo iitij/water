@@ -4094,6 +4094,37 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ->assertStatus(409);
                 $this->assertDatabaseMissing('meters',['subscriber_id'=>$autoSubscriber->id]);
                 $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$meterReply['permit']),'consumed_at'=>null]);
+                // Exercise the table's case-insensitive unique code comparison with
+                // a separately issued permit, not a byte-sensitive approximation.
+                $duplicateMeterInput=array_replace($meterInput,[
+                    'unique_code'=>'qa-full-schema-meter','sync_uuid'=>'5f57a37b-5128-473b-851b-91751c9c9558']);
+                $duplicateMeterReply=$issueIndependentPermit($actor,function() use ($duplicateMeterInput,$meterHeaders) {
+                    app('auth')->forgetGuards();
+                    return $this->postJson('/api/financial-authority/reading-invoice',['meter'=>$duplicateMeterInput],$meterHeaders)
+                        ->assertOk()->assertJsonPath('operation','meter_birth')->json();
+                });
+                DB::beginTransaction();
+                try {
+                    $duplicateDoc=app(\App\Services\MeterBirthPermitIssuer::class)->locked($actor,$duplicateMeterInput);
+                    $duplicateProbe=DB::connection()->getPdo()->prepare('CALL financial_create_meter(?,?,?,?,?,?,?,?,?,?)');
+                    try {
+                        $duplicateProbe->execute([(int)$actor->id,$duplicateMeterInput['subscriber_id'],$duplicateMeterInput['unique_code'],
+                            $duplicateMeterInput['path_number'],$duplicateMeterInput['initial_reading'],$duplicateMeterInput['installed_at'],
+                            $duplicateMeterInput['status'],now()->utc()->format('Y-m-d H:i:s'),$duplicateMeterReply['permit'],
+                            \App\Services\CashRefundPermitIssuer::payload($duplicateDoc)]);
+                        $this->fail('Case-equivalent meter code was accepted.');
+                    } catch (\PDOException $error) {
+                        $this->assertSame(1644,(int)$error->errorInfo[1]);
+                        $this->assertSame('Meter birth destination unavailable',$error->errorInfo[2]);
+                    } finally {
+                        $duplicateProbe->closeCursor();
+                    }
+                    $this->assertDatabaseMissing('meters',['subscriber_id'=>$autoSubscriber->id]);
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$duplicateMeterReply['permit']),
+                        'consumed_at'=>null,'meter_birth_uuid'=>null]);
+                } finally {
+                    DB::rollBack();
+                }
                 // Isolate the real SQL procedure from the signed HTTP transport.
                 // A valid independent permit must succeed, and rolling back the
                 // probe must remove both the meter and its consumed UUID receipt.

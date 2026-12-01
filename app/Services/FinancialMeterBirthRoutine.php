@@ -17,6 +17,9 @@ final class FinancialMeterBirthRoutine
     {
         if (!app()->environment(['testing','staging']) || DB::getDriverName()!=='mysql')
             throw new \LogicException('Meter birth requires candidate MySQL.');
+        // Match the Laravel meter code column's case/accent-insensitive collation.
+        // MySQL routine parameters inherit the schema default, not table collation.
+        // Keep the unique index as the final guard; never use BINARY for code uniqueness.
         $sql=<<<'SQL'
             (IN p_actor BIGINT UNSIGNED, IN p_subscriber BIGINT UNSIGNED, IN p_code VARCHAR(50),
              IN p_path INT UNSIGNED, IN p_initial DECIMAL(12,2), IN p_installed DATE, IN p_status VARCHAR(20),
@@ -93,7 +96,8 @@ final class FinancialMeterBirthRoutine
                         SET created_id=replay_id;
                     ELSE
                         IF p_installed<start_value OR p_installed>day_value
-                            OR EXISTS(SELECT 1 FROM meters WHERE subscriber_id=p_subscriber OR unique_code=p_code FOR UPDATE)
+                            OR EXISTS(SELECT 1 FROM meters WHERE subscriber_id=p_subscriber
+                                OR unique_code=CONVERT(p_code USING utf8mb4) COLLATE utf8mb4_unicode_ci FOR UPDATE)
                             OR (p_path IS NOT NULL AND EXISTS(SELECT 1 FROM meters m JOIN subscribers s ON s.id=m.subscriber_id
                                 WHERE s.square_id=square_value AND m.path_number=p_path AND m.removed_at IS NULL
                                 AND m.deleted_at IS NULL FOR UPDATE)) THEN
