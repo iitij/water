@@ -23,27 +23,58 @@ final class FinancialAdminActionProof
             'cash_count'=>['counted_amount','reference','evidence'],
             'cash_review'=>['accept','evidence'],
             'cash_adjustment'=>['operation_uuid','reference','classification','reason','evidence'],
+            'cash_session_decision'=>['approve','notes'],
+            'cash_handover'=>['operation_uuid','amount','reference','received_on','evidence','treasury_account_id'],
+            'shortage_propose_recover'=>['account_id','amount','reference','evidence','operation_uuid'],
+            'custody_shortage_recovery'=>['operation_uuid'],
+            'shortage_propose_loss'=>['reason','evidence'],
+            'shortage_approve_loss'=>[],
+            'collection_late_reject'=>['approve','evidence'],
             default=>throw new DomainException('admin_action_kind'),
         };
         if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
             throw new DomainException('admin_action_fields');
         foreach ($data as $key=>$value) {
-            if ($key==='accept') {
+            if (in_array($key,['accept','approve'],true)) {
                 if (!is_bool($value)) throw new DomainException('admin_action_fields');
+            } elseif (in_array($key,['account_id','treasury_account_id'],true)) {
+                if (!is_int($value) || $value<=0) throw new DomainException('admin_action_fields');
+            } elseif ($key==='notes' && $value===null) {
+                continue;
             } elseif (!is_string($value)) throw new DomainException('admin_action_fields');
             else $data[$key]=trim($value);
         }
-        if ($action==='cash_adjustment') $data['operation_uuid']=strtolower($data['operation_uuid']);
+        if (isset($data['operation_uuid'])) $data['operation_uuid']=strtolower($data['operation_uuid']);
+        if (array_key_exists('notes',$data) && $data['notes']==='') $data['notes']=null;
+        if ($action==='collection_late_reject' && $data['approve']!==false) throw new DomainException('admin_action_fields');
         $path=match($action) {
             'cash_count'=>'api/treasury/accounts/'.$id.'/cash-counts',
             'cash_review'=>'api/treasury/cash-counts/'.$id.'/review',
             'cash_adjustment'=>'api/treasury/cash-counts/'.$id.'/adjustment',
+            'cash_session_decision'=>'api/cash-sessions/'.$id.'/approve',
+            'cash_handover'=>'api/cash-sessions/'.$id.'/handovers',
+            'shortage_propose_recover'=>'api/cash-sessions/'.$id.'/shortage/recovery-proposals',
+            'custody_shortage_recovery'=>'api/cash-sessions/'.$id.'/shortage/recovery-approval',
+            'shortage_propose_loss'=>'api/cash-sessions/'.$id.'/shortage/loss-proposal',
+            'shortage_approve_loss'=>'api/cash-sessions/'.$id.'/shortage/loss-approval',
+            'collection_late_reject'=>'api/late-receipt-reviews/'.$id.'/decide',
         };
         $args=match($action) {
             'cash_count'=>['id'=>$id,'amount'=>$data['counted_amount'],'reference'=>$data['reference'],'evidence'=>$data['evidence']],
             'cash_review'=>['id'=>$id,'accept'=>$data['accept'],'evidence'=>$data['evidence']],
             'cash_adjustment'=>['id'=>$id,'uuid'=>$data['operation_uuid'],'reference'=>$data['reference'],'classification'=>$data['classification'],
                 'reason'=>$data['reason'],'evidence'=>$data['evidence']],
+            'cash_session_decision'=>['id'=>$id,'approve'=>$data['approve'],'notes'=>$data['notes']],
+            'cash_handover'=>['uuid'=>$data['operation_uuid'],'day'=>$data['received_on'],
+                'amount'=>\App\Support\CashCustodyAmounts::sessionDecimal(\App\Support\CashCustodyAmounts::input($data['amount'],'amount',\App\Support\DecimalDomain::D14,1)),
+                'reference'=>$data['reference'],'evidence'=>$data['evidence'],'session_id'=>$id,'account_id'=>$data['treasury_account_id']],
+            'shortage_propose_recover'=>['id'=>$id,'account_id'=>$data['account_id'],'reference'=>$data['reference'],
+                'evidence'=>$data['evidence'],'uuid'=>$data['operation_uuid'],
+                'minor'=>\App\Support\CashCustodyAmounts::input($data['amount'],'amount',minimum:1,digitsOnly:true)],
+            'custody_shortage_recovery'=>['id'=>$id,'uuid'=>$data['operation_uuid']],
+            'shortage_propose_loss'=>['id'=>$id,'reason'=>$data['reason'],'evidence'=>$data['evidence']],
+            'shortage_approve_loss'=>['id'=>$id],
+            'collection_late_reject'=>['id'=>$id,'evidence'=>$data['evidence']],
         };
         return ['path'=>$path,'body'=>$data,'authority'=>['financial_request'=>['operation'=>$action,'arguments'=>$args]]];
     }
@@ -123,7 +154,7 @@ final class FinancialAdminActionProof
     {
         if (config('database.financial_http_write_worker')!==true) throw new DomainException('admin_action_runtime_role');
         $p=self::decode($request);
-        if (!preg_match('/\Aapi\/treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];
@@ -134,7 +165,8 @@ final class FinancialAdminActionProof
         if (config('database.financial_refund_verifier_worker')!==true || $request->path()!==ReadingInvoiceAuthorityEndpoint::PATH)
             throw new DomainException('admin_action_authority_role');
         $p=self::decode($request);
-        if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment'],true)
+        if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment','cash_session_decision','cash_handover',
+                'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject'],true)
             || !hash_equals($p['authority'],self::hash($body)) || !hash_equals($p['authority'],self::hash($request->json()->all())))
             throw new DomainException('admin_action_authority_binding');
         return $p['actor'];

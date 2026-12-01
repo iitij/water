@@ -24,7 +24,7 @@ final class FinancialAdminBridgeBoundary
         $path=$request->path();
         $method=$request->getRealMethod();
         abort_unless($method===$request->method(),403);
-        $pages=['admin','admin/login','admin/treasury-cash-adjustments'];
+        $pages=['admin','admin/login','admin/treasury-cash-adjustments','admin/cash-sessions'];
         if ($method==='GET' && in_array($path,$pages,true)) return $next($request);
         if ($method==='POST' && $path==='admin/logout') return $next($request);
         $prefix=ltrim(app('livewire')->getUriPrefix(),'/');

@@ -65,7 +65,12 @@ final class ReadingInvoiceAuthorityEndpoint
                     abort_unless($actor && !$actor->isDisabled(),403);
                     $actor->setRelation('roles',$actor->roles()->lockForUpdate()->get());
                     abort_unless($actor->hasRole('super_admin'),403);
-                    return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
+                    auth('sanctum')->setUser($actor);
+                    try {
+                        return $this->financialPermit($actor,$data['financial_request'],$issuer,$connection);
+                    } finally {
+                        app('auth')->forgetGuards();
+                    }
                 }
                 $token=PersonalAccessToken::query()->lockForUpdate()->find($id);
                 $expiration=config('sanctum.expiration');

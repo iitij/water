@@ -47,7 +47,11 @@ final class CustodyShortageActions
                 ->action(function (CashSession $record, array $data): void {
                     $actor = self::actor($record);
                     $minor = CashCustodyAmounts::input($data['amount'], 'amount', minimum: 1, digitsOnly: true);
-                    self::run(fn () => app(CustodyShortageRecoveryProposal::class)->propose($actor, (int) $record->id,
+                    self::run(fn () => config('database.financial_admin_bridge_worker')===true
+                        ?app(\App\Services\FinancialAdminBridge::class)->execute('shortage_propose_recover',(int)$record->id,[
+                            'account_id'=>(int)$data['account_id'],'amount'=>(string)$data['amount'],'reference'=>$data['reference'],
+                            'evidence'=>$data['evidence'],'operation_uuid'=>$data['operation_uuid']])
+                        :app(CustodyShortageRecoveryProposal::class)->propose($actor, (int) $record->id,
                         (int) $data['account_id'], $data['reference'], $data['evidence'], strtolower($data['operation_uuid']),
                         now()->toDateTimeImmutable(), $minor), 'تم حفظ طلب الاسترداد دون ترحيل نقدي');
                 }),
@@ -62,7 +66,10 @@ final class CustodyShortageActions
                 ->requiresConfirmation()
                 ->action(function (CashSession $record, array $data): void {
                     $actor = self::actor($record);
-                    self::run(fn () => app(CustodyShortageRecoveryWriter::class)->approve($actor, (int) $record->id,
+                    self::run(fn () => config('database.financial_admin_bridge_worker')===true
+                        ?app(\App\Services\FinancialAdminBridge::class)->execute('custody_shortage_recovery',(int)$record->id,[
+                            'operation_uuid'=>$data['operation_uuid']])
+                        :app(CustodyShortageRecoveryWriter::class)->approve($actor, (int) $record->id,
                         now()->toDateTimeImmutable(), strtolower($data['operation_uuid'])), 'تم اعتماد الاسترداد وترحيله');
                 }),
             Action::make('propose_shortage_loss')
@@ -75,7 +82,10 @@ final class CustodyShortageActions
                 ->requiresConfirmation()
                 ->action(function (CashSession $record, array $data): void {
                     $actor = self::actor($record);
-                    self::run(fn () => app(CustodyShortageLossDecision::class)->propose($actor, (int) $record->id,
+                    self::run(fn () => config('database.financial_admin_bridge_worker')===true
+                        ?app(\App\Services\FinancialAdminBridge::class)->execute('shortage_propose_loss',(int)$record->id,[
+                            'reason'=>$data['reason'],'evidence'=>$data['evidence']])
+                        :app(CustodyShortageLossDecision::class)->propose($actor, (int) $record->id,
                         $data['reason'], $data['evidence'], now()->toDateTimeImmutable()), 'تم حفظ اقتراح الخسارة للمراجعة');
                 }),
             Action::make('approve_shortage_loss')
@@ -85,7 +95,9 @@ final class CustodyShortageActions
                 ->requiresConfirmation()
                 ->action(function (CashSession $record): void {
                     $actor = self::actor($record);
-                    self::run(fn () => app(CustodyShortageLossDecision::class)->approve($actor, (int) $record->id,
+                    self::run(fn () => config('database.financial_admin_bridge_worker')===true
+                        ?app(\App\Services\FinancialAdminBridge::class)->execute('shortage_approve_loss',(int)$record->id,[])
+                        :app(CustodyShortageLossDecision::class)->approve($actor, (int) $record->id,
                         now()->toDateTimeImmutable()), 'تم إثبات الخسارة دون حركة نقدية');
                 }),
         ];
