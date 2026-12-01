@@ -363,8 +363,8 @@ final class FinancialReceiptLifecycleRoutine
                             AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
                         IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
                         SET invoice_value=next_invoice;
-                        CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,day_value,p_stamp);
-                        CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,day_value,p_stamp);
+                        CALL financial_apply_invoice_projection(p_period,invoice_value,'allocation',NULL,NULL,day_value,p_stamp);
+                        CALL financial_apply_invoice_projection(p_period,invoice_value,'status',NULL,NULL,day_value,p_stamp);
                     END LOOP;
                     CALL financial_refresh_subscriber_balance(subscriber_value,p_period);
                     IF meter_value IS NOT NULL THEN

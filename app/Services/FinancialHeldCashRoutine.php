@@ -600,8 +600,8 @@ final class FinancialHeldCashRoutine
                                             AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>credit_invoice;
                                         IF credit_next_invoice IS NULL THEN LEAVE credit_invoice_loop; END IF;
                                         SET credit_invoice=credit_next_invoice;
-                                        CALL financial_transition_invoice(p_period,credit_invoice,'allocation',NULL,NULL,p_day,p_recorded);
-                                        CALL financial_transition_invoice(p_period,credit_invoice,'status',NULL,NULL,p_day,p_recorded);
+                                        CALL financial_apply_invoice_projection(p_period,credit_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                        CALL financial_apply_invoice_projection(p_period,credit_invoice,'status',NULL,NULL,p_day,p_recorded);
                                     END LOOP;
                                     SELECT id INTO credit_ledger FROM transactions WHERE HEX(reference_type)='__CREDIT_TYPE__'
                                         AND reference_id=v_result AND type='held_cash_credit' AND deleted_at IS NULL FOR UPDATE;

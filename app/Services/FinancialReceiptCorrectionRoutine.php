@@ -521,8 +521,8 @@ final class FinancialReceiptCorrectionRoutine
                                     AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>transfer_invoice;
                                 IF transfer_next_invoice IS NULL THEN LEAVE incident_invoice_loop; END IF;
                                 SET transfer_invoice=transfer_next_invoice;
-                                CALL financial_transition_invoice(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
-                                CALL financial_transition_invoice(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
+                                CALL financial_apply_invoice_projection(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                CALL financial_apply_invoice_projection(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
                             END LOOP;
                             IF EXISTS (SELECT 1 FROM invoices WHERE subscriber_id=subscriber_value AND deleted_at IS NULL
                                 AND status NOT IN ('draft','cancelled') AND amount_paid<total_amount FOR UPDATE) THEN
@@ -1129,8 +1129,8 @@ final class FinancialReceiptCorrectionRoutine
                                     AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>transfer_invoice;
                                 IF transfer_next_invoice IS NULL THEN LEAVE refund_invoice_loop; END IF;
                                 SET transfer_invoice=transfer_next_invoice;
-                                CALL financial_transition_invoice(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
-                                CALL financial_transition_invoice(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
+                                CALL financial_apply_invoice_projection(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                CALL financial_apply_invoice_projection(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
                             END LOOP;
                             IF EXISTS (SELECT 1 FROM invoices WHERE subscriber_id=subscriber_value AND deleted_at IS NULL
                                 AND status NOT IN ('draft','cancelled') AND amount_paid<total_amount FOR UPDATE) THEN
@@ -1254,8 +1254,8 @@ final class FinancialReceiptCorrectionRoutine
                                     AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>transfer_invoice;
                                 IF transfer_next_invoice IS NULL THEN LEAVE transfer_invoice_loop; END IF;
                                 SET transfer_invoice=transfer_next_invoice;
-                                CALL financial_transition_invoice(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
-                                CALL financial_transition_invoice(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
+                                CALL financial_apply_invoice_projection(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                CALL financial_apply_invoice_projection(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
                             END LOOP;
                             SET transfer_pass=transfer_pass+1;
                         END WHILE;

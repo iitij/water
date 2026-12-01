@@ -234,7 +234,7 @@ final class FinancialInvoiceProjectionRoutine
         $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
         DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
-                IF BINARY p_action IN (BINARY 'cancel',BINARY 'prove_issue') THEN
+                IF NOT COALESCE(BINARY p_action=BINARY 'status',0) THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice monetary transition requires atomic operation';
                 END IF;
                 CALL financial_apply_invoice_projection(p_period,p_id,p_action,p_actor,p_reason,p_day,p_recorded);
@@ -334,8 +334,8 @@ final class FinancialInvoiceProjectionRoutine
                             AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
                         IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
                         SET invoice_value=next_invoice;
-                        CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,p_day,p_stamp);
-                        CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,p_day,p_stamp);
+                        CALL financial_apply_invoice_projection(p_period,invoice_value,'allocation',NULL,NULL,p_day,p_stamp);
+                        CALL financial_apply_invoice_projection(p_period,invoice_value,'status',NULL,NULL,p_day,p_stamp);
                     END LOOP;
                     CALL financial_refresh_meter_balance(meter_value,p_period);
                     SELECT id INTO ledger_value FROM transactions WHERE reference_id=p_id AND HEX(reference_type)='__INVOICE_TYPE__'
@@ -440,15 +440,17 @@ final class FinancialInvoiceProjectionRoutine
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
-        $stamp = $action === 'cancel' ? $invoice->getAttributes()['voided_at'] : now()->utc()->format('Y-m-d H:i:s');
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?)');
-        try {
-            $statement->execute([$context['period_id'], $invoice->id, $action,
-                $action === 'cancel' ? $invoice->voided_by : null,
-                $action === 'cancel' ? $invoice->void_reason : null,
-                today()->toDateString(), $stamp]);
-        } finally {
-            $statement->closeCursor();
+        // Amount and cancellation projections must already exist in the
+        // atomic financial parent. Status-only refresh remains a separate
+        // derived operation because invoices can become overdue with time.
+        if ($action==='status') {
+            $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?)');
+            try {
+                $statement->execute([$context['period_id'], $invoice->id, $action,
+                    null, null, today()->toDateString(), now()->utc()->format('Y-m-d H:i:s')]);
+            } finally {
+                $statement->closeCursor();
+            }
         }
         $actual = Invoice::query()->findOrFail($invoice->id);
         foreach ($invoice->getDirty() as $key => $value) {

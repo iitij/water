@@ -230,8 +230,8 @@ final class FinancialInvoiceDocumentRoutine
                             AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
                         IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
                         SET invoice_value=next_invoice;
-                        CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,p_date,p_recorded);
-                        CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,p_date,p_recorded);
+                        CALL financial_apply_invoice_projection(p_period,invoice_value,'allocation',NULL,NULL,p_date,p_recorded);
+                        CALL financial_apply_invoice_projection(p_period,invoice_value,'status',NULL,NULL,p_date,p_recorded);
                     END LOOP;
                     CALL financial_apply_source_ledger('invoice',doc_id,CONCAT('إصدار فاتورة رقم ',p_number),p_recorded,p_period);
                     CALL financial_refresh_meter_balance(p_meter,p_period);

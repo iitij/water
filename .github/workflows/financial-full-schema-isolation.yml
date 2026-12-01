@@ -137,7 +137,6 @@ jobs:
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_cash_control TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_held_cash TO 'water_full_runtime'@'%';
           GRANT EXECUTE ON PROCEDURE water_test.financial_record_collection_evidence TO 'water_full_runtime'@'%';
-          GRANT EXECUTE ON PROCEDURE water_test.financial_post_treasury_source TO 'water_full_runtime'@'%';
           GRANT INSERT ON water_test.financial_carry_terms TO 'water_full_review'@'%';
           GRANT INSERT ON water_test.financial_carry_reviews TO 'water_full_review'@'%';
           GRANT INSERT ON water_test.custody_recoverable_proposals TO 'water_full_review'@'%';

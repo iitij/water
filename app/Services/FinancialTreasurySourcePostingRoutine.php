@@ -189,15 +189,14 @@ final class FinancialTreasurySourcePostingRoutine
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context=FinancialWriteGate::currentContext();
-        $stmt=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?,?,?,?,?,?,?)');
-        try {
-            $stmt->execute([$context['period_id'],'reserve_surplus',$actor,$account,$handover->id,
-                $context['effective_on'],now()->utc()->format('Y-m-d H:i:s')]);
-            $id=(int) $stmt->fetchColumn();
-        } finally {
-            $stmt->closeCursor();
+        $proof=\App\Models\AuditEvent::query()->where('event','financial.handover_surplus_reserved')
+            ->where('entity_type',CashHandover::class)->where('entity_id',(string)$handover->id)
+            ->lockForUpdate()->sole();
+        if ((int)$proof->actor_user_id!==$actor || (int)($proof->after['account_id']??0)!==$account
+            || $handover->received_on->toDateString()!==$context['effective_on']) {
+            throw new \DomainException('treasury_atomic_surplus_proof_required');
         }
-        return \App\Models\AuditEvent::query()->findOrFail($id);
+        return $proof;
     }
 
     public function post(array $record, User $actor, CashHandover|PaymentRefund $source,
@@ -212,17 +211,12 @@ final class FinancialTreasurySourcePostingRoutine
         if (! $allowed || $context['effective_on'] !== $record['effective_on']) {
             throw new \DomainException('gated_treasury_source_posting_required');
         }
-        $stmt=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?,?,?,?,?,?,?)');
-        try {
-            $stmt->execute([$context['period_id'],$record['kind'],$actor->id,$account,$source->id,
-                $record['effective_on'],now()->utc()->format('Y-m-d H:i:s')]);
-            $result=$stmt->fetch(\PDO::FETCH_ASSOC);
-            if (! $result || (int) $result['id']<=0) throw new \DomainException('treasury_source_posting_result_missing');
-            $id=(int) $result['id'];
-        } finally {
-            $stmt->closeCursor();
-        }
-        $row=DB::table('treasury_postings')->where('id',$id)->lockForUpdate()->sole();
+        // The handover/refund parent must have posted the source atomically.
+        // Never reconstruct missing monetary effects from a separate call.
+        $column=$source instanceof CashHandover ? 'cash_handover_id' : 'payment_refund_id';
+        $row=DB::table('treasury_postings')->where($column,$source->id)->lockForUpdate()->first();
+        if ($row===null) throw new \DomainException('treasury_atomic_source_posting_required');
+        $id=(int)$row->id;
         foreach ($record+['posted_by'=>$actor->id] as $key=>$value) {
             if ($value===null ? $row->$key!==null : (string) $row->$key!==(string) $value) {
                 throw new \DomainException('treasury_source_posting_result_mismatch');

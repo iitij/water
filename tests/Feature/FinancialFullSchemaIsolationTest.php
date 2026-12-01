@@ -1320,6 +1320,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     }
                 }
             }
+            $treasurySourceBefore=DB::table('treasury_postings')->orderBy('id')->get()->all();
+            $treasuryAuditBefore=DB::table('audit_events')->orderBy('id')->get()->all();
+            foreach (['cash_handover','payment_refund','reserve_surplus'] as $sourceKind) {
+                try {
+                    DB::transaction(fn()=>DB::statement('CALL financial_post_treasury_source(?,?,?,?,?,?,?)',[
+                        $projectionPeriod,$sourceKind,$actor->id,1,1,'2026-11-25','2026-11-25 08:30:00']));
+                    $this->fail('Standalone treasury source posting was accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1370,(int)$error->errorInfo[1]);
+                }
+                $this->assertEquals($treasurySourceBefore,DB::table('treasury_postings')->orderBy('id')->get()->all());
+                $this->assertEquals($treasuryAuditBefore,DB::table('audit_events')->orderBy('id')->get()->all());
+            }
             // A disposable migration connection can simulate lost protection.
             // Valid runtime grants alone must not permit a posting callback.
             $db->setDefaultConnection($admin);
@@ -3983,6 +3996,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     ['financial_apply_source_ledger', ['invoice_reversal', $reversalInvoice->id, 'QA private invoice reversal', $cancelStamp, $voidPeriod], 1370],
                     ['financial_transition_invoice', [$voidPeriod, $reversalInvoice->id, 'cancel', $actor->id,
                         $cancel['reason'], '2027-01-31', $cancelStamp], 1644],
+                    ['financial_transition_invoice', [$voidPeriod, $reversalInvoice->id, 'allocation', null,
+                        null, '2027-01-31', $cancelStamp], 1644],
+                    ['financial_apply_invoice_projection', [$voidPeriod, $reversalInvoice->id, 'allocation', null,
+                        null, '2027-01-31', $cancelStamp], 1370],
                     ['financial_apply_invoice_projection', [$voidPeriod, $reversalInvoice->id, 'cancel', $actor->id,
                         $cancel['reason'], '2027-01-31', $cancelStamp], 1370],
                 ] as [$routine, $arguments, $code]) {
