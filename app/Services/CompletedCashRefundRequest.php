@@ -264,11 +264,11 @@ final class CompletedCashRefundRequest
         return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,$supersedesId,$permit,null);
     }
 
-    public function prepareProposal(User $actor,string $uuid,int $countId,string $classification,string $evidence,DateTimeImmutable $now): string
+    public function prepareProposal(User $actor,string $uuid,int $countId,string $classification,string $evidence,DateTimeImmutable $now,?int $supersedesId=null): string
     {
         self::authenticated($actor);
         $connection=app(RefundSourcePermitIssuer::class)->enter();
-        return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,null,null,$connection)['permit'];
+        return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,$supersedesId,null,$connection)['permit'];
     }
 
     private function proposalProcess(User $actor,string $uuid,int $countId,string $classification,string $evidence,
@@ -289,7 +289,7 @@ final class CompletedCashRefundRequest
 
     /** Private only: aggregate variance may be supplied solely by the complete group writer. */
     private function proposeResolutionLocked(User $actor, string $uuid, int $countId, string $classification,
-        string $evidence, string $date, ?int $supersedesId, ?int $aggregateVariance = null, ?string $groupRevisionHash = null,?string $permit=null,?int $verifier=null): array
+        string $evidence, string $date, ?int $supersedesId, ?int $aggregateVariance = null, ?string $groupRevisionHash = null,?string $permit=null,?int $verifier=null,bool $planOnly=false): array
     {
         FinancialWriteGate::currentContext();
         if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -397,9 +397,20 @@ final class CompletedCashRefundRequest
                 if ($variance !== $expected || app(HeldCashRecordedLiquidityEvidence::class)->balance($p['account_id'], $date) !== $recorded) {
                     throw new DomainException('completed_refund_resolution_stale_count');
                 }
+                $binding=FinancialReceiptCorrectionRoutine::revisionBinding($previous,$groupRevisionHash);
+                if ($planOnly) return ['binding'=>$binding,'proof'=>$proof];
+                if ($groupRevisionHash!==null && FinancialCashControlRoutine::enabled()) {
+                    throw new DomainException('completed_refund_group_revision_required');
+                }
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('revise',(int)$actor->id,(int)$row->id,
+                        $binding,$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
                 if (FinancialCashControlRoutine::enabled()) {
                     $revision = app(FinancialReceiptCorrectionRoutine::class)->reviseCompletedRefund(
-                        (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence, $previous, $groupRevisionHash);
+                        (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence,$previous,$authority);
                     $actual = $revision->after;
                     if (! is_array($actual) || count($actual) !== count($proof)) {
                         throw new DomainException('completed_refund_resolution_conflict');
@@ -469,7 +480,21 @@ final class CompletedCashRefundRequest
      * reviewed workflow. No financial posting or release is performed here.
      */
     public function renewResolutionGroup(User $actor, int $accountId, array $predecessors, int $countId,
-        string $evidence, DateTimeImmutable $now): array
+        string $evidence, DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->renewGroupProcess($actor,$accountId,$predecessors,$countId,$evidence,$now,$permit,null);
+    }
+
+    public function prepareGroupRenewal(User $actor,int $accountId,array $predecessors,int $countId,
+        string $evidence,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->renewGroupProcess($actor,$accountId,$predecessors,$countId,$evidence,$now,null,$connection)['permit'];
+    }
+
+    private function renewGroupProcess(User $actor,int $accountId,array $predecessors,int $countId,
+        string $evidence,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -485,7 +510,7 @@ final class CompletedCashRefundRequest
         ksort($predecessors);
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function () use ($actor, $accountId, $predecessors, $countId, $evidence, $date, $fail): array {
+            function () use ($actor, $accountId, $predecessors, $countId, $evidence, $date, $fail,$permit,$verifier): array {
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                     throw new DomainException('gated_refund_issuance_lock');
@@ -563,11 +588,24 @@ final class CompletedCashRefundRequest
                 }
                 $groupHash = $this->proposalHash($binding);
                 $ids = [];
-                foreach ($members as $uuid => [$request, $closed, $classification, $previous]) {
-                    $result = $this->proposeResolutionLocked($actor, $uuid, $countId, $classification,
-                        $evidence, $date, $predecessors[$uuid], -$posting, $groupHash);
-                    if ($result['created'] === $replay) throw new DomainException($fail);
-                    $ids[$uuid] = $result['proposal_id'];
+                if ($verifier!==null && $replay) throw new DomainException('refund_document_permit_source');
+                if (! $replay && ($verifier!==null || FinancialCashControlRoutine::enabled())) {
+                    $plans=[];
+                    foreach ($members as $uuid => [$request,$closed,$classification,$previous]) {
+                        $plans[]=$this->proposeResolutionLocked($actor,$uuid,$countId,$classification,$evidence,$date,
+                            $predecessors[$uuid],-$posting,$groupHash,null,null,true);
+                    }
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('revise_group',(int)$actor->id,$accountId,
+                        'Completed refund group revision',['count_id'=>$countId,'members'=>$plans],$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                    $ids=app(FinancialReceiptCorrectionRoutine::class)->reviseCompletedRefundGroup($accountId,(int)$actor->id,$countId,$authority,$plans);
+                } else {
+                    foreach ($members as $uuid => [$request, $closed, $classification, $previous]) {
+                        $result = $this->proposeResolutionLocked($actor, $uuid, $countId, $classification,
+                            $evidence, $date, $predecessors[$uuid], -$posting, $groupHash);
+                        if ($result['created'] === $replay) throw new DomainException($fail);
+                        $ids[$uuid] = $result['proposal_id'];
+                    }
                 }
                 $this->verifyGroupRevisionMembership($accountId, $countId, $ids, true);
                 return ['created' => ! $replay, 'proposal_ids' => $ids, 'count_id' => $countId,

@@ -5705,7 +5705,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $db->setDefaultConnection($admin);
                 try {
                     $principals=[];
-                    foreach (['requester','decision','counter','count_reviewer','proposal','document','bytes','attest','approve'] as $role) {
+                    foreach (['requester','decision','counter','count_reviewer','proposal','renewal','document','bytes','attest','approve'] as $role) {
                         $principal=\App\Models\User::factory()->create(['role'=>'admin']);
                         $principal->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin','web'));
                         $principals[$role]=$principal;
@@ -5780,6 +5780,57 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $proposalTicket=$withVerifier(fn()=>$incidents->prepareProposal($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow));
                         $proposal=$incidents->proposeResolution($as('proposal'),$uuid,$countId,'posting_required',$proposalEvidence,$incidentNow,null,$proposalTicket);
                         $proposalIds[$uuid]=(int)$proposal['proposal_id'];
+                    }
+                    $renewedCount=$authorizedCount($as('counter'),(int)$toId,'128.15','QA-INCIDENT-RENEWAL-COUNT',
+                        'Synthetic renewed independent count of both incidents');
+                    $renewalCount=(int)$renewedCount['count']['id'];
+                    $authorizedReview($as('count_reviewer'),$renewalCount,true,'Synthetic independent review of renewed count');
+                    $renewalEvidence='Synthetic complete renewal of both incident proposals';
+                    $renewalTicket=$withVerifier(fn()=>$incidents->prepareGroupRenewal($as('renewal'),(int)$toId,$proposalIds,$renewalCount,$renewalEvidence,$incidentNow));
+                    $renewalSnapshot=fn()=>[
+                        DB::table('audit_events')->orderBy('id')->get()->all(),
+                        DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$renewalTicket))->sole(),
+                    ];
+                    $renewalBefore=$renewalSnapshot();
+                    foreach ([null,$renewalTicket] as $badTicket) {
+                        try {
+                            $incidents->renewResolutionGroup($as('renewal'),(int)$toId,$proposalIds,$renewalCount,
+                                $badTicket===null?$renewalEvidence:$renewalEvidence.' changed',$incidentNow,$badTicket);
+                            $this->fail('Unauthorized group renewal accepted.');
+                        } catch (DomainException $error) {
+                            $this->assertSame($badTicket===null?'refund_document_independent_permit_required':'refund_document_permit_rejected',$error->getMessage());
+                        }
+                        $this->assertEquals($renewalBefore,$renewalSnapshot());
+                    }
+                    $db->setDefaultConnection($admin);
+                    try {
+                        DB::unprepared("CREATE TRIGGER qa_fail_second_renewal BEFORE INSERT ON audit_events FOR EACH ROW BEGIN
+                            IF NEW.event='financial.completed_cash_refund_resolution_revised' AND NEW.entity_id LIKE '79000000-0000-4000-8000-000000000002:%' THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA second renewal failure';
+                            END IF; END");
+                    } finally { $use('runtime'); }
+                    try {
+                        try {
+                            $incidents->renewResolutionGroup($as('renewal'),(int)$toId,$proposalIds,$renewalCount,$renewalEvidence,$incidentNow,$renewalTicket);
+                            $this->fail('Partial renewal committed.');
+                        } catch (DomainException $error) {
+                            $this->assertSame('refund_document_permit_rejected',$error->getMessage());
+                        }
+                        $this->assertEquals($renewalBefore,$renewalSnapshot());
+                    } finally {
+                        $db->setDefaultConnection($admin);
+                        try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_second_renewal'); }
+                        finally { $use('runtime'); }
+                    }
+                    $renewed=$incidents->renewResolutionGroup($as('renewal'),(int)$toId,$proposalIds,$renewalCount,$renewalEvidence,$incidentNow,$renewalTicket);
+                    $this->assertTrue($renewed['created']);
+                    $this->assertCount(2,$renewed['proposal_ids']);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$renewalTicket))->sole()->consumed_at);
+                    $renewalAfter=$renewalSnapshot();
+                    $this->assertFalse($incidents->renewResolutionGroup($as('renewal'),(int)$toId,$proposalIds,$renewalCount,$renewalEvidence,$incidentNow)['created']);
+                    $this->assertEquals($renewalAfter,$renewalSnapshot());
+                    $proposalIds=$renewed['proposal_ids'];
+                    foreach ($members as $uuid=>$reference) {
                         $bytes='Synthetic independently retained cash refund document '.$uuid;
                         $docTicket=$withVerifier(fn()=>$incidents->prepareDocument($as('document'),$uuid,$proposalIds[$uuid],$reference.'-DOC',$bytes,$incidentNow));
                         $doc=$incidents->recordResolutionDocument($as('document'),$uuid,$proposalIds[$uuid],

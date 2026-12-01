@@ -26,7 +26,7 @@ final class FinancialReceiptCorrectionRoutine
             (IN p_period BIGINT UNSIGNED, IN p_kind VARCHAR(16), IN p_payment BIGINT UNSIGNED,
              IN p_actor BIGINT UNSIGNED, IN p_destination BIGINT UNSIGNED, IN p_minor BIGINT,
              IN p_reference VARCHAR(150), IN p_method VARCHAR(150), IN p_day DATE,
-             IN p_reason TEXT, IN p_evidence TEXT, IN p_recorded DATETIME)
+             IN p_reason LONGTEXT, IN p_evidence TEXT, IN p_recorded DATETIME)
             MODIFIES SQL DATA SQL SECURITY DEFINER main: BEGIN
                 DECLARE scope_value VARCHAR(64) DEFAULT NULL;
                 DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
@@ -135,6 +135,12 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE document_authority JSON;
                 DECLARE document_epoch BIGINT UNSIGNED;
                 DECLARE document_version BIGINT UNSIGNED;
+                DECLARE revision_group BOOLEAN DEFAULT FALSE;
+                DECLARE revision_members JSON;
+                DECLARE revision_member JSON;
+                DECLARE revision_index INT DEFAULT 0;
+                DECLARE revision_size INT;
+                DECLARE revision_account BIGINT UNSIGNED;
                 SAVEPOINT water_receipt_correction;
                 ROLLBACK TO SAVEPOINT water_receipt_correction;
                 BEGIN
@@ -265,7 +271,7 @@ final class FinancialReceiptCorrectionRoutine
                         SET transfer_document=CAST(source_payload AS JSON);
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(transfer_document,'$.reason'));
                     END IF;
-                    IF BINARY p_kind IN (BINARY 'request',BINARY 'close_request',BINARY 'propose',BINARY 'record_doc',BINARY 'review_doc') THEN
+                    IF BINARY p_kind IN (BINARY 'request',BINARY 'close_request',BINARY 'propose',BINARY 'record_doc',BINARY 'review_doc',BINARY 'revise',BINARY 'revise_group') THEN
                         IF NOT COALESCE(JSON_VALID(p_reason) AND JSON_LENGTH(p_reason)=2,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document independent permit required';
                         END IF;
@@ -281,7 +287,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND p_day IS NOT NULL AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
                         AND ((BINARY p_kind IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND JSON_VALID(p_reason)) OR (BINARY p_kind NOT IN (BINARY 'revise',BINARY 'record_doc',BINARY 'review_doc',BINARY 'attest_source',BINARY 'approve_batch') AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000))
                         AND CHAR_LENGTH(TRIM(p_evidence)) BETWEEN 10 AND 2000
-                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source', BINARY 'approve_batch', BINARY 'prove_transfer'), 0)
+                        AND BINARY p_kind IN (BINARY 'refund', BINARY 'transfer', BINARY 'request', BINARY 'prove_refund', BINARY 'close_request', BINARY 'propose', BINARY 'revise', BINARY 'revise_group', BINARY 'record_doc', BINARY 'review_doc', BINARY 'attest_source', BINARY 'approve_batch', BINARY 'prove_transfer'), 0)
                         OR @@SESSION.foreign_key_checks <> 1 OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt correction request invalid';
                     END IF;
@@ -294,7 +300,7 @@ final class FinancialReceiptCorrectionRoutine
                         AND NOT EXISTS (SELECT 1 FROM financial_period_closures c WHERE c.period_id = p_period FOR UPDATE)
                         AND NOT EXISTS (SELECT 1 FROM financial_close_commands j WHERE j.period_id = p_period AND j.action = 'approve' FOR UPDATE) FOR UPDATE;
                     SELECT id INTO issuer_value FROM payment_issuance_locks WHERE id = 1 FOR UPDATE;
-                    IF BINARY p_kind IN (BINARY 'request',BINARY 'close_request',BINARY 'propose',BINARY 'record_doc',BINARY 'review_doc') THEN
+                    IF BINARY p_kind IN (BINARY 'request',BINARY 'close_request',BINARY 'propose',BINARY 'record_doc',BINARY 'review_doc',BINARY 'revise',BINARY 'revise_group') THEN
                         SELECT fence_epoch INTO document_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
                         SELECT version INTO document_version FROM financial_periods WHERE id=p_period FOR UPDATE;
                         IF NOT COALESCE(JSON_LENGTH(document_authority)=11 AND JSON_CONTAINS(document_authority,JSON_OBJECT(
@@ -795,7 +801,39 @@ final class FinancialReceiptCorrectionRoutine
                         SELECT doc_value AS id;
                         LEAVE main;
                     END IF;
-                    IF BINARY p_kind IN (BINARY 'propose',BINARY 'revise') THEN
+                    IF BINARY p_kind IN (BINARY 'propose',BINARY 'revise',BINARY 'revise_group') THEN
+                        SET revision_group=(BINARY p_kind=BINARY 'revise_group');
+                        IF revision_group THEN
+                            SET revision_account=p_payment;
+                            SET revision_members=JSON_EXTRACT(document_authority,'$.document.members');
+                            SET revision_size=JSON_LENGTH(revision_members);
+                            IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
+                                OR NOT COALESCE(JSON_TYPE(revision_members)='ARRAY' AND revision_size BETWEEN 2 AND 50
+                                    AND JSON_EXTRACT(document_authority,'$.document.count_id')=p_destination
+                                    AND BINARY p_reason=BINARY 'Completed refund group revision',0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund group revision authority invalid';
+                            END IF;
+                            CALL financial_consume_operation_permit(document_ticket,'refund_doc_revise_group',p_actor,p_period,SHA2(document_payload,256));
+                        ELSE
+                            SET revision_size=1;
+                        END IF;
+                        revision_loop: WHILE revision_index<revision_size DO
+                        SET intent_value=NULL;
+                        SET predecessor_value=NULL;
+                        IF revision_group THEN
+                            SET revision_member=JSON_EXTRACT(revision_members,CONCAT('$[',revision_index,']'));
+                            SET p_kind='revise';
+                            SET p_payment=JSON_EXTRACT(revision_member,'$.proof.request_id');
+                            SET p_minor=JSON_EXTRACT(revision_member,'$.proof.supersedes_id');
+                            SET p_reference=JSON_UNQUOTE(JSON_EXTRACT(revision_member,'$.proof.operation_uuid'));
+                            SET p_method=JSON_UNQUOTE(JSON_EXTRACT(revision_member,'$.proof.classification'));
+                            SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(revision_member,'$.proof.evidence'));
+                            SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(revision_member,'$.binding'));
+                            IF NOT COALESCE(JSON_EXTRACT(revision_member,'$.proof.account_id')=revision_account
+                                AND JSON_EXTRACT(revision_member,'$.proof.count_id')=p_destination,0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund group member authority invalid';
+                            END IF;
+                        END IF;
                         IF scope_value IS NULL OR period_value IS NULL OR issuer_value IS NULL
                             OR NOT COALESCE(p_destination>0 AND ((BINARY p_kind=BINARY 'propose' AND p_minor IS NULL AND BINARY p_reason=BINARY 'Completed refund proposal')
                                 OR (BINARY p_kind=BINARY 'revise' AND p_minor>0 AND JSON_VALID(p_reason)))
@@ -862,7 +900,7 @@ final class FinancialReceiptCorrectionRoutine
                             SET group_hash=IF(JSON_TYPE(JSON_EXTRACT(p_reason,'$.group_hash'))='NULL',NULL,
                                 JSON_UNQUOTE(JSON_EXTRACT(p_reason,'$.group_hash')));
                             IF NOT COALESCE(JSON_LENGTH(p_reason)=2 AND JSON_VALID(predecessor_bytes)
-                                AND (group_hash IS NULL OR REGEXP_LIKE(group_hash,'^[0-9a-f]{64}$','c')),0) THEN
+                                AND ((NOT revision_group AND group_hash IS NULL) OR (revision_group AND REGEXP_LIKE(group_hash,'^[0-9a-f]{64}$','c'))),0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Completed refund revision input invalid';
                             END IF;
                             SELECT a.`after` INTO predecessor_value FROM audit_events a
@@ -894,7 +932,12 @@ final class FinancialReceiptCorrectionRoutine
                                 SET intent_value=JSON_SET(intent_value,'$.group_revision_hash',group_hash);
                             END IF;
                         END IF;
-                        IF BINARY p_kind=BINARY 'propose' THEN
+                        IF revision_group THEN
+                            IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(revision_member,'$.proof'),intent_value)
+                                AND JSON_CONTAINS(intent_value,JSON_EXTRACT(revision_member,'$.proof')),0) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund group revision permit mismatch';
+                            END IF;
+                        ELSE
                             IF NOT COALESCE(JSON_CONTAINS(JSON_EXTRACT(document_authority,'$.document'),intent_value)
                                 AND JSON_CONTAINS(intent_value,JSON_EXTRACT(document_authority,'$.document')),0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund document permit mismatch';
@@ -906,6 +949,8 @@ final class FinancialReceiptCorrectionRoutine
                             'completed_cash_refund_request',IF(BINARY p_kind=BINARY 'revise',CONCAT(p_reference,':',p_destination),p_reference),
                             intent_value,'internal',p_recorded,p_recorded,p_recorded);
                         SET doc_value=LAST_INSERT_ID();
+                        SET revision_index=revision_index+1;
+                        END WHILE revision_loop;
                         RELEASE SAVEPOINT water_receipt_correction;
                         SELECT doc_value AS id;
                         LEAVE main;
@@ -1543,19 +1588,48 @@ final class FinancialReceiptCorrectionRoutine
         ]));
     }
 
-    public function reviseCompletedRefund(int $requestId, string $uuid, int $actor, int $countId,
-        string $classification, string $evidence, \App\Models\AuditEvent $previous, ?string $groupHash): \App\Models\AuditEvent
+    public static function revisionBinding(\App\Models\AuditEvent $previous,?string $groupHash): string
     {
-        $context = FinancialWriteGate::currentContext();
-        $predecessor = $previous->after;
+        $predecessor=$previous->after;
         ksort($predecessor);
-        $binding = json_encode(['predecessor' => json_encode($predecessor, JSON_THROW_ON_ERROR),
-            'group_hash' => $groupHash], JSON_THROW_ON_ERROR);
+        return json_encode(['predecessor'=>json_encode($predecessor,JSON_THROW_ON_ERROR),
+            'group_hash'=>$groupHash],JSON_THROW_ON_ERROR);
+    }
+
+    public function reviseCompletedRefund(int $requestId,string $uuid,int $actor,int $countId,
+        string $classification,string $evidence,\App\Models\AuditEvent $previous,string $authority): \App\Models\AuditEvent
+    {
+        $context=FinancialWriteGate::currentContext();
         return \App\Models\AuditEvent::query()->findOrFail($this->call([
-            $context['period_id'], 'revise', $requestId, $actor, $countId, $previous->id,
-            $uuid, $classification, $context['effective_on'], $binding, $evidence,
-            now()->utc()->format('Y-m-d H:i:s'),
+            $context['period_id'],'revise',$requestId,$actor,$countId,$previous->id,
+            $uuid,$classification,$context['effective_on'],$authority,$evidence,now()->utc()->format('Y-m-d H:i:s'),
         ]));
+    }
+
+    public function reviseCompletedRefundGroup(int $accountId,int $actor,int $countId,string $authority,array $plans): array
+    {
+        $context=FinancialWriteGate::currentContext();
+        $this->call([$context['period_id'],'revise_group',$accountId,$actor,$countId,null,
+            'group renewal',null,$context['effective_on'],$authority,'Complete group renewal',now()->utc()->format('Y-m-d H:i:s')]);
+        $ids=[];
+        foreach ($plans as $plan) {
+            $proof=$plan['proof'];
+            $uuid=$proof['operation_uuid'];
+            $row=\App\Models\AuditEvent::query()->where('event','financial.completed_cash_refund_resolution_revised')
+                ->where('entity_id',$uuid.':'.$countId)->lockForUpdate()->sole();
+            $actual=$row->after;
+            if (!is_array($actual) || count($actual)!==count($proof) || (int)$row->actor_user_id!==$actor) {
+                throw new \DomainException('completed_refund_group_revision_evidence');
+            }
+            foreach ($proof as $key=>$value) {
+                if (!array_key_exists($key,$actual) || $actual[$key]!==$value) {
+                    throw new \DomainException('completed_refund_group_revision_evidence');
+                }
+            }
+            FinancialWriteGate::recordRefundDocument($row);
+            $ids[$uuid]=(int)$row->id;
+        }
+        return $ids;
     }
 
     public function proposeCompletedRefund(int $requestId, string $uuid, int $actor, int $countId,
@@ -1717,7 +1791,7 @@ final class FinancialReceiptCorrectionRoutine
             $statement->execute($parameters);
             return (int) $statement->fetchColumn();
         } catch (\PDOException $error) {
-            if (in_array($parameters[1],['request','close_request','propose','record_doc','review_doc'],true)) {
+            if (in_array($parameters[1],['request','close_request','propose','record_doc','review_doc','revise','revise_group'],true)) {
                 throw new \DomainException('refund_document_permit_rejected',0,$error);
             }
             throw $error;
