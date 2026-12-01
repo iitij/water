@@ -162,6 +162,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $connection = $issuer->enter();
                 $sourceTicket = DB::transaction(fn () => $issuer->issueLocked($connection, (int) $actor->id, $permitPeriod, $permitPayload));
                 $sourceArgs[0] = $sourceTicket;
+                [$birthTicket,$birthPayload]=DB::transaction(function () use ($issuer,$connection,$actor,$subscriber): array {
+                    $document=app(\App\Services\SubscriberBirthPermitIssuer::class)->locked($actor,[
+                        'square_id'=>$subscriber->square_id,'name'=>'QA isolated subscriber birth','status'=>'active'],$connection);
+                    $payload=\App\Services\CashRefundPermitIssuer::payload($document);
+                    return [$issuer->issueLocked($connection,(int)$actor->id,$document['period_id'],$payload,'subscriber_birth'),$payload];
+                });
             } finally {
                 config($priorVerifierSettings);
             }
@@ -369,8 +375,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $deny('UPDATE subscribers SET balance = balance WHERE 1 = 0');
             $deny('INSERT INTO subscribers (id) SELECT id FROM subscribers WHERE 1 = 0');
             try {
-                DB::statement('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?)',
-                    [$actor->id, $subscriber->square_id, 'QA denied front birth', null, null, 'active', null]);
+                DB::statement('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    [$actor->id, $subscriber->square_id, 'QA denied front birth', null, null, 'active', null,
+                        $postingNow->format('Y-m-d H:i:s'),null,null]);
                 $this->fail('Front identity gained subscriber birth procedure access.');
             } catch (QueryException $error) {
                 $this->assertSame(1370, (int) $error->errorInfo[1]);
@@ -396,20 +403,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $birthBefore = DB::table('subscribers')->orderBy('id')->get()->all();
                     DB::beginTransaction();
                     try {
-                        foreach ([0, (int) $actor->id] as $birthActor) {
-                            $statement = DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?, ?, ?, ?, ?, ?, ?)');
+                        $birthArgs=[(int)$actor->id,(int)$subscriber->square_id,'QA isolated subscriber birth',
+                            null,null,'active',null,$postingNow->format('Y-m-d H:i:s'),$birthTicket,$birthPayload];
+                        foreach ([array_replace($birthArgs,[0=>0]),array_replace($birthArgs,[8=>null]),
+                            array_replace($birthArgs,[2=>'Altered subscriber identity']),$birthArgs] as $index=>$args) {
+                            $statement=DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?,?,?,?,?,?,?,?,?,?)');
                             try {
-                                $statement->execute([$birthActor, $subscriber->square_id, 'QA isolated subscriber birth',
-                                    null, null, 'active', null]);
-                                if ($birthActor === 0) $this->fail('Subscriber birth accepted missing actor.');
-                                $birthId = (int) $statement->fetchColumn();
+                                $statement->execute($args);
+                                if ($index!==3) $this->fail('Unauthorized subscriber birth accepted.');
+                                $birthId=(int)$statement->fetchColumn();
                             } catch (\PDOException $error) {
-                                if ($birthActor !== 0) throw $error;
-                                $this->assertSame(1644, (int) $error->errorInfo[1]);
+                                if ($index===3) throw $error;
+                                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                                $this->assertEquals($birthBefore,DB::table('subscribers')->orderBy('id')->get()->all());
+                                $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$birthTicket),'consumed_at'=>null]);
                             } finally {
                                 $statement->closeCursor();
                             }
                         }
+                        $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$birthTicket))->sole()->consumed_at);
                         $birth = \App\Models\Subscriber::query()->findOrFail($birthId);
                         $this->assertSame('0.00', (string) $birth->balance);
                         $this->assertSame((int) $subscriber->square_id, (int) $birth->square_id);
@@ -420,6 +432,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         DB::rollBack();
                     }
                     $this->assertEquals($birthBefore, DB::table('subscribers')->orderBy('id')->get()->all());
+                    $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$birthTicket),'consumed_at'=>null]);
                     $identity = config('database.financial_runtime_identity');
                     try {
                         foreach ([null, 'different_runtime@%'] as $invalidIdentity) {

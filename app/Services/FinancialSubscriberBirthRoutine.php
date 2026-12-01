@@ -22,13 +22,18 @@ final class FinancialSubscriberBirthRoutine
         }
         $sql = <<<'SQL'
             (IN p_actor BIGINT UNSIGNED, IN p_square BIGINT UNSIGNED, IN p_name VARCHAR(255),
-             IN p_phone VARCHAR(50), IN p_address TEXT, IN p_status VARCHAR(20), IN p_start DATE)
+             IN p_phone VARCHAR(50), IN p_address TEXT, IN p_status VARCHAR(20), IN p_start DATE,
+             IN p_recorded DATETIME, IN p_permit CHAR(64), IN p_payload LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE scope_value VARCHAR(64) DEFAULT NULL;
                 DECLARE square_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE actor_value BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE created_id BIGINT UNSIGNED;
-                DECLARE recorded DATETIME;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE period_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE version_value BIGINT UNSIGNED;
+                DECLARE day_value DATE;
+                DECLARE permit_doc JSON;
                 SAVEPOINT water_subscriber_birth;
                 ROLLBACK TO SAVEPOINT water_subscriber_birth;
                 BEGIN
@@ -43,7 +48,7 @@ final class FinancialSubscriberBirthRoutine
                         OR @@SESSION.unique_checks <> 1 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Subscriber birth request invalid';
                     END IF;
-                    SELECT scope_key INTO scope_value FROM financial_scopes WHERE scope_key = 'water'
+                    SELECT scope_key,fence_epoch INTO scope_value,epoch_value FROM financial_scopes WHERE scope_key = 'water'
                         AND mode = 'ACTIVE' AND active_freeze_uuid IS NULL AND currency = 'YER'
                         AND timezone = 'Asia/Aden' AND calendar_version = 1 FOR UPDATE;
                     SELECT id INTO square_value FROM squares WHERE id = p_square FOR UPDATE;
@@ -69,10 +74,25 @@ final class FinancialSubscriberBirthRoutine
                         ) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Subscriber birth identity invalid';
                     END IF;
-                    SET recorded = UTC_TIMESTAMP();
+                    SET day_value=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR));
+                    SELECT id,version INTO period_value,version_value FROM financial_periods WHERE scope_key='water'
+                        AND state='OPEN' AND start_on<=day_value AND next_on>day_value FOR UPDATE;
+                    IF NOT COALESCE(period_value>0 AND REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c') AND JSON_VALID(p_payload),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth independent permit required';
+                    END IF;
+                    SET permit_doc=CAST(p_payload AS JSON);
+                    IF NOT COALESCE(JSON_LENGTH(permit_doc)=9 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                        'operation','subscriber_birth','scope','water','currency','YER','actor_id',p_actor,
+                        'period_id',period_value,'period_version',version_value,'fence_epoch',epoch_value,
+                        'effective_on',CAST(day_value AS CHAR)))
+                        AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.arguments') AS CHAR)=BINARY CAST(JSON_ARRAY(
+                            p_square,p_name,p_phone,p_address,p_status,CAST(p_start AS CHAR)) AS CHAR),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth independent permit mismatch';
+                    END IF;
+                    CALL financial_consume_operation_permit(p_permit,'subscriber_birth',p_actor,period_value,SHA2(p_payload,256));
                     INSERT INTO subscribers (name, phone, address, square_id, balance, status,
                         subscription_start_date, created_at, updated_at)
-                    VALUES (p_name, p_phone, p_address, p_square, 0, p_status, p_start, recorded, recorded);
+                    VALUES (p_name, p_phone, p_address, p_square, 0, p_status, p_start, p_recorded, p_recorded);
                     SET created_id = LAST_INSERT_ID();
                     RELEASE SAVEPOINT water_subscriber_birth;
                     SELECT created_id AS id;
@@ -82,20 +102,27 @@ final class FinancialSubscriberBirthRoutine
         DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__', strtoupper(bin2hex(User::class)), $sql));
     }
 
-    public function create(array $data, User $actor): Subscriber
+    public function create(array $data, User $actor,?string $permit=null): Subscriber
     {
         if (! app()->environment(['testing', 'staging']) || DB::getDriverName() !== 'mysql'
             || config('database.financial_http_write_worker') !== true
             || (int) request()->user()?->id !== (int) $actor->id || $actor->isDisabled()) {
             throw new \DomainException('subscriber_birth_actor_invalid');
         }
-        return DB::transaction(function () use ($data, $actor): Subscriber {
-            $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?)');
+        $data=SubscriberBirthPermitIssuer::input($data);
+        $permit??=app(ReadingInvoiceAuthorityClient::class)->subscriber($actor,$data);
+        if (!preg_match('/\A[0-9a-f]{64}\z/',$permit)) throw new \DomainException('subscriber_birth_permit_required');
+        return DB::transaction(function () use ($data, $actor,$permit): Subscriber {
+            $doc=app(SubscriberBirthPermitIssuer::class)->locked($actor,$data);
+            $payload=CashRefundPermitIssuer::payload($doc);
+            $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
             try {
                 $statement->execute([(int) $actor->id, (int) $data['square_id'], $data['name'],
                     $data['phone'] ?? null, $data['address'] ?? null, $data['status'] ?? 'active',
-                    isset($data['subscription_start_date']) ? Carbon::parse($data['subscription_start_date'])->toDateString() : null]);
+                    $data['subscription_start_date'],now()->utc()->format('Y-m-d H:i:s'),$permit,$payload]);
                 $id = (int) $statement->fetchColumn();
+            } catch (\PDOException $error) {
+                throw new \DomainException('subscriber_birth_permit_rejected',0,$error);
             } finally {
                 $statement->closeCursor();
             }

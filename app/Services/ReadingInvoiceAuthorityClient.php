@@ -25,6 +25,11 @@ final class ReadingInvoiceAuthorityClient
         return $this->requestPermit($actor,['observation'=>$document],'sync_uuid',$document['sync_uuid']);
     }
 
+    public function subscriber(User $actor,array $document): string
+    {
+        return $this->requestPermit($actor,['subscriber'=>$document],'operation',SubscriberBirthPermitIssuer::OPERATION);
+    }
+
     private function requestPermit(User $actor,array $body,string $identityKey,string $uuid): string
     {
         if (DB::transactionLevel()!==0 || config('database.financial_http_write_worker')!==true

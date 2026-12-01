@@ -33,8 +33,9 @@ final class ReadingInvoiceAuthorityEndpoint
             abort(503,'Invoice authority identity not verified.');
         }
         $data=$request->validate([
-            'reading_id'=>['required_without:observation','prohibits:observation','integer','min:1'],
-            'observation'=>['required_without:reading_id','prohibits:reading_id','array:meter_id,reading_date,actual_reading_date,current_reading,submitted_period_start,submitted_period_end,sync_uuid,notes,image_path'],
+            'reading_id'=>['required_without_all:observation,subscriber','prohibits:observation,subscriber','integer','min:1'],
+            'observation'=>['required_without_all:reading_id,subscriber','prohibits:reading_id,subscriber','array:meter_id,reading_date,actual_reading_date,current_reading,submitted_period_start,submitted_period_end,sync_uuid,notes,image_path'],
+            'subscriber'=>['required_without_all:reading_id,observation','prohibits:reading_id,observation','array:square_id,name,phone,address,status,subscription_start_date'],
         ]);
         $bearer=$request->bearerToken();
         abort_unless(is_string($bearer) && strlen($bearer)<=512 && str_contains($bearer,'|'),401);
@@ -60,6 +61,12 @@ final class ReadingInvoiceAuthorityEndpoint
                 if (is_string($device) && $device!=='') {
                     $row=Device::query()->where('device_uuid',substr($device,0,80))->lockForUpdate()->first();
                     abort_if($row && ($row->isRevoked() || (int) $row->user_id!==(int) $actor->id),401);
+                }
+                if (isset($data['subscriber'])) {
+                    $doc=app(SubscriberBirthPermitIssuer::class)->locked($actor,$data['subscriber'],$connection);
+                    $ticket=$issuer->issueLocked($connection,$doc['actor_id'],$doc['period_id'],
+                        CashRefundPermitIssuer::payload($doc),SubscriberBirthPermitIssuer::OPERATION);
+                    return ['permit'=>$ticket,'operation'=>SubscriberBirthPermitIssuer::OPERATION];
                 }
                 if (isset($data['observation'])) {
                     $doc=app(ReadingObservationPermitIssuer::class)->locked($actor,$data['observation'],$connection);
