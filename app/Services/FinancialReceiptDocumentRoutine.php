@@ -319,7 +319,7 @@ final class FinancialReceiptDocumentRoutine
                         IF counted_actor IS NOT NULL THEN
                             SET bank_reference_value=IF(settlement_kind='late_bank',
                                 JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.bank_reference')),NULL);
-                            CALL financial_record_collection_evidence(p_period,p_date,IF(settlement_kind='claim','claim','late'),
+                            CALL financial_apply_collection_evidence(p_period,p_date,IF(settlement_kind='claim','claim','late'),
                                 'approve',counted_actor,IF(settlement_kind='claim',source_value,p_review),
                                 NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,receipt_id,
                                 CASE settlement_kind WHEN 'claim' THEN NULL WHEN 'late_bank' THEN 'verified_non_cash'
@@ -403,7 +403,7 @@ final class FinancialReceiptDocumentRoutine
                             registry_stamp,SHA2(registry_bytes,256),registry_bytes);
 
                         IF settlement_kind='already_counted' THEN
-                            CALL financial_record_collection_evidence(p_period,p_date,'late','prove',counted_actor,p_review,
+                            CALL financial_apply_collection_evidence(p_period,p_date,'late','prove',counted_actor,p_review,
                                 NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,p_recorded,p_recorded);
                         END IF;
                     END IF;
