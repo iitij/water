@@ -164,10 +164,8 @@ final class FinancialInvoiceDocumentRoutine
                     IF previous_value < 0 OR previous_value > 9999999999.99 THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Invoice amount outside storage range';
                     END IF;
-                    -- Transitional candidate path: enforce the independent
-                    -- authorization whenever supplied. Mandatory activation
-                    -- awaits isolated authority delivery for automatic readings.
-                    IF p_permit IS NOT NULL OR p_payload IS NOT NULL THEN
+                    -- Independent authority is mandatory for every new invoice.
+                    BEGIN
                         SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
                         SELECT version INTO version_value FROM financial_periods WHERE id=p_period FOR UPDATE;
                         IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
@@ -189,7 +187,7 @@ final class FinancialInvoiceDocumentRoutine
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Invoice issuance independent permit mismatch';
                         END IF;
                         CALL financial_consume_operation_permit(p_permit,'invoice_issue',p_actor,p_period,SHA2(p_payload,256));
-                    END IF;
+                    END;
                     INSERT INTO invoices (subscriber_id, meter_id, invoice_type, bill_number, bill_date, billing_period_start,
                         billing_period_end, consumption_fee, previous_balance, credit_applied, total_amount, amount_paid,
                         status, notes, created_at, updated_at)
