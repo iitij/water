@@ -3587,6 +3587,23 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $tables = ['payments', 'transactions', 'treasury_postings', 'financial_posting_operations', 'financial_posting_events'];
                         $snapshot = fn () => array_map(fn ($table) => DB::table($table)->count(), $tables);
                         $before = $snapshot();
+                        // A raw SQL caller cannot bypass the independent issuer
+                        // even if the PHP feature flag is disabled.
+                        config(['financial_candidate.signed_collection_settlements' => false]);
+                        $raw = [$kind === 'late_cash' ? 'cash' : 'bank', $document['period_id'], $id,
+                            $lineId ?? $destination, $reviewer->id, $bankReference ?? $reference, $evidence,
+                            $day, now()->format('Y-m-d H:i:s'), null, null];
+                        try {
+                            DB::transaction(function () use ($raw): void {
+                                $stmt = DB::connection()->getPdo()->prepare('CALL financial_append_collection_treasury(?,?,?,?,?,?,?,?,?,?,?)');
+                                try { $stmt->execute($raw); } finally { $stmt->closeCursor(); }
+                            });
+                            $this->fail('Raw unsigned treasury settlement succeeded.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644, (int) $error->errorInfo[1]);
+                            $this->assertStringContainsString('Settlement independent permit required', $error->getMessage());
+                        }
+                        $this->assertSame($before, $snapshot());
                         foreach ([null, array_replace($authorization, ['permit' => str_repeat('0', 64)])] as $invalid) {
                             try {
                                 $execute($invalid);
