@@ -36,6 +36,16 @@ final class FinancialReceiptDocumentRoutine
                 DECLARE signed_statement LONGTEXT DEFAULT NULL;
                 DECLARE signed_document JSON DEFAULT NULL;
                 DECLARE source_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE allocation_payload LONGTEXT;
+                DECLARE allocation_revision BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE ledger_value BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE invoice_value BIGINT UNSIGNED DEFAULT 0;
+                DECLARE next_invoice BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE version_value BIGINT UNSIGNED;
+                DECLARE ledger_bytes LONGTEXT;
+                DECLARE registry_bytes LONGTEXT;
+                DECLARE registry_stamp VARCHAR(32);
                 SAVEPOINT water_receipt_document;
                 ROLLBACK TO SAVEPOINT water_receipt_document;
                 BEGIN
@@ -224,6 +234,51 @@ final class FinancialReceiptDocumentRoutine
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash receipt permit binding failed';
                         END IF;
                         CALL financial_consume_operation_permit(p_permit,'cash_receipt',p_payer,p_period,SHA2(p_payload,256));
+                        -- Complete the ordinary cash receipt inside this same
+                        -- savepoint. Nested routines have no commit authority.
+                        CALL financial_derive_receipt_allocation(p_subscriber,allocation_payload);
+                        CALL financial_append_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded);
+                        SELECT id INTO allocation_revision FROM payment_allocation_revisions
+                            WHERE subscriber_id=p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                        IF allocation_revision IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash receipt allocation missing';
+                        END IF;
+                        invoice_loop: LOOP
+                            SELECT MIN(id) INTO next_invoice FROM invoices WHERE subscriber_id=p_subscriber
+                                AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
+                            IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
+                            SET invoice_value=next_invoice;
+                            CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,p_date,p_recorded);
+                            CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,p_date,p_recorded);
+                        END LOOP;
+                        CALL financial_append_source_ledger('payment',receipt_id,CONCAT('سند قبض رقم ',p_number),p_recorded,p_period);
+                        SELECT id INTO ledger_value FROM transactions WHERE reference_id=receipt_id
+                            AND HEX(reference_type)='__PAYMENT_TYPE__' AND type='payment' AND deleted_at IS NULL FOR UPDATE;
+                        IF ledger_value IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash receipt ledger missing';
+                        END IF;
+                        IF p_meter IS NULL THEN
+                            CALL financial_refresh_subscriber_balance(p_subscriber,p_period);
+                        ELSE
+                            CALL financial_refresh_meter_balance(p_meter,p_period);
+                        END IF;
+                        SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO version_value FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        SET ledger_bytes=CONCAT('{"format":1,"transaction_id":"',ledger_value,
+                            '","subscriber_id":"',p_subscriber,'","original_meter_id":',
+                            IF(p_meter IS NULL,'null',CONCAT('"',p_meter,'"')),
+                            ',"posting_type":"payment","reference_type":',JSON_QUOTE(CONVERT(UNHEX('__PAYMENT_TYPE__') USING utf8mb4)),
+                            ',"reference_id":"',receipt_id,'","amount_minor":"',p_minor,'","currency":"YER"}');
+                        SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,
+                            '","scope":"water","period_id":',p_period,',"effective_on":"',p_date,
+                            '","epoch":',epoch_value,',"version":',version_value,
+                            ',"legs":[{"source_type":"ledger_transaction","source_id":"',ledger_value,
+                            '","leg":"subscriber","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',
+                            SHA2(ledger_bytes,256),'"}]}');
+                        SET registry_stamp=DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z');
+                        CALL financial_record_operation(p_uuid,'water',p_period,p_date,epoch_value,version_value,
+                            registry_stamp,SHA2(registry_bytes,256),registry_bytes);
+
                     ELSEIF signed_document IS NOT NULL THEN
                         UPDATE financial_operation_permits
                             SET settlement_receipt_id=receipt_id,
@@ -242,11 +297,11 @@ final class FinancialReceiptDocumentRoutine
                             CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED),p_period,SHA2(p_payload,256));
                     END IF;
                     RELEASE SAVEPOINT water_receipt_document;
-                    SELECT receipt_id AS id;
+                    SELECT receipt_id AS receipt_id, allocation_revision AS allocation_revision;
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__', strtoupper(bin2hex(\App\Models\User::class)), $sql));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, ['__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)), '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class))]));
     }
 
     public function issue(Payment $payment, PaymentService $service, string $mode, ?int $review, int $minor, ?array $authorization = null): void
@@ -263,7 +318,20 @@ final class FinancialReceiptDocumentRoutine
                 $payment->receipt_number, $minor, $payment->payment_date->toDateString(), $payment->payment_method,
                 $payment->reference_number, $payment->notes, $payment->reason, $payment->sync_uuid,
                 now()->utc()->format('Y-m-d H:i:s'), $authorization['permit'] ?? null, $authorization['payload'] ?? null]);
-            $id = (int) $statement->fetchColumn();
+            $id = 0;
+            $revisionId = 0;
+            // The nested allocation and ledger routines return their own
+            // informational rowsets. Only the final named result is authority.
+            do {
+                if ($statement->columnCount() > 0) {
+                    foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        if (array_key_exists('receipt_id', $row)) {
+                            $id = (int) $row['receipt_id'];
+                            $revisionId = (int) ($row['allocation_revision'] ?? 0);
+                        }
+                    }
+                }
+            } while ($statement->nextRowset());
         } catch (\PDOException $error) {
             if ($mode === 'cash' && (int) ($error->errorInfo[1] ?? 0) === 1644
                 && in_array($error->errorInfo[2] ?? '', ['Cash receipt independent permit mismatch',
@@ -284,6 +352,16 @@ final class FinancialReceiptDocumentRoutine
         }
         foreach (['receipt_number', 'payment_method', 'reference_number', 'notes', 'reason', 'sync_uuid'] as $key) {
             if ($actual->$key !== $payment->$key) throw new \DomainException('receipt_document_result_mismatch');
+        }
+        if ($mode === 'cash') {
+            $revision = DB::table('payment_allocation_revisions')->where('id', $revisionId)->lockForUpdate()->sole();
+            if ((int) $revision->subscriber_id !== (int) $actual->subscriber_id
+                || ! app(AllocationSnapshotIntegrity::class)->valid($revision)) {
+                throw new \DomainException('cash_receipt_atomic_allocation_mismatch');
+            }
+            FinancialWriteGate::recordAllocationRevision($revisionId);
+            $operation = DB::table('financial_posting_operations')->where('operation_uuid', $actual->sync_uuid)->lockForUpdate()->sole();
+            FinancialWriteGate::recordRegistryWrite($context, $actual->sync_uuid, $operation->payload_hash, 1);
         }
         // Keep the exact privately authorized instance: the ledger writer
         // checks that instance after creation. No model save bypass for callers.
