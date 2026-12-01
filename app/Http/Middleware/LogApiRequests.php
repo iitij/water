@@ -162,7 +162,7 @@ class LogApiRequests
         $cleaned = [];
         foreach ($data as $key => $value) {
             $lowerKey = strtolower((string) $key);
-            if (in_array($lowerKey, $sensitiveKeys, true) || $lowerKey==='permit' || str_ends_with($lowerKey,'_permit')) {
+            if (in_array($lowerKey, $sensitiveKeys, true) || $lowerKey==='permit' || str_ends_with($lowerKey,'_permit') || str_ends_with($lowerKey,'_permits')) {
                 $cleaned[$key] = '******** (مخفي لأسباب أمنية)';
             } elseif (is_array($value)) {
                 $cleaned[$key] = $this->sanitizeData($value);
