@@ -44,7 +44,7 @@ final class FinancialLedgerInsertRoutine
                         source_amount, source_class
                 FROM {$table} d WHERE d.id = p_source FOR UPDATE;";
         }
-        DB::unprepared('CREATE PROCEDURE '.self::NAME."(IN p_type VARCHAR(32), IN p_source BIGINT UNSIGNED,
+        DB::unprepared('CREATE PROCEDURE financial_apply_source_ledger'."(IN p_type VARCHAR(32), IN p_source BIGINT UNSIGNED,
             IN p_description TEXT, IN p_recorded_at DATETIME, IN p_period BIGINT UNSIGNED)
             MODIFIES SQL DATA SQL SECURITY DEFINER
             BEGIN
@@ -133,6 +133,19 @@ final class FinancialLedgerInsertRoutine
                 SELECT ledger_id_value AS ledger_id;
                 END;
             END");
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.<<<'SQL'
+            (IN p_type VARCHAR(32), IN p_source BIGINT UNSIGNED, IN p_description TEXT,
+             IN p_recorded_at DATETIME, IN p_period BIGINT UNSIGNED)
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                -- A plain receipt cannot acquire a standalone reversal.
+                -- Account transfer has its own persisted correction document.
+                IF BINARY p_type=BINARY 'payment_reversal'
+                    AND NOT EXISTS (SELECT 1 FROM payment_account_transfers WHERE payment_id=p_source FOR UPDATE) THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt reversal requires atomic void or account transfer';
+                END IF;
+                CALL financial_apply_source_ledger(p_type,p_source,p_description,p_recorded_at,p_period);
+            END
+            SQL);
     }
 
     public function append(Transaction $expected): Transaction
