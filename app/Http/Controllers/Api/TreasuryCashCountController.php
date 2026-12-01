@@ -29,8 +29,14 @@ final class TreasuryCashCountController extends ApiController
             'observation_permit'=>['sometimes','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         try {
+            $permit=$data['observation_permit']??null;
+            if (!\Illuminate\Support\Facades\DB::table('treasury_cash_counts')->where('reference',mb_strtoupper(trim($data['reference'])))->exists()) {
+                $permit=app(\App\Services\ReadingInvoiceAuthorityClient::class)->evidenceOperation($request->user(),'cash_count',[
+                    'id'=>$id,'amount'=>(string)$data['counted_amount'],'reference'=>$data['reference'],'evidence'=>$data['evidence'],
+                ],mb_strtoupper(trim($data['reference'])),$permit);
+            }
             return response()->json($service->record($request->user(), $id, (string) $data['counted_amount'],
-                $data['reference'], $data['evidence'],$data['observation_permit']??null));
+                $data['reference'], $data['evidence'],$permit));
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
         }
@@ -54,9 +60,13 @@ final class TreasuryCashCountController extends ApiController
                 || \Illuminate\Support\Facades\DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
                 abort_unless(app()->environment(['testing', 'staging']), 503);
                 $request->validate(['operation_uuid' => ['required', 'uuid']]);
+                $permit=app(\App\Services\ReadingInvoiceAuthorityClient::class)->forNewOperation($request->user(),'cash_adjustment',[
+                    'id'=>$id,'uuid'=>strtolower($data['operation_uuid']),'reference'=>$data['reference'],'classification'=>$data['classification'],
+                    'reason'=>$data['reason'],'evidence'=>$data['evidence'],
+                ],$data['adjustment_permit']??null);
                 $result = app(\App\Services\GatedCashCountAdjustmentWriter::class)->adjust(
                     $request->user(), $id, $data['reference'], $data['classification'],
-                    $data['reason'], $data['evidence'], strtolower($data['operation_uuid']), now()->toDateTimeImmutable(),$data['adjustment_permit']??null);
+                    $data['reason'], $data['evidence'], strtolower($data['operation_uuid']), now()->toDateTimeImmutable(),$permit);
                 unset($result['registry_created']);
                 return response()->json($result);
             }
@@ -77,7 +87,13 @@ final class TreasuryCashCountController extends ApiController
             'observation_permit'=>['sometimes','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         try {
-            return response()->json($service->review($request->user(), $id, (bool) $data['accept'], $data['evidence'],$data['observation_permit']??null));
+            $permit=$data['observation_permit']??null;
+            if (!\Illuminate\Support\Facades\DB::table('treasury_cash_count_reviews')->where('treasury_cash_count_id',$id)->exists()) {
+                $permit=app(\App\Services\ReadingInvoiceAuthorityClient::class)->evidenceOperation($request->user(),'cash_review',[
+                    'id'=>$id,'accept'=>(bool)$data['accept'],'evidence'=>$data['evidence'],
+                ],(string)$id,$permit);
+            }
+            return response()->json($service->review($request->user(), $id, (bool) $data['accept'], $data['evidence'],$permit));
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
         }

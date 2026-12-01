@@ -33,7 +33,7 @@ class CashSessionService
     /** Evidence lifecycle: the scope fence precedes issuance, actor and till locks.
      * Funded opening remains with its existing dedicated posting writer.
      */
-    private function lifecycle(?User $actor, ?CashSession $session, string $action, callable $work): CashSession|string
+    private function lifecycle(?User $actor, ?CashSession $session, string $action, callable $work,?int $verifier=null): CashSession|string
     {
         $candidate = config('database.financial_http_write_worker') === true
             || config('financial_candidate.cash_session_lifecycle') === true;
@@ -50,8 +50,7 @@ class CashSessionService
         $now = now()->toDateTimeImmutable();
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
         try {
-            return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-                function () use ($actor, $session, $action, $work, $date): CashSession|string {
+            $execute=function () use ($actor, $session, $action, $work, $date): CashSession|string {
                     if (! app(FinancialSourceInsertProtection::class)->active()
                         || ! app(SessionTransferDestinationProtection::class)->active()) {
                         throw new \DomainException('cash_session_write_protection_missing');
@@ -91,7 +90,13 @@ class CashSessionService
                         || $current->can('Create:Payment') || $current->can('create_payment')
                         || $current->isCollector(), 403);
                     return $work($current, null, $date);
-                });
+                };
+            if ($verifier!==null && DB::transactionLevel()===1) {
+                app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+                if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new \DomainException('cash_session_permit_context');
+                return $execute();
+            }
+            return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$execute);
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
         }
@@ -128,6 +133,18 @@ class CashSessionService
         return $this->openProcess($user,$openingAmount,$squareId,$notes,null,$connection);
     }
 
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $args,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        return match($operation) {
+            'cash_session_open'=>$this->openProcess($actor,$args['amount'],$args['square_id']??null,$args['notes']??null,null,$connection),
+            'cash_session_close'=>$this->closeProcess(CashSession::findOrFail($args['id']),$args['amount'],$args['notes']??null,$actor,null,$connection),
+            'cash_session_decision'=>$this->decideProcess(CashSession::findOrFail($args['id']),$args['approve'],$actor,$args['notes']??null,null,$connection),
+            default=>throw new \DomainException('cash_session_permit_operation'),
+        };
+    }
+
     private function openProcess(User $user,mixed $openingAmount,?int $squareId,?string $notes,
         ?string $permit,?int $verifier): CashSession|string
     {
@@ -140,7 +157,7 @@ class CashSessionService
             if ($verifier!==null) return $session;
             $this->auditOpening($session, $user);
             return $session->fresh();
-        });
+        },$verifier);
     }
 
     private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes, string $effectiveOn,
@@ -427,7 +444,7 @@ class CashSessionService
             if ($actor !== null) FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'closed', (int) $actor->id);
 
             return $session->fresh();
-        });
+        },$verifier);
     }
 
     /** اعتماد مشرف أو رفض مع ملاحظة. */
@@ -516,7 +533,7 @@ class CashSessionService
             FinancialWriteGate::recordCashSessionWrite((int) $session->id, $approve ? 'approved' : 'rejected', (int) $approver->id);
 
             return $session->fresh();
-        });
+        },$verifier);
     }
 
     /** ملخص جاهز للعرض في التطبيق وتقرير الإغلاق. */

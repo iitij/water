@@ -1774,7 +1774,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 }
             };
             $treasuryHttp('/api/treasury/accounts',$fromPayload,$issued->plainTextToken)->assertStatus(409);
-            $treasuryAuthority=function(string $operation,array $args,string $token,callable $action) use ($db,$use,$verifierSettings): mixed {
+            $treasuryAuthority=function(string $operation,array $args,string $token,callable $action,?string $subject=null) use ($db,$use,$verifierSettings): mixed {
+                $identityKey=$subject===null?'operation_uuid':'subject';
+                $identity=$subject??$args['uuid'];
                 $headers=['Authorization'=>'Bearer '.$token];
                 $body=['financial_request'=>['operation'=>$operation,'arguments'=>$args]];
                 $settings=array_replace($verifierSettings,[
@@ -1789,7 +1791,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     config($settings);
                     app('auth')->forgetGuards();
                     $ticket=$this->postJson('/api/financial-authority/reading-invoice',$body,$headers)
-                        ->assertOk()->assertJsonPath('operation',$operation)->assertJsonPath('operation_uuid',$args['uuid'])->json('permit');
+                        ->assertOk()->assertJsonPath('operation',$operation)->assertJsonPath($identityKey,$identity)->json('permit');
                 } finally {
                     $use('runtime');
                     $db->purge('full_refund_verifier');
@@ -1800,11 +1802,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $previous=config('financial_candidate.reading_invoice_authority_url');
                 $calls=0;
                 config(['financial_candidate.reading_invoice_authority_url'=>$url]);
-                \Illuminate\Support\Facades\Http::fake([$url=>function($request) use ($headers,$body,$ticket,$operation,$args,&$calls) {
+                \Illuminate\Support\Facades\Http::fake([$url=>function($request) use ($headers,$body,$ticket,$operation,$identityKey,$identity,&$calls) {
                     $calls++;
                     $this->assertTrue($request->hasHeader('Authorization',$headers['Authorization']));
                     $this->assertEquals($body,$request->data());
-                    return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$args['uuid']],200);
+                    return \Illuminate\Support\Facades\Http::response(['permit'=>$ticket,'operation'=>$operation,$identityKey=>$identity],200);
                 }]);
                 try {
                     $result=$action();
@@ -2099,10 +2101,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $collectorToken)->assertStatus(409);
             $this->assertEquals($rawSessionBefore,DB::table('cash_sessions')->where('id',$rawSessionId)->sole());
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$closePermit),'consumed_at'=>null]);
-            $treasuryHttp($sessionPath.'/close', ['counted_amount' => '10.25',
-                'notes' => 'Synthetic physical count','lifecycle_permit'=>$closePermit], $collectorToken)->assertOk()
-                ->assertJsonPath('cash_session.expected_amount', '10.25');
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$closePermit))->sole()->consumed_at);
+            $treasuryAuthority('cash_session_close',['id'=>(int)$rawSessionId,'amount'=>'10.25','notes'=>'Synthetic physical count'],
+                $collectorToken,fn()=>$treasuryHttp($sessionPath.'/close',['counted_amount'=>'10.25','notes'=>'Synthetic physical count'],$collectorToken)
+                    ->assertOk()->assertJsonPath('cash_session.expected_amount','10.25'),(string)$rawSessionId);
             $session = $funded['session']->fresh();
             $this->assertSame('10.25', $session->expected_amount);
             $this->assertSame('0.00', $session->variance_amount);
@@ -2123,8 +2124,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'decision_permit'=>$sessionPermit],$treasuryReceiverToken)->assertStatus(409);
             $this->assertEquals($decisionBefore,DB::table('cash_sessions')->where('id',$session->id)->sole());
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$sessionPermit),'consumed_at'=>null]);
-            $treasuryHttp($sessionPath.'/approve', ['approve' => true,'decision_permit'=>$sessionPermit], $treasuryReceiverToken)->assertOk();
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$sessionPermit))->sole()->consumed_at);
+            $treasuryAuthority('cash_session_decision',['id'=>(int)$session->id,'approve'=>true,'notes'=>null],$treasuryReceiverToken,
+                fn()=>$treasuryHttp($sessionPath.'/approve',['approve'=>true],$treasuryReceiverToken)->assertOk(),(string)$session->id);
             $treasuryHttp($sessionPath.'/approve', ['approve' => false,
                 'notes' => 'Synthetic rejected stale decision'], $treasuryReceiverToken)->assertStatus(409);
             $session = $session->fresh();
@@ -2169,9 +2170,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($sessionPath.'/handovers',array_replace($handoverPayload,['amount'=>'10.24','handover_permit'=>$handoverPermit]),$issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseCount('cash_handovers',0);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$handoverPermit),'consumed_at'=>null]);
-            $handoverId = $treasuryHttp($sessionPath.'/handovers', $handoverPayload+['handover_permit'=>$handoverPermit],
-                $issued->plainTextToken)->assertOk()->json('handover.id');
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$handoverPermit))->sole()->consumed_at);
+            $handoverId=$treasuryAuthority('cash_handover',['uuid'=>$handoverPayload['operation_uuid'],'day'=>$handoverPayload['received_on'],
+                'amount'=>$handoverPayload['amount'],'reference'=>$handoverPayload['reference'],'evidence'=>$handoverPayload['evidence'],
+                'session_id'=>(int)$session->id,'account_id'=>$fromId],$issued->plainTextToken,
+                fn()=>$treasuryHttp($sessionPath.'/handovers',$handoverPayload,$issued->plainTextToken)->assertOk()->json('handover.id'));
             $this->assertNotNull($handoverId);
             $atomicHandover = \App\Models\AuditEvent::query()->where('event','cash_handover.received')
                 ->where('entity_id',(string) $handoverId)->sole();
@@ -2410,8 +2412,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($countPath,array_replace($countPayload,['counted_amount'=>'125.24','observation_permit'=>$countPermit]),
                 $issued->plainTextToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$countPermit),'consumed_at'=>null]);
-            $count = $treasuryHttp($countPath, $countPayload+['observation_permit'=>$countPermit], $issued->plainTextToken)->assertOk()->json();
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$countPermit))->sole()->consumed_at);
+            $count=$treasuryAuthority('cash_count',['id'=>$toId,'amount'=>$countPayload['counted_amount'],'reference'=>$countPayload['reference'],
+                'evidence'=>$countPayload['evidence']],$issued->plainTextToken,
+                fn()=>$treasuryHttp($countPath,$countPayload,$issued->plainTextToken)->assertOk()->json(),$countPayload['reference']);
             $countId = (int) $count['count']['id'];
             $treasuryHttp($countPath, $countPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('count.id', $countId);
@@ -2463,8 +2466,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($reviewPath,array_replace($reviewPayload,['accept'=>false,'observation_permit'=>$reviewPermit]),
                 $treasuryReceiverToken)->assertStatus(409);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$reviewPermit),'consumed_at'=>null]);
-            $treasuryHttp($reviewPath, $reviewPayload+['observation_permit'=>$reviewPermit], $treasuryReceiverToken)->assertOk();
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$reviewPermit))->sole()->consumed_at);
+            $treasuryAuthority('cash_review',['id'=>$countId,'accept'=>true,'evidence'=>$reviewPayload['evidence']],$treasuryReceiverToken,
+                fn()=>$treasuryHttp($reviewPath,$reviewPayload,$treasuryReceiverToken)->assertOk(),(string)$countId);
             $treasuryHttp($reviewPath, $reviewPayload, $treasuryReceiverToken)->assertOk();
             $treasuryHttp($reviewPath, array_replace($reviewPayload, ['accept' => false]), $treasuryReceiverToken)
                 ->assertStatus(409);
@@ -2547,8 +2550,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'adjustment_permit'=>$adjustmentPermit]),$treasuryReceiverToken)->assertStatus(409);
             $this->assertDatabaseCount('treasury_held_cash_liabilities',0);
             $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$adjustmentPermit),'consumed_at'=>null]);
-            $adjusted = $treasuryHttp($adjustmentPath,$adjustmentPayload+['adjustment_permit'=>$adjustmentPermit],$treasuryReceiverToken)->assertOk()->json();
-            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$adjustmentPermit))->sole()->consumed_at);
+            $adjusted=$treasuryAuthority('cash_adjustment',['id'=>$countId,'uuid'=>$adjustmentPayload['operation_uuid'],
+                'reference'=>$adjustmentPayload['reference'],'classification'=>$adjustmentPayload['classification'],
+                'reason'=>$adjustmentPayload['reason'],'evidence'=>$adjustmentPayload['evidence']],$treasuryReceiverToken,
+                fn()=>$treasuryHttp($adjustmentPath,$adjustmentPayload,$treasuryReceiverToken)->assertOk()->json());
             $lotId = (int) $adjusted['held_liability_id'];
             $this->assertGreaterThan(0, $lotId);
             $lotBefore=DB::table('treasury_held_cash_liabilities')->orderBy('id')->get()->all();

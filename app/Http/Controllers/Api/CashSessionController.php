@@ -87,6 +87,15 @@ class CashSessionController extends ApiController
         ]);
     }
 
+    private function authority(User $actor,string $operation,array $args,string $subject,?string $permit): ?string
+    {
+        try {
+            return app(\App\Services\ReadingInvoiceAuthorityClient::class)->evidenceOperation($actor,$operation,$args,$subject,$permit);
+        } catch (\DomainException $error) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+        }
+    }
+
     public function store(Request $request)
     {
         $user = $request->user();
@@ -99,12 +108,16 @@ class CashSessionController extends ApiController
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
+        $permit=$this->authority($user,'cash_session_open',[
+            'amount'=>(string)($data['opening_amount']??0),'square_id'=>isset($data['square_id'])?(int)$data['square_id']:null,
+            'notes'=>$data['notes']??null,
+        ],(string)$user->id,$data['lifecycle_permit']??null);
         $session = $this->sessions->open(
             $user,
             ($data['opening_amount'] ?? 0),
             $data['square_id'] ?? null,
             $data['notes'] ?? null,
-            $data['lifecycle_permit'] ?? null,
+            $permit,
         );
 
         return response()->json([
@@ -133,12 +146,15 @@ class CashSessionController extends ApiController
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
+        $permit=$session->isOpen()?$this->authority($user,'cash_session_close',[
+            'id'=>$id,'amount'=>(string)$data['counted_amount'],'notes'=>$data['notes']??null,
+        ],(string)$id,$data['lifecycle_permit']??null):($data['lifecycle_permit']??null);
         $session = $this->sessions->close(
             $session,
             $data['counted_amount'],
             $data['notes'] ?? null,
             $user,
-            $data['lifecycle_permit'] ?? null,
+            $permit,
         );
 
         return response()->json([
@@ -162,12 +178,15 @@ class CashSessionController extends ApiController
             ],
         ]);
 
+        $permit=$session->isClosed()?$this->authority($request->user(),'cash_session_decision',[
+            'id'=>$id,'approve'=>(bool)$data['approve'],'notes'=>$data['notes']??null,
+        ],(string)$id,$data['decision_permit']??null):($data['decision_permit']??null);
         $session = $this->sessions->decide(
             $session,
             (bool) $data['approve'],
             $request->user(),
             $data['notes'] ?? null,
-            $data['decision_permit'] ?? null,
+            $permit,
         );
 
         return response()->json([

@@ -57,6 +57,12 @@ final class ReadingInvoiceAuthorityClient
             'request_id',(string)$requestId,'receipt_void_reject');
     }
 
+    public function evidenceOperation(User $actor,string $operation,array $arguments,string $subject,?string $permit): ?string
+    {
+        if ($permit!==null || !$this->available()) return $permit;
+        return $this->requestPermit($actor,['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],'subject',$subject,$operation);
+    }
+
     public function financialOperation(User $actor,string $operation,array $arguments): string
     {
         return $this->requestPermit($actor,['financial_request'=>['operation'=>$operation,'arguments'=>$arguments]],

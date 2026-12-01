@@ -16,7 +16,7 @@ final class TreasuryCashCountService
     /** Candidate observation and review use the same scope-first fence as posting.
      * They still create evidence only, not a registry event or an accounting entry.
      */
-    private function observationTransaction(User $actor, callable $work): array
+    private function observationTransaction(User $actor, callable $work,?int $verifier=null): array
     {
         $candidate = config('database.financial_http_write_worker') === true
             || config('financial_candidate.cash_count_adjustments') === true;
@@ -31,9 +31,8 @@ final class TreasuryCashCountService
         }
         abort_unless(app()->environment(['testing', 'staging']), 503);
         $now = now()->toDateTimeImmutable();
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water',
-            $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'), $now,
-            function () use ($actor, $work): array {
+        $day=$now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        $execute=function () use ($actor,$work): array {
                 try {
                     $active = app(CashCountPeriodProtection::class)->active()
                         && app(FinancialEvidenceDestinationProtection::class)->active();
@@ -47,7 +46,13 @@ final class TreasuryCashCountService
                 $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($current);
                 return $work($current, true);
-            });
+            };
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            if (FinancialWriteGate::currentContext()['effective_on']!==$day) throw new \DomainException('cash_observation_permit_context');
+            return $execute();
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$day,$now,$execute);
     }
 
     private function lock(): void
@@ -221,6 +226,17 @@ final class TreasuryCashCountService
         return $this->recordProcess($actor,$id,$amount,$reference,$evidence,null,$connection)['permit'];
     }
 
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $args,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        return match($operation) {
+            'cash_count'=>$this->recordProcess($actor,$args['id'],$args['amount'],$args['reference'],$args['evidence'],null,$connection)['permit'],
+            'cash_review'=>$this->reviewProcess($actor,$args['id'],$args['accept'],$args['evidence'],null,$connection)['permit'],
+            default=>throw new \DomainException('cash_observation_permit_operation'),
+        };
+    }
+
     private function recordProcess(User $actor,int $id,string $amount,string $reference,string $evidence,
         ?string $permit,?int $verifier): array
     {
@@ -269,7 +285,7 @@ final class TreasuryCashCountService
             }
             if ($gated) FinancialWriteGate::recordCashObservationWrite('count', (int) $countId);
             return $this->report(DB::table('treasury_cash_counts')->find($countId), $account);
-        });
+        },$verifier);
     }
 
     private function report(object $count, object $account): array
@@ -356,7 +372,7 @@ final class TreasuryCashCountService
             }
             if ($gated) FinancialWriteGate::recordCashObservationWrite('review', (int) $reviewId);
             return $this->report($count, $account);
-        });
+        },$verifier);
     }
 
     /** Records a proven cause, not an arbitrary balancing plug or a complete GL journal. */
