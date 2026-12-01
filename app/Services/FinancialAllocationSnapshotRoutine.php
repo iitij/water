@@ -19,6 +19,7 @@ final class FinancialAllocationSnapshotRoutine
     public function install(): void
     {
         if (DB::getDriverName() !== 'mysql') throw new \LogicException('Allocation routine requires MySQL.');
+        $this->installReceiptPlanner();
         DB::unprepared('CREATE PROCEDURE '.self::NAME."(
             IN p_subscriber BIGINT UNSIGNED, IN p_period BIGINT UNSIGNED,
             IN p_payload LONGTEXT, IN p_created DATETIME)
@@ -62,6 +63,7 @@ final class FinancialAllocationSnapshotRoutine
                 DECLARE previous_kind INT DEFAULT NULL;
                 DECLARE previous_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE receipt_allocation BOOLEAN DEFAULT FALSE;
+                DECLARE derived_payload LONGTEXT;
                 SAVEPOINT water_allocation_snapshot;
                 ROLLBACK TO SAVEPOINT water_allocation_snapshot;
                 BEGIN
@@ -108,6 +110,12 @@ final class FinancialAllocationSnapshotRoutine
                             AND NOT EXISTS (SELECT 1 FROM payment_account_transfers t WHERE t.payment_id=p.id)
                             AND NOT EXISTS (SELECT 1 FROM financial_posting_operations o
                                 WHERE BINARY o.operation_uuid=BINARY p.sync_uuid));
+                    IF receipt_allocation THEN
+                        CALL financial_derive_receipt_allocation(p_subscriber,derived_payload);
+                        IF NOT COALESCE(BINARY derived_payload=BINARY p_payload,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Allocation deterministic order mismatch';
+                        END IF;
+                    END IF;
                     SELECT revision INTO prior_revision FROM payment_allocation_revisions
                         WHERE subscriber_id = p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                     INSERT INTO payment_allocation_revisions
@@ -292,6 +300,110 @@ final class FinancialAllocationSnapshotRoutine
                     SELECT new_revision_id AS id;
                 END;
             END");
+    }
+
+    /** Internal read-only SQL planner. The runtime has no direct EXECUTE
+     * grant on this helper. Produce PHP-compatible canonical bytes so the
+     * atomic receipt executor can derive rather than accept allocation rows. */
+    private function installReceiptPlanner(): void
+    {
+        DB::unprepared(<<<'SQL'
+            CREATE PROCEDURE financial_derive_receipt_allocation(
+                IN p_subscriber BIGINT UNSIGNED, OUT p_payload LONGTEXT)
+            READS SQL DATA SQL SECURITY DEFINER
+            BEGIN
+                DECLARE finished BOOLEAN DEFAULT FALSE;
+                DECLARE source_kind INT;
+                DECLARE source_id BIGINT UNSIGNED;
+                DECLARE source_minor DECIMAL(65,0);
+                DECLARE remaining_minor DECIMAL(65,0);
+                DECLARE target_invoice BIGINT UNSIGNED;
+                DECLARE selected_invoice BIGINT UNSIGNED;
+                DECLARE capacity_minor DECIMAL(65,0);
+                DECLARE paid_minor DECIMAL(65,0);
+                DECLARE applied_minor DECIMAL(65,0);
+                DECLARE total_available DECIMAL(65,0) DEFAULT 0;
+                DECLARE total_allocated DECIMAL(65,0) DEFAULT 0;
+                DECLARE total_unallocated DECIMAL(65,0) DEFAULT 0;
+                DECLARE paid JSON;
+                DECLARE paid_path VARCHAR(100);
+                DECLARE members LONGTEXT DEFAULT '';
+                DECLARE prefix_text LONGTEXT;
+                DECLARE credits CURSOR FOR
+                    SELECT kind, id, minor, target FROM (
+                        SELECT 0 AS kind,p.id,p.amount*100-COALESCE((SELECT SUM(r.amount*100)
+                            FROM payment_refunds r WHERE r.payment_id=p.id AND r.subscriber_id=p_subscriber),0) AS minor,
+                            p.invoice_id AS target,CAST(p.payment_date AS DATETIME) AS credit_date
+                        FROM payments p WHERE p.subscriber_id=p_subscriber AND p.deleted_at IS NULL AND p.voided_at IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM payment_account_transfers tr WHERE tr.payment_id=p.id)
+                        UNION ALL
+                        SELECT 1,tr.id,tr.amount*100,NULL,tr.created_at
+                            FROM payment_account_transfers tr WHERE tr.to_subscriber_id=p_subscriber
+                        UNION ALL
+                        SELECT 2,h.id,h.amount*100,NULL,CAST(h.effective_on AS DATETIME)
+                            FROM treasury_held_cash_credits h WHERE h.subscriber_id=p_subscriber
+                    ) AS sources ORDER BY credit_date,kind,id;
+                DECLARE CONTINUE HANDLER FOR NOT FOUND SET finished=TRUE;
+                SET paid=JSON_OBJECT();
+                OPEN credits;
+                credit_loop: LOOP
+                    FETCH credits INTO source_kind,source_id,source_minor,target_invoice;
+                    IF finished THEN LEAVE credit_loop; END IF;
+                    IF source_minor<0 OR (source_kind<>0 AND source_minor=0)
+                        OR source_minor>9223372036854775807 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt allocation source amount invalid';
+                    END IF;
+                    SET total_available=total_available+source_minor;
+                    IF total_available>9223372036854775807 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt allocation amount overflow';
+                    END IF;
+                    IF target_invoice IS NOT NULL THEN
+                        SET target_invoice=COALESCE((SELECT h.replacement_invoice_id
+                            FROM historical_invoice_corrections h JOIN invoices inv ON inv.id=h.replacement_invoice_id
+                            WHERE h.original_invoice_id=target_invoice AND inv.subscriber_id=p_subscriber
+                            AND inv.deleted_at IS NULL AND inv.status NOT IN ('draft','cancelled') LIMIT 1),target_invoice);
+                    END IF;
+                    SET remaining_minor=source_minor;
+                    SET prefix_text=CONCAT('{"payment_id":',IF(source_kind=0,CAST(source_id AS CHAR),'null'),
+                        ',"account_transfer_id":',IF(source_kind=1,CAST(source_id AS CHAR),'null'),
+                        IF(source_kind=2,CONCAT(',"held_cash_credit_id":',source_id),''));
+                    WHILE remaining_minor>0 DO
+                        SET selected_invoice=(SELECT inv.id FROM invoices inv WHERE inv.subscriber_id=p_subscriber
+                            AND inv.deleted_at IS NULL AND inv.status NOT IN ('draft','cancelled')
+                            AND inv.total_amount*100>COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(paid,
+                                CONCAT('$."',inv.id,'"'))) AS DECIMAL(65,0)),0)
+                            ORDER BY CASE WHEN inv.id=target_invoice THEN 0 ELSE 1 END,inv.bill_date,inv.id LIMIT 1);
+                        IF selected_invoice IS NULL THEN
+                            SET applied_minor=remaining_minor;
+                            SET total_unallocated=total_unallocated+applied_minor;
+                        ELSE
+                            SET paid_path=CONCAT('$."',selected_invoice,'"');
+                            SET paid_minor=COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(paid,paid_path)) AS DECIMAL(65,0)),0);
+                            SET capacity_minor=(SELECT total_amount*100 FROM invoices WHERE id=selected_invoice)-paid_minor;
+                            SET applied_minor=LEAST(remaining_minor,capacity_minor);
+                            IF applied_minor<=0 THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt allocation capacity invalid';
+                            END IF;
+                            SET paid=JSON_SET(paid,paid_path,paid_minor+applied_minor);
+                            SET total_allocated=total_allocated+applied_minor;
+                        END IF;
+                        SET members=CONCAT(members,IF(members='','',','),prefix_text,
+                            ',"invoice_id":',COALESCE(CAST(selected_invoice AS CHAR),'null'),
+                            ',"amount_minor":',CAST(applied_minor AS CHAR),'}');
+                        IF members IS NULL THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt allocation payload overflow';
+                        END IF;
+                        SET remaining_minor=remaining_minor-applied_minor;
+                    END WHILE;
+                END LOOP;
+                CLOSE credits;
+                IF total_available<>total_allocated+total_unallocated THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt allocation conservation invalid';
+                END IF;
+                SET p_payload=CONCAT('[',p_subscriber,',',total_available,',',total_allocated,',',
+                    total_unallocated,',[',members,']]');
+            END
+            SQL);
     }
 
     public function append(int $subscriberId, int $available, int $allocated, int $unallocated, array $rows, string $hash): int
