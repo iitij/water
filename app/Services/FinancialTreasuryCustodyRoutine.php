@@ -48,6 +48,9 @@ final class FinancialTreasuryCustodyRoutine
                 DECLARE variance_value DECIMAL(14,2);
                 DECLARE prior_value DECIMAL(65,0);
                 DECLARE admin_value BOOLEAN DEFAULT FALSE;
+                DECLARE handover_uuid VARCHAR(36);
+                DECLARE approval_id BIGINT UNSIGNED;
+                DECLARE opening_hash VARCHAR(64);
                 DECLARE opening_uuid VARCHAR(36);
                 DECLARE permit_ticket VARCHAR(64);
                 DECLARE permit_payload LONGTEXT;
@@ -83,6 +86,19 @@ final class FinancialTreasuryCustodyRoutine
                         SET permit_doc=CAST(permit_payload AS JSON);
                         SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.evidence'));
                         SET operation_kind=IF(BINARY p_kind=BINARY 'dispatch','treasury_dispatch','treasury_receive');
+                    END IF;
+                    IF BINARY p_kind=BINARY 'handover' THEN
+                        IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Handover independent permit required';
+                        END IF;
+                        SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                        SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Handover independent permit required';
+                        END IF;
+                        SET permit_doc=CAST(permit_payload AS JSON);
+                        SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.evidence'));
+                        SET handover_uuid=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.operation_uuid'));
                     END IF;
                     IF BINARY p_kind=BINARY 'open' THEN
                         IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
@@ -273,13 +289,39 @@ final class FinancialTreasuryCustodyRoutine
                                 FROM cash_sessions WHERE id = p_first AND state = 'approved' AND settlement_basis = 'physical_cash'
                                 AND closed_at IS NOT NULL AND approved_at IS NOT NULL AND approved_by <> user_id FOR UPDATE;
                             SELECT COALESCE(SUM(amount * 100),0) INTO prior_value FROM cash_handovers WHERE cash_session_id = p_first FOR UPDATE;
-                            IF custody_first_id IS NULL OR p_second IS NOT NULL OR actor_value = p_actor OR p_day < date_value
+                            IF custody_first_id IS NULL OR p_second IS NULL OR actor_value = p_actor OR p_day < date_value
                                 OR NOT COALESCE(counted_value >= 0 AND expected_value >= 0
                                     AND variance_value = counted_value - expected_value AND prior_value >= 0
                                     AND p_minor <= counted_value * 100 - prior_value,0)
                                 OR (variance_value > 0 AND (prior_value <> 0 OR p_minor <> counted_value * 100)) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury handover capacity invalid';
                             END IF;
+                            SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            SELECT e.source_hash INTO opening_hash FROM treasury_accounts a JOIN financial_posting_events e
+                                ON e.scope_key='water' AND e.source_type='treasury_opening' AND e.leg='opening'
+                                AND BINARY e.source_id=BINARY CAST(a.id AS CHAR) AND e.amount_minor=a.opening_minor
+                                WHERE a.id=p_second AND a.channel='cash' AND a.opening_on<=p_day FOR UPDATE;
+                            SELECT a.id INTO approval_id FROM audit_events a JOIN cash_sessions c ON c.id=p_first
+                                AND a.actor_user_id=c.approved_by WHERE a.event='cash_session.approved'
+                                AND HEX(a.entity_type)='__SESSION_TYPE__' AND BINARY a.entity_id=BINARY CAST(p_first AS CHAR)
+                                AND a.source='internal' AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.expected_amount')) AS DECIMAL(14,2))=expected_value
+                                AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.counted_amount')) AS DECIMAL(14,2))=counted_value
+                                AND CAST(JSON_UNQUOTE(JSON_EXTRACT(a.`after`,'$.variance_amount')) AS DECIMAL(14,2))=variance_value FOR UPDATE;
+                            IF NOT COALESCE(JSON_LENGTH(permit_doc)=22 AND opening_hash IS NOT NULL AND approval_id IS NOT NULL
+                                AND REGEXP_LIKE(handover_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                                AND JSON_CONTAINS(permit_doc,JSON_OBJECT('operation','cash_handover','scope','water','currency','YER',
+                                    'actor_id',p_actor,'session_id',p_first,'account_id',p_second,'operation_uuid',handover_uuid,
+                                    'amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence,
+                                    'period_id',p_period,'period_version',period_version,'fence_epoch',scope_epoch,'opening_hash',opening_hash,
+                                    'approval_id',approval_id,'collector_id',actor_value,'expected_minor',CAST(expected_value*100 AS SIGNED),
+                                    'counted_minor',CAST(counted_value*100 AS SIGNED),'variance_minor',CAST(variance_value*100 AS SIGNED),
+                                    'prior_minor',CAST(prior_value AS SIGNED)))
+                                AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY handover_uuid FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Handover permit state invalid';
+                            END IF;
+                            CALL financial_consume_operation_permit(permit_ticket,'cash_handover',p_actor,p_period,SHA2(permit_payload,256));
                             INSERT INTO cash_handovers (cash_session_id,received_by,amount,reference,received_on,evidence,created_at,updated_at)
                             VALUES (p_first,p_actor,p_minor / 100.00,p_reference,p_day,p_evidence,p_recorded,p_recorded);
                             SET doc_id = LAST_INSERT_ID();
@@ -294,6 +336,33 @@ final class FinancialTreasuryCustodyRoutine
                                     'received_minor',CAST(prior_value+p_minor AS SIGNED),'target_minor',CAST(counted_value*100 AS SIGNED),
                                     'subscriber_receipt_created',JSON_EXTRACT('false','$')),
                                 'internal',p_recorded,p_recorded,p_recorded);
+                            INSERT INTO treasury_postings (treasury_account_id,cash_handover_id,kind,amount_minor,
+                                effective_on,evidence_reference,posted_by,created_at,updated_at)
+                            VALUES (p_second,doc_id,'cash_handover',p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
+                            SET posting_id=LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'treasury.posted','treasury_posting',CAST(posting_id AS CHAR),
+                                JSON_OBJECT('treasury_account_id',p_second,'cash_handover_id',doc_id,'payment_refund_id',NULL,
+                                    'kind','cash_handover','amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR),'evidence_reference',p_reference),
+                                'internal',p_recorded,p_recorded,p_recorded);
+                            SET source_bytes=CONCAT('{"format":1,"posting_id":"',posting_id,'","kind":"cash_handover","account_id":"',p_second,
+                                '","channel":"cash","source_id":"',doc_id,'","parent":{"session_id":"',p_first,'","collector_id":"',actor_value,
+                                '","counted_minor":"',CAST(counted_value*100 AS SIGNED),'"},"source_actor":"',p_actor,'","posted_by":"',p_actor,
+                                '","amount_minor":"',p_minor,'","effective_on":"',p_day,'","reference":',JSON_QUOTE(p_reference),
+                                ',"evidence":',JSON_QUOTE(p_evidence),',"currency":"YER"}');
+                            SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',handover_uuid,'","scope":"water","period_id":',p_period,
+                                ',"effective_on":"',p_day,'","epoch":',scope_epoch,',"version":',period_version,
+                                ',"legs":[{"source_type":"treasury_posting","source_id":"',posting_id,
+                                '","leg":"treasury","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',SHA2(source_bytes,256),'"}]}');
+                            CALL financial_record_operation(handover_uuid,'water',p_period,p_day,scope_epoch,period_version,
+                                DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                            IF variance_value>0 THEN
+                                INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                                VALUES (p_actor,'financial.handover_surplus_reserved',CONVERT(UNHEX('__HANDOVER_TYPE__') USING utf8mb4),
+                                    CAST(doc_id AS CHAR),JSON_OBJECT('session_id',CAST(p_first AS SIGNED),'handover_id',CAST(doc_id AS SIGNED),
+                                    'account_id',CAST(p_second AS SIGNED),'posting_id',CAST(posting_id AS SIGNED),'approval_id',CAST(approval_id AS SIGNED),
+                                    'operation_uuid',handover_uuid,'reserved_minor',CAST(variance_value*100 AS SIGNED)),'internal',p_recorded,p_recorded,p_recorded);
+                            END IF;
                         END IF;
                     END IF;
                     IF BINARY p_kind IN (BINARY 'dispatch',BINARY 'receive') THEN
@@ -322,6 +391,7 @@ final class FinancialTreasuryCustodyRoutine
             '__SOURCE_WATERMARK__' => CashRefundPermitIssuer::watermarkSql(),
             '__USER_TYPE__' => strtoupper(bin2hex(User::class)),
             '__HANDOVER_TYPE__' => strtoupper(bin2hex(CashHandover::class)),
+            '__SESSION_TYPE__' => strtoupper(bin2hex(CashSession::class)),
         ]));
     }
 
@@ -369,7 +439,15 @@ final class FinancialTreasuryCustodyRoutine
         string $evidence, GatedCashHandoverWriter $writer): CashHandover
     {
         if (! $writer->allowsRecord((int) $session->id, $reference, (int) $actor->id)) throw new \DomainException('gated_handover_writer_required');
-        $id = $this->call('handover', (int) $actor->id, (int) $session->id, null, $minor, null, null, null, $reference, $evidence, $date);
+        [$uuid,$account,$permit,$payload]=$writer->operationAuthority();
+        try {
+            $id=$this->call('handover',(int)$actor->id,(int)$session->id,$account,$minor,null,null,null,$reference,
+                json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR),$date);
+        } catch (\Throwable $error) {
+            throw new \DomainException('handover_permit_rejected',0,$error);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$uuid,$operation->payload_hash,1);
         $this->verify('cash_handovers', $id, ['cash_session_id' => $session->id, 'received_by' => $actor->id,
             'amount' => Cash::sessionDecimal($minor), 'reference' => $reference, 'received_on' => $date, 'evidence' => $evidence]);
         return CashHandover::query()->findOrFail($id);

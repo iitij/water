@@ -1972,6 +1972,30 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($session->isApproved());
             $this->assertSame((int) $receiver->id, (int) $session->approved_by);
             $handover = app(\App\Services\GatedCashHandoverWriter::class);
+            $issueHandoverPermit=function(\App\Models\User $principal,int $sessionId,array $data) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    return app(\App\Services\GatedCashHandoverWriter::class)->prepare($principal,$sessionId,
+                        (int)$data['treasury_account_id'],$data['amount'],$data['reference'],$data['received_on'],$data['evidence'],
+                        $data['operation_uuid'],now()->toDateTimeImmutable());
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
             $deliver = fn () => $handover->receive($actor, (int) $session->id, $fromId, '10.25',
                 'QA-FULL-HANDOVER', '2026-11-25', 'Independent synthetic custody receipt',
                 '99999999-9999-4999-8999-999999999999', $postingNow);
@@ -1981,8 +2005,14 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp($sessionPath.'/handovers', $handoverPayload, $collectorToken)->assertForbidden();
             $treasuryHttp($sessionPath.'/handovers', array_diff_key($handoverPayload, ['operation_uuid' => true]),
                 $issued->plainTextToken)->assertUnprocessable();
-            $handoverId = $treasuryHttp($sessionPath.'/handovers', $handoverPayload,
+            $treasuryHttp($sessionPath.'/handovers',$handoverPayload,$issued->plainTextToken)->assertStatus(409);
+            $handoverPermit=$issueHandoverPermit($actor,(int)$session->id,$handoverPayload);
+            $treasuryHttp($sessionPath.'/handovers',array_replace($handoverPayload,['amount'=>'10.24','handover_permit'=>$handoverPermit]),$issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseCount('cash_handovers',0);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$handoverPermit),'consumed_at'=>null]);
+            $handoverId = $treasuryHttp($sessionPath.'/handovers', $handoverPayload+['handover_permit'=>$handoverPermit],
                 $issued->plainTextToken)->assertOk()->json('handover.id');
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$handoverPermit))->sole()->consumed_at);
             $this->assertNotNull($handoverId);
             $atomicHandover = \App\Models\AuditEvent::query()->where('event','cash_handover.received')
                 ->where('entity_id',(string) $handoverId)->sole();
@@ -2006,9 +2036,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $shortSession = $sessions->close($shortFund['session'], '8.00', 'Synthetic shortage count', $shortCollector);
             $this->assertSame('-2.00', $shortSession->variance_amount);
             $shortSession = $sessions->decide($shortSession, true, $receiver);
+            $shortHandoverData=['amount'=>'8.00','reference'=>'QA-SHORT-HANDOVER','received_on'=>'2026-11-25',
+                'evidence'=>'Synthetic physical shortage handover','treasury_account_id'=>$fromId,'operation_uuid'=>'10000002-1111-4111-8111-111111111111'];
+            $shortHandoverPermit=$issueHandoverPermit($actor,(int)$shortSession->id,$shortHandoverData);
             $this->assertTrue($handover->receive($actor, (int) $shortSession->id, $fromId, '8.00',
                 'QA-SHORT-HANDOVER', '2026-11-25', 'Synthetic physical shortage handover',
-                '10000002-1111-4111-8111-111111111111', $postingNow)['registry_created']);
+                '10000002-1111-4111-8111-111111111111', $postingNow,$shortHandoverPermit)['registry_created']);
             $this->assertSame(7825, $register->inspect($actor, $fromId)['provisional_recorded_balance_minor']);
             $runtimeActor = \App\Models\User::query()->findOrFail($actor->id);
             $runtimeReceiver = \App\Models\User::query()->findOrFail($receiver->id);
@@ -2126,9 +2159,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $surplusSession = $sessions->close($surplusFund['session'], '12.00', 'Synthetic surplus count', $surplusCollector);
             $this->assertSame('2.00', $surplusSession->variance_amount);
             $surplusSession = $sessions->decide($surplusSession, true, $receiver);
+            $surplusHandoverData=['amount'=>'12.00','reference'=>'QA-SURPLUS-HANDOVER','received_on'=>'2026-11-25',
+                'evidence'=>'Synthetic surplus physical handover','treasury_account_id'=>$fromId,'operation_uuid'=>'10000005-1111-4111-8111-111111111111'];
+            $surplusHandoverPermit=$issueHandoverPermit($actor,(int)$surplusSession->id,$surplusHandoverData);
             $surplusHandover = fn () => $handover->receive($actor, (int) $surplusSession->id, $fromId, '12.00',
                 'QA-SURPLUS-HANDOVER', '2026-11-25', 'Synthetic surplus physical handover',
-                '10000005-1111-4111-8111-111111111111', $postingNow);
+                '10000005-1111-4111-8111-111111111111', $postingNow,$surplusHandoverPermit);
             $this->assertTrue($surplusHandover()['registry_created']);
             $this->assertFalse($surplusHandover()['registry_created']);
             $this->assertSame(200, DB::transaction(fn () => app(\App\Services\HandoverSurplusReservation::class)->forAccount($fromId)));
@@ -4375,7 +4411,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $lossHandover = ['amount' => '0.40', 'reference' => 'QA-JAN-LOSS-HANDOVER',
                     'received_on' => '2027-01-31', 'evidence' => 'Synthetic physical cash handover evidence',
                     'treasury_account_id' => $lossAccountId, 'operation_uuid' => '71000000-0000-4000-8000-000000000003'];
-                $this->postJson($lossSessionPath.'/handovers', $lossHandover, $requestHeaders)->assertOk();
+                $this->postJson($lossSessionPath.'/handovers', $lossHandover+['handover_permit'=>$issueHandoverPermit($actor,(int)$lossSessionId,$lossHandover)], $requestHeaders)->assertOk();
                 $lossPath = $lossSessionPath.'/shortage';
                 $partial = ['account_id' => $lossAccountId, 'amount' => '0.20',
                     'reference' => '00012345', 'evidence' => '000000012345',
@@ -4792,7 +4828,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson($sessionPath.'/handovers', $handover, $lossCollectorHeaders)->assertForbidden();
                 app('auth')->forgetGuards();
                 $beforeHandover = DB::table('treasury_postings')->count();
-                $received = $this->postJson($sessionPath.'/handovers', $handover, $requestHeaders)->assertOk()->json();
+                $received = $this->postJson($sessionPath.'/handovers', $handover+['handover_permit'=>$issueHandoverPermit($actor,(int)$newSessionId,$handover)], $requestHeaders)->assertOk()->json();
                 $this->postJson($sessionPath.'/handovers', $handover, $requestHeaders)->assertOk()
                     ->assertJsonPath('handover.id', $received['handover']['id'])
                     ->assertJsonPath('posting.id', $received['posting']['id']);

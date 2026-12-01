@@ -210,3 +210,10 @@ Next candidate requires distinct treasury_opening and collector_funding permits,
 ## Funding fixture authority correction (2026-12-01)
 
 At a1099c4690150160170f681333201bcabb31311f, review isolation passed (46611245804), SQLite integration passed, full-schema MySQL (46611245785) reached 1304 assertions and rejected a direct fixture funding call without its new independent permit. The fixture had already exercised successful authorized opening/funding, changed amount rejection and exact replay. Add independent permits to both remaining direct new funding cases (shortage and surplus); preserve all original custody assertions and the permit requirement. The replay-only direct call is intentionally unchanged. MySQL integration was still running when inspected. Full acceptance pending. No production activation.
+
+
+## Opening/funding acceptance and atomic cash handover candidate (2026-12-01)
+
+97be8428ca775acded9adf9351b36812afd6270b passed all three workflows (46611831384, 46611831399, 46611831386). New treasury openings and collector funding, including shortage/surplus fixtures and independent authority, are accepted within the tested candidate.
+
+Next candidate reuses the existing full handover prerequisite checks on the isolated verifier to issue a cash_handover permit. The exact destination, session, actor, amount, reference, operation UUID, approval and counted/expected/variance/prior amounts, registered opening hash, date/fence and conservative source watermark are bound. SQL consumes authority, creates the handover and treasury posting, registers the canonical single leg, records both audits and reserves any surplus in the same savepoint. Standalone handover posting is denied; duplicate reserve calls cannot create another proof. New candidate API accepts handover_permit; exact replay remains unchanged. Integrated normal, shortage, surplus and January counted-receipt cases use the independent verifier; missing/changed permit probes check unchanged state. CI pending. Real-host transport, other operation families and full exclusivity remain unverified. No production activation.

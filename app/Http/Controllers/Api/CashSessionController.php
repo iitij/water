@@ -240,6 +240,7 @@ class CashSessionController extends ApiController
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'treasury_account_id' => ['nullable', 'integer', 'min:1'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'handover_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return response()->json($entry->receive($request->user(), CashSession::findOrFail($id), $data));
     }

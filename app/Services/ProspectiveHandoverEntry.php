@@ -43,12 +43,13 @@ final class ProspectiveHandoverEntry
                     'evidence' => ['required', 'string', 'min:10', 'max:2000'],
                     'treasury_account_id' => ['required', 'integer', 'min:1'],
                     'operation_uuid' => ['required', 'uuid'],
+                    'handover_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
                 ])->validate();
                 $minor = Cash::input($data['amount'], 'amount', DecimalDomain::D14, 1);
                 $result = app(GatedCashHandoverWriter::class)->receive(
                     $actor, (int) $session->id, (int) $data['treasury_account_id'], Cash::sessionDecimal($minor),
                     $data['reference'], $data['received_on'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable()
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(),$data['handover_permit']??null
                 );
                 return ['handover' => $result['handover'], 'treasury_handover' => $service->summary($session->fresh()),
                     'posting' => $result['posting']];

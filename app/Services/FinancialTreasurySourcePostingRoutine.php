@@ -81,6 +81,9 @@ final class FinancialTreasurySourcePostingRoutine
                         WHERE id=p_source AND BINARY method=BINARY 'treasury_cash' FOR UPDATE) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Cash refund requires atomic operation';
                     END IF;
+                    IF BINARY p_kind=BINARY 'cash_handover' THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Handover requires atomic operation';
+                    END IF;
                     IF BINARY p_kind = BINARY 'reserve_surplus' THEN
                         SELECT h.cash_session_id,a.id,t.id,CAST(s.variance_amount*100 AS SIGNED),o.operation_uuid
                             INTO v_session,v_approval,v_result,v_reserved,v_uuid
