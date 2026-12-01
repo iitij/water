@@ -26,12 +26,16 @@ final class FinancialReceiptDocumentRoutine
              IN p_subscriber BIGINT UNSIGNED, IN p_meter BIGINT UNSIGNED, IN p_invoice BIGINT UNSIGNED,
              IN p_payer BIGINT UNSIGNED, IN p_session BIGINT UNSIGNED, IN p_number VARCHAR(150),
              IN p_minor BIGINT, IN p_date DATE, IN p_method VARCHAR(32), IN p_reference TEXT,
-             IN p_notes TEXT, IN p_reason TEXT, IN p_uuid CHAR(36), IN p_recorded DATETIME)
+             IN p_notes TEXT, IN p_reason TEXT, IN p_uuid CHAR(36), IN p_recorded DATETIME,
+             IN p_permit CHAR(64), IN p_payload LONGTEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE issuance_id BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE receipt_id BIGINT UNSIGNED;
+                DECLARE signed_statement LONGTEXT DEFAULT NULL;
+                DECLARE signed_document JSON DEFAULT NULL;
+                DECLARE source_value BIGINT UNSIGNED DEFAULT NULL;
                 SAVEPOINT water_receipt_document;
                 ROLLBACK TO SAVEPOINT water_receipt_document;
                 BEGIN
@@ -117,6 +121,52 @@ final class FinancialReceiptDocumentRoutine
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt late source invalid';
                         END IF;
                     END IF;
+                    -- Noncash receipts must already have independent authority.
+                    -- The cash late-review branch is also checked when supplied;
+                    -- already-counted allocations retain their separate workflow.
+                    IF (BINARY p_mode = BINARY 'claim'
+                        OR (BINARY p_mode = BINARY 'late' AND BINARY p_method <> BINARY 'cash')
+                        OR p_permit IS NOT NULL OR p_payload IS NOT NULL) THEN
+                        IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
+                            AND JSON_VALID(p_payload) AND JSON_LENGTH(p_payload)=4,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement independent permit required';
+                        END IF;
+                        SET signed_statement=JSON_UNQUOTE(JSON_EXTRACT(p_payload,'$[0]'));
+                        IF NOT COALESCE(BINARY LEFT(signed_statement,CHAR_LENGTH(CONCAT('water.collection-settlement.v1',CHAR(10))))
+                            = BINARY CONCAT('water.collection-settlement.v1',CHAR(10)),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit mismatch';
+                        END IF;
+                        SET signed_statement=SUBSTRING(signed_statement,CHAR_LENGTH(CONCAT('water.collection-settlement.v1',CHAR(10)))+1);
+                        IF NOT COALESCE(JSON_VALID(signed_statement),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit mismatch';
+                        END IF;
+                        SET signed_document=JSON_EXTRACT(signed_statement,'$.document');
+                        IF BINARY p_mode = BINARY 'claim' THEN
+                            SELECT id INTO source_value FROM noncash_collection_claims WHERE BINARY sync_uuid=BINARY p_uuid FOR UPDATE;
+                        ELSE
+                            SET source_value=p_review;
+                        END IF;
+                        IF NOT COALESCE(BINARY p_mode IN (BINARY 'claim', BINARY 'late')
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_statement,'$.scope'))='water'
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_statement,'$.currency'))='YER'
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))=IF(p_mode='claim','claim',IF(p_method='cash','late_cash','late_bank'))
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.source_id'))=CAST(source_value AS CHAR)
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.source_uuid'))=BINARY p_uuid
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.amount_minor'))=CAST(p_minor AS CHAR)
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.period_id'))=CAST(p_period AS CHAR)
+                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.effective_on'))=CAST(p_date AS CHAR)
+                            AND EXISTS (SELECT 1 FROM financial_operation_permits t
+                                JOIN financial_scopes s ON s.scope_key='water'
+                                JOIN financial_periods p ON p.id=t.period_id AND p.scope_key=s.scope_key
+                                WHERE t.ticket_hash=SHA2(p_permit,256) AND t.operation_type='collection_settlement'
+                                AND t.period_id=p_period AND t.actor_id<>p_payer
+                                AND CAST(t.actor_id AS CHAR)=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id'))
+                                AND t.payload_hash=SHA2(p_payload,256) AND t.consumed_at IS NULL
+                                AND t.expires_at>=UTC_TIMESTAMP(6) AND t.fence_epoch=s.fence_epoch
+                                AND t.period_version=p.version FOR UPDATE),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit mismatch';
+                        END IF;
+                    END IF;
                     INSERT INTO payments (subscriber_id, meter_id, invoice_id, user_id, cash_session_id, receipt_number,
                         amount, payment_date, payment_method, reference_number, notes, reason, sync_uuid, created_at, updated_at)
                     VALUES (p_subscriber, p_meter, p_invoice, p_payer, p_session, p_number,
@@ -130,20 +180,20 @@ final class FinancialReceiptDocumentRoutine
         DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace('__USER_TYPE__', strtoupper(bin2hex(\App\Models\User::class)), $sql));
     }
 
-    public function issue(Payment $payment, PaymentService $service, string $mode, ?int $review, int $minor): void
+    public function issue(Payment $payment, PaymentService $service, string $mode, ?int $review, int $minor, ?array $authorization = null): void
     {
         FinancialWriteGate::requireConfiguredRuntimeContext();
         $context = FinancialWriteGate::currentContext();
         if (! $service->allowsReceiptCreation($payment) || $payment->payment_date->toDateString() !== $context['effective_on']) {
             throw new \DomainException('receipt_document_context_invalid');
         }
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',', array_fill(0, 17, '?')).')');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',', array_fill(0, 19, '?')).')');
         try {
             $statement->execute([$context['period_id'], $mode, $review, $payment->subscriber_id,
                 $payment->meter_id, $payment->invoice_id, $payment->user_id, $payment->cash_session_id,
                 $payment->receipt_number, $minor, $payment->payment_date->toDateString(), $payment->payment_method,
                 $payment->reference_number, $payment->notes, $payment->reason, $payment->sync_uuid,
-                now()->utc()->format('Y-m-d H:i:s')]);
+                now()->utc()->format('Y-m-d H:i:s'), $authorization['permit'] ?? null, $authorization['payload'] ?? null]);
             $id = (int) $statement->fetchColumn();
         } finally {
             $statement->closeCursor();
