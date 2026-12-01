@@ -169,7 +169,7 @@ final class FinancialReceiptDocumentRoutine
                                 WHERE t.ticket_hash=SHA2(p_permit,256) AND t.operation_type='collection_settlement'
                                 AND t.period_id=p_period AND t.actor_id<>p_payer
                                 AND CAST(t.actor_id AS CHAR)=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id'))
-                                AND t.payload_hash=SHA2(p_payload,256) AND t.consumed_at IS NULL
+                                AND t.payload_hash=SHA2(p_payload,256) AND t.consumed_at IS NULL AND t.settlement_receipt_id IS NULL
                                 AND t.expires_at>=UTC_TIMESTAMP(6) AND t.fence_epoch=s.fence_epoch
                                 AND t.period_version=p.version FOR UPDATE),0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit mismatch';
@@ -180,6 +180,19 @@ final class FinancialReceiptDocumentRoutine
                     VALUES (p_subscriber, p_meter, p_invoice, p_payer, p_session, p_number,
                         p_minor / 100.00, p_date, p_method, p_reference, p_notes, p_reason, p_uuid, p_recorded, p_recorded);
                     SET receipt_id = LAST_INSERT_ID();
+                    IF signed_document IS NOT NULL THEN
+                        UPDATE financial_operation_permits
+                            SET settlement_receipt_id=receipt_id,
+                                settlement_kind=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation')),
+                                settlement_reference=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference')),
+                                settlement_bank_reference=NULLIF(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.bank_reference')),'null'),
+                                settlement_evidence_hash=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.evidence_hash'))
+                            WHERE ticket_hash=SHA2(p_permit,256) AND operation_type='collection_settlement'
+                                AND payload_hash=SHA2(p_payload,256) AND consumed_at IS NULL AND settlement_receipt_id IS NULL;
+                        IF ROW_COUNT()<>1 THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit binding failed';
+                        END IF;
+                    END IF;
                     IF JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='already_counted' THEN
                         CALL financial_consume_operation_permit(p_permit,'collection_settlement',
                             CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED),p_period,SHA2(p_payload,256));
