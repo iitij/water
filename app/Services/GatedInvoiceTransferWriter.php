@@ -26,6 +26,7 @@ final class GatedInvoiceTransferWriter
 {
     private ?array $transferIdentity = null;
     private ?array $invoiceIdentity = null;
+    private ?array $issueAuthority = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -74,10 +75,12 @@ final class GatedInvoiceTransferWriter
             $before = $balance->accountBalanceMinor($subscriber);
             $this->need($this->invoiceIdentity === null && DB::transactionLevel() > 0, 'gated_invoice_mutation_scope');
             $this->invoiceIdentity = ['issue', $subscriberId, $meterId];
+            $this->issueAuthority = ['actor'=>(int) $actor->id,'uuid'=>$uuid,'selected'=>$selectedReadingIds];
             try {
                 $invoice = app(InvoiceService::class)->generateInvoice($subscriber, $meter, $notes, true, 'meter', $this);
             } finally {
                 $this->invoiceIdentity = null;
+                $this->issueAuthority = null;
             }
             $entry = $this->entry(Invoice::class, (int) $invoice->id, 'invoice');
             $leg = $this->ledger->leg((int) $entry->id);
@@ -86,10 +89,8 @@ final class GatedInvoiceTransferWriter
                 && $leg['amount_minor'] === -AccountMoney::stored($invoice, 'total_amount')
                 && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $leg['amount_minor']),
                 'gated_invoice_effect_mismatch');
-            $this->need($this->registry->record($context, $uuid, [$leg], $now), 'gated_invoice_operation_conflict');
-            if (FinancialCashControlRoutine::enabled()) {
-                app(FinancialInvoiceProjectionRoutine::class)->proveIssue($invoice, (int) $actor->id, $uuid, $selectedReadingIds);
-            } else {
+            $this->need($this->registry->record($context, $uuid, [$leg], $now) === ! FinancialWriteGate::hasBoundWriter(), 'gated_invoice_operation_conflict');
+            if (! FinancialWriteGate::hasBoundWriter()) {
                 app(AuditLogger::class)->recordRequired('financial.invoice_issued', [
                     'entity_type' => Invoice::class, 'entity_id' => $invoice->id, 'actor_user_id' => $actor->id,
                     'after' => ['operation_uuid' => $uuid, 'subscriber_id' => $subscriberId, 'meter_id' => $meterId, 'notes' => $notes,
@@ -195,6 +196,14 @@ final class GatedInvoiceTransferWriter
             }
             return ['transfer' => $transfer, 'registry_created' => $created];
         });
+    }
+
+    public function issueContext(): array
+    {
+        $this->need($this->issueAuthority !== null && $this->invoiceIdentity !== null
+            && $this->invoiceIdentity[0] === 'issue' && DB::transactionLevel()>0, 'gated_invoice_issue_context');
+        FinancialWriteGate::currentContext();
+        return $this->issueAuthority;
     }
 
     public function allowsIssue(int $subscriberId, int $meterId): bool
