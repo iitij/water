@@ -37,6 +37,16 @@ final class FinancialCashSessionRoutine
                 DECLARE opening_value DECIMAL(14,2);
                 DECLARE expected_value DECIMAL(65,0);
                 DECLARE funding_value BIGINT UNSIGNED;
+                DECLARE funding_posting BIGINT UNSIGNED;
+                DECLARE permit_ticket VARCHAR(64);
+                DECLARE permit_payload LONGTEXT;
+                DECLARE permit_doc JSON;
+                DECLARE funding_uuid VARCHAR(36);
+                DECLARE opening_hash VARCHAR(64);
+                DECLARE scope_epoch BIGINT UNSIGNED;
+                DECLARE period_version BIGINT UNSIGNED;
+                DECLARE source_bytes LONGTEXT;
+                DECLARE registry_bytes LONGTEXT;
                 DECLARE admin_value BOOLEAN DEFAULT FALSE;
                 DECLARE supervisor_value BOOLEAN DEFAULT FALSE;
                 DECLARE opener_value BOOLEAN DEFAULT FALSE;
@@ -86,6 +96,39 @@ final class FinancialCashSessionRoutine
                         AND BINARY r.name = BINARY 'collector' AND BINARY r.guard_name = BINARY 'web')
                         OR EXISTS (SELECT 1 FROM permissions q WHERE BINARY q.guard_name = BINARY 'web'
                             AND q.name IN ('cash_sessions.manage','Create:Payment','create_payment') AND __PERMISSION__);
+                    IF BINARY p_action=BINARY 'fund' THEN
+                        IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collector funding independent permit required';
+                        END IF;
+                        SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                        SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collector funding independent permit required';
+                        END IF;
+                        SET permit_doc=CAST(permit_payload AS JSON);
+                        SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.record.evidence'));
+                        SET funding_uuid=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.operation_uuid'));
+                        SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        SELECT source_hash INTO opening_hash FROM financial_posting_events WHERE scope_key='water'
+                            AND source_type='treasury_opening' AND leg='opening' AND BINARY source_id=BINARY CAST(p_account AS CHAR) FOR UPDATE;
+                        IF NOT COALESCE(JSON_LENGTH(permit_doc)=13 AND opening_hash IS NOT NULL
+                            AND REGEXP_LIKE(funding_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                            AND JSON_CONTAINS(permit_doc,JSON_OBJECT('operation','collector_funding','scope','water','currency','YER',
+                                'actor_id',p_actor,'effective_on',CAST(p_day AS CHAR),'period_id',p_period,'period_version',period_version,
+                                'fence_epoch',scope_epoch,'opening_hash',opening_hash,
+                                'record',JSON_OBJECT('account_id',p_account,'collector_id',p_collector,'amount_minor',p_minor,
+                                    'reference',p_reference,'evidence',p_evidence,'square_id',p_square,'notes',p_notes)))
+                            AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR)
+                            AND JSON_CONTAINS(JSON_EXTRACT(permit_doc,'$.liquidity'),JSON_OBJECT('account_id',p_account,
+                                'channel','cash','amount_minor',p_minor,'effective_on',CAST(p_day AS CHAR)))
+                            AND (JSON_EXTRACT(permit_doc,'$.liquidity.reserve_enforced')=JSON_EXTRACT('false','$')
+                                OR CAST(JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.liquidity.margin_minor')) AS SIGNED)>=p_minor),0)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY funding_uuid FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Collector funding permit state invalid';
+                        END IF;
+                        CALL financial_consume_operation_permit(permit_ticket,'collector_funding',p_actor,p_period,SHA2(permit_payload,256));
+                    END IF;
                     IF BINARY p_action IN (BINARY 'open', BINARY 'fund') THEN
                         IF p_id IS NOT NULL OR NOT COALESCE(p_collector > 0 AND p_minor BETWEEN 0 AND 99999999999999,0)
                             OR NOT EXISTS (SELECT 1 FROM users WHERE id = p_collector AND disabled_at IS NULL FOR UPDATE)
@@ -134,11 +177,12 @@ final class FinancialCashSessionRoutine
                                 effective_on, evidence_reference, posted_by, created_at, updated_at)
                             VALUES (p_account, funding_value, 'collector_funding', -p_minor, p_day, p_reference,
                                 p_actor, p_recorded, p_recorded);
+                            SET funding_posting=LAST_INSERT_ID();
                             INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
                             VALUES (p_actor,'treasury.collector_funded','cash_session_funding',CAST(funding_value AS CHAR),
                                 JSON_OBJECT('cash_session_id',session_value,'treasury_account_id',p_account,'amount_minor',p_minor,
                                     'reference',p_reference,'evidence',p_evidence,'issued_by',p_actor,'issued_on',CAST(p_day AS CHAR),
-                                    'posting_id',LAST_INSERT_ID(),'subscriber_receipt_created',JSON_EXTRACT('false','$')),
+                                    'posting_id',funding_posting,'subscriber_receipt_created',JSON_EXTRACT('false','$')),
                                 'internal',p_recorded,p_recorded,p_recorded);
                         END IF;
                     ELSE
@@ -193,6 +237,18 @@ final class FinancialCashSessionRoutine
                         WHEN 'close' THEN 'cash_session.closed' WHEN 'approve' THEN 'cash_session.approved' ELSE 'cash_session.rejected' END,
                         CONVERT(UNHEX('__SESSION_TYPE__') USING utf8mb4),CAST(session_value AS CHAR),
                         before_payload,after_payload,'internal',p_recorded,p_recorded,p_recorded);
+                    IF BINARY p_action=BINARY 'fund' THEN
+                        SET source_bytes=CONCAT('{"format":1,"posting_id":"',funding_posting,'","kind":"collector_funding","funding_id":"',funding_value,
+                            '","account_id":"',p_account,'","session_id":"',session_value,'","collector_id":"',p_collector,
+                            '","issuer_id":"',p_actor,'","effective_on":"',p_day,'","amount_minor":"',-p_minor,
+                            '","reference":',JSON_QUOTE(p_reference),',"evidence":',JSON_QUOTE(p_evidence),',"currency":"YER"}');
+                        SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',funding_uuid,'","scope":"water","period_id":',p_period,
+                            ',"effective_on":"',p_day,'","epoch":',scope_epoch,',"version":',period_version,
+                            ',"legs":[{"source_type":"treasury_posting","source_id":"',funding_posting,
+                            '","leg":"treasury","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',SHA2(source_bytes,256),'"}]}');
+                        CALL financial_record_operation(funding_uuid,'water',p_period,p_day,scope_epoch,period_version,
+                            DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
+                    END IF;
                     RELEASE SAVEPOINT water_cash_session;
                     SELECT session_value AS id;
                 END;
@@ -253,7 +309,7 @@ final class FinancialCashSessionRoutine
                 LEFT JOIN treasury_postings t ON t.cash_session_funding_id=f.id
                 WHERE c.id=session_value FOR UPDATE;
             SQL;
-        $sql = strtr($sql, ['__SNAPSHOT__' => $snapshot, '__SESSION_TYPE__' => strtoupper(bin2hex(CashSession::class))]);
+        $sql = strtr($sql, ['__SOURCE_WATERMARK__'=>CashRefundPermitIssuer::watermarkSql(), '__SNAPSHOT__' => $snapshot, '__SESSION_TYPE__' => strtoupper(bin2hex(CashSession::class))]);
         $permission = <<<'SQL'
             (EXISTS (SELECT 1 FROM model_has_permissions m WHERE m.permission_id = q.id
                 AND m.model_id = p_actor AND HEX(m.model_type) = '__USER_TYPE__')
@@ -271,8 +327,24 @@ final class FinancialCashSessionRoutine
         if ($issuer !== null && ($writer === null || ! $writer->allowsFunding($account, (int) $collector->id, (int) $issuer->id, $reference))) {
             throw new \DomainException('gated_collector_funding_writer_required');
         }
-        $session = $this->call($issuer === null ? 'open' : 'fund', null, (int) ($issuer ?? $collector)->id,
-            (int) $collector->id, $square, $minor, $account, $reference, $evidence, $notes);
+        if ($issuer!==null) {
+            [$uuid,$permit]=$writer->operationAuthority();
+            $document=app(TreasuryOpeningFundingPermitIssuer::class)->locked($issuer,TreasuryOpeningFundingPermitIssuer::FUND,[
+                'account_id'=>$account,'collector_id'=>(int)$collector->id,'amount_minor'=>$minor,'reference'=>$reference,'evidence'=>$evidence,
+                'square_id'=>$square,'notes'=>$notes],$uuid);
+            $evidence=json_encode(['permit'=>$permit,'payload'=>CashRefundPermitIssuer::payload($document)],JSON_THROW_ON_ERROR);
+        }
+        try {
+            $session = $this->call($issuer === null ? 'open' : 'fund', null, (int) ($issuer ?? $collector)->id,
+                (int) $collector->id, $square, $minor, $account, $reference, $evidence, $notes);
+        } catch (\Throwable $error) {
+            if ($issuer===null) throw $error;
+            throw new \DomainException('collector_funding_permit_rejected',0,$error);
+        }
+        if ($issuer!==null) {
+            $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+            FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$uuid,$operation->payload_hash,1);
+        }
         if ((int) $session->user_id !== (int) $collector->id || (int) ($session->square_id ?? 0) !== (int) ($square ?? 0)
             || $session->opening_amount !== Cash::sessionDecimal($minor) || $session->opening_notes !== $notes || ! $session->isOpen()) {
             throw new \DomainException('cash_session_routine_mismatch');
@@ -307,7 +379,13 @@ final class FinancialCashSessionRoutine
         try {
             $statement->execute([$context['period_id'], $action, $id, $actor, $collector, $square, $minor,
                 $account, $reference, $evidence, $notes, $context['effective_on'], now()->utc()->format('Y-m-d H:i:s')]);
-            $sessionId = (int) $statement->fetchColumn();
+            $sessionId=null;
+            do {
+                if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    if (array_key_exists('id',$row)) $sessionId=(int)$row['id'];
+                }
+            } while ($statement->nextRowset());
+            if ($sessionId===null) throw new \DomainException('cash_session_routine_mismatch');
         } finally {
             $statement->closeCursor();
         }

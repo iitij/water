@@ -28,6 +28,7 @@ final class TreasuryController extends ApiController
             'opening_reference' => ['required', 'string', 'max:150'],
             'opening_evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'opening_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return $this->openingFundingEntry($request, $data, fn ($uuid, $input) =>
             ['account' => app(\App\Services\GatedTreasuryOpeningFundingWriter::class)->open(
@@ -51,13 +52,14 @@ final class TreasuryController extends ApiController
             'square_id' => ['nullable', 'integer', 'exists:squares,id'],
             'notes' => ['nullable', 'string', 'max:1000'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'funding_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'issued_on' => ['prohibited'],
         ]);
         $collector = \App\Models\User::findOrFail($data['collector_id']);
         return $this->openingFundingEntry($request, $data, function ($uuid, $input) use ($collector, $request, $id, $sessions) {
             $result = app(\App\Services\GatedTreasuryOpeningFundingWriter::class)->fund(
                 $collector, $request->user(), $id, (string) $input['amount'], $input['reference'], $input['evidence'],
-                $uuid, now()->toDateTimeImmutable(), $input['square_id'] ?? null, $input['notes'] ?? null);
+                $uuid, now()->toDateTimeImmutable(), $input['square_id'] ?? null, $input['notes'] ?? null,$input['funding_permit']??null);
             return ['cash_session' => $sessions->summary($result['session']), 'certified_balance' => false];
         }, function ($input) use ($collector, $request, $id, $sessions) {
             $session = $sessions->openFunded($collector, $request->user(), $id, (string) $input['amount'],

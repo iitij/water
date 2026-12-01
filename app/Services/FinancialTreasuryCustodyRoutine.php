@@ -48,6 +48,7 @@ final class FinancialTreasuryCustodyRoutine
                 DECLARE variance_value DECIMAL(14,2);
                 DECLARE prior_value DECIMAL(65,0);
                 DECLARE admin_value BOOLEAN DEFAULT FALSE;
+                DECLARE opening_uuid VARCHAR(36);
                 DECLARE permit_ticket VARCHAR(64);
                 DECLARE permit_payload LONGTEXT;
                 DECLARE permit_doc JSON;
@@ -82,6 +83,19 @@ final class FinancialTreasuryCustodyRoutine
                         SET permit_doc=CAST(permit_payload AS JSON);
                         SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.evidence'));
                         SET operation_kind=IF(BINARY p_kind=BINARY 'dispatch','treasury_dispatch','treasury_receive');
+                    END IF;
+                    IF BINARY p_kind=BINARY 'open' THEN
+                        IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Treasury opening independent permit required';
+                        END IF;
+                        SET permit_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                        SET permit_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(permit_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(permit_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Treasury opening independent permit required';
+                        END IF;
+                        SET permit_doc=CAST(permit_payload AS JSON);
+                        SET p_evidence=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.record.opening_evidence'));
+                        SET opening_uuid=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.operation_uuid'));
                     END IF;
                     IF NOT COALESCE(p_actor > 0 AND p_recorded IS NOT NULL AND p_day IS NOT NULL
                         AND p_day <= DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR))
@@ -122,6 +136,20 @@ final class FinancialTreasuryCustodyRoutine
                             OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY code = BINARY p_code FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury opening invalid';
                         END IF;
+                        SELECT fence_epoch INTO scope_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO period_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        IF NOT COALESCE(JSON_LENGTH(permit_doc)=13
+                            AND REGEXP_LIKE(opening_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                            AND JSON_CONTAINS(permit_doc,JSON_OBJECT('operation','treasury_opening','scope','water','currency','YER',
+                                'actor_id',p_actor,'effective_on',CAST(p_day AS CHAR),'period_id',p_period,
+                                'period_version',period_version,'fence_epoch',scope_epoch,'opening_hash',NULL,'liquidity',NULL,
+                                'record',JSON_OBJECT('code',p_code,'name',p_name,'channel',p_channel,'opening_on',CAST(p_day AS CHAR),
+                                    'opening_minor',p_minor,'opening_reference',p_reference,'opening_evidence',p_evidence,'opened_by',p_actor)))
+                            AND BINARY CAST(JSON_EXTRACT(permit_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0)
+                            OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY opening_uuid FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Treasury opening permit state invalid';
+                        END IF;
+                        CALL financial_consume_operation_permit(permit_ticket,'treasury_opening',p_actor,p_period,SHA2(permit_payload,256));
                         INSERT INTO treasury_accounts (code,name,channel,opening_on,opening_minor,opening_reference,
                             opening_evidence,opened_by,created_at,updated_at)
                         VALUES (p_code,p_name,p_channel,p_day,p_minor,p_reference,p_evidence,p_actor,p_recorded,p_recorded);
@@ -131,6 +159,16 @@ final class FinancialTreasuryCustodyRoutine
                             JSON_OBJECT('code',p_code,'name',p_name,'channel',p_channel,'opening_on',CAST(p_day AS CHAR),
                                 'opening_minor',p_minor,'opening_reference',p_reference,'opening_evidence',p_evidence,'opened_by',p_actor),
                             'internal',p_recorded,p_recorded,p_recorded);
+                        SET source_bytes=CONCAT('{"format":1,"account_id":"',doc_id,'","code":',JSON_QUOTE(p_code),
+                            ',"channel":"',p_channel,'","effective_on":"',p_day,'","amount_minor":"',p_minor,
+                            '","actor_id":"',p_actor,'","reference":',JSON_QUOTE(p_reference),',"evidence":',JSON_QUOTE(p_evidence),',"currency":"YER"}');
+                        SET source_hash=SHA2(source_bytes,256);
+                        SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',opening_uuid,'","scope":"water","period_id":',p_period,
+                            ',"effective_on":"',p_day,'","epoch":',scope_epoch,',"version":',period_version,
+                            ',"legs":[{"source_type":"treasury_opening","source_id":"',doc_id,
+                            '","leg":"opening","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',source_hash,'"}]}');
+                        CALL financial_record_operation(opening_uuid,'water',p_period,p_day,scope_epoch,period_version,
+                            DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                     ELSE
                         IF (BINARY p_kind=BINARY 'handover' AND p_code IS NOT NULL) OR p_name IS NOT NULL OR p_channel IS NOT NULL OR p_minor <= 0 THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury movement invalid';
@@ -290,9 +328,17 @@ final class FinancialTreasuryCustodyRoutine
     public function opening(array $record, User $actor, GatedTreasuryOpeningFundingWriter $writer): int
     {
         if (! $writer->allowsOpening($record['code'], (int) $actor->id)) throw new \DomainException('gated_treasury_opening_writer_required');
-        $id = $this->call('open', (int) $actor->id, null, null, $record['opening_minor'], $record['code'], $record['name'],
-            $record['channel'], $record['opening_reference'], $record['opening_evidence'], $record['opening_on']);
-        $this->verify('treasury_accounts', $id, $record);
+        [$uuid,$permit]=$writer->operationAuthority();
+        $document=app(TreasuryOpeningFundingPermitIssuer::class)->locked($actor,TreasuryOpeningFundingPermitIssuer::OPEN,$record,$uuid);
+        try {
+            $id=$this->call('open',(int)$actor->id,null,null,$record['opening_minor'],$record['code'],$record['name'],
+                $record['channel'],$record['opening_reference'],json_encode(['permit'=>$permit,'payload'=>CashRefundPermitIssuer::payload($document)],JSON_THROW_ON_ERROR),$record['opening_on']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('treasury_opening_permit_rejected',0,$error);
+        }
+        $this->verify('treasury_accounts',$id,$record);
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$uuid,$operation->payload_hash,1);
         return $id;
     }
 

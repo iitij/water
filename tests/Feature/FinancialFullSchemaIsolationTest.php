@@ -1691,8 +1691,38 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $treasuryHttp('/api/treasury/accounts', $data('QA-FULL-FROM'), $issued->plainTextToken)->assertUnprocessable();
             $fromPayload = $data('QA-FULL-FROM') + ['operation_uuid' => 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'];
             $toPayload = $data('QA-FULL-TO') + ['operation_uuid' => 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'];
-            $from = $treasuryHttp('/api/treasury/accounts', $fromPayload, $issued->plainTextToken)->assertOk()->json();
-            $to = $treasuryHttp('/api/treasury/accounts', $toPayload, $treasuryReceiverToken)->assertOk()->json();
+            $issueOpeningFundingPermit=function(\App\Models\User $principal,array $data,?int $account=null) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    $issuer=app(\App\Services\TreasuryOpeningFundingPermitIssuer::class);
+                    return $account===null?$issuer->prepareOpening($principal,$data,$data['operation_uuid'])
+                        :$issuer->prepareFunding($principal,$account,$data,$data['operation_uuid']);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
+            $treasuryHttp('/api/treasury/accounts',$fromPayload,$issued->plainTextToken)->assertStatus(409);
+            $fromPermit=$issueOpeningFundingPermit($actor,$fromPayload);
+            $treasuryHttp('/api/treasury/accounts',array_replace($fromPayload,['opening_amount'=>'100.26','opening_permit'=>$fromPermit]),$issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$fromPermit),'consumed_at'=>null]);
+            $from = $treasuryHttp('/api/treasury/accounts', $fromPayload+['opening_permit'=>$fromPermit], $issued->plainTextToken)->assertOk()->json();
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$fromPermit))->sole()->consumed_at);
+            $toPermit=$issueOpeningFundingPermit($receiver,$toPayload);
+            $to = $treasuryHttp('/api/treasury/accounts', $toPayload+['opening_permit'=>$toPermit], $treasuryReceiverToken)->assertOk()->json();
             $treasuryHttp('/api/treasury/accounts', $fromPayload, $issued->plainTextToken)->assertOk()
                 ->assertJsonPath('account.id', $from['account']['id']);
             $this->assertDatabaseHas('financial_posting_operations', ['operation_uuid' => $fromPayload['operation_uuid']]);
@@ -1722,11 +1752,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
                     function (array $context) use ($unregistered, $rawOpening): void {
                         $rawOpening($context, $unregistered);
-                        $this->assertDatabaseHas('treasury_accounts', ['code' => 'QA-UNREGISTERED']);
                     });
                 $this->fail('Unregistered treasury source survived gate commit.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Treasury opening independent permit required',$error->errorInfo[2]);
             }
             $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-UNREGISTERED']);
             $this->assertDatabaseCount('treasury_accounts', 2);
@@ -1750,8 +1780,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             ->record($context, $forgedOpeningUuid, [$leg], $postingNow));
                     });
                 $this->fail('Incorrect opening source fingerprint accepted.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Treasury opening independent permit required',$error->errorInfo[2]);
             }
             $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-FORGED-OPENING']);
             $this->assertDatabaseMissing('financial_posting_operations', ['operation_uuid' => $forgedOpeningUuid]);
@@ -1778,8 +1809,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             ->record($context, $combinedUuid, $legs, $postingNow));
                     });
                 $this->fail('Unrelated sources accepted as one operation.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_operation_membership_mismatch', $error->getMessage());
+            } catch (\PDOException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertSame('Treasury opening independent permit required',$error->errorInfo[2]);
             }
             $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-COMBINED-A']);
             $this->assertDatabaseMissing('treasury_accounts', ['code' => 'QA-COMBINED-B']);
@@ -1795,7 +1827,12 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $fundPayload = ['collector_id' => $collector->id, 'amount' => '10.25', 'reference' => 'QA-FULL-FUND',
                 'evidence' => 'Independent synthetic physical funding receipt', 'operation_uuid' => 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'];
             $fundPath = '/api/treasury/accounts/'.$fromId.'/fund-collector';
-            $fundSessionId = $treasuryHttp($fundPath, $fundPayload, $issued->plainTextToken)->assertOk()->json('cash_session.id');
+            $treasuryHttp($fundPath,$fundPayload,$issued->plainTextToken)->assertStatus(409);
+            $fundPermit=$issueOpeningFundingPermit($actor,$fundPayload,$fromId);
+            $treasuryHttp($fundPath,array_replace($fundPayload,['amount'=>'10.26','funding_permit'=>$fundPermit]),$issued->plainTextToken)->assertStatus(409);
+            $this->assertDatabaseHas('financial_operation_permits',['ticket_hash'=>hash('sha256',$fundPermit),'consumed_at'=>null]);
+            $fundSessionId = $treasuryHttp($fundPath, $fundPayload+['funding_permit'=>$fundPermit], $issued->plainTextToken)->assertOk()->json('cash_session.id');
+            $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$fundPermit))->sole()->consumed_at);
             $treasuryHttp($fundPath, $fundPayload, $issued->plainTextToken)->assertOk()->assertJsonPath('cash_session.id', $fundSessionId);
             $funded = $fund();
             $this->assertFalse($funded['registry_created']);
@@ -3799,7 +3836,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'opening_on' => '2027-01-31', 'opening_amount' => '50.00',
                     'opening_reference' => 'QA-JAN-BANK-OPEN', 'opening_evidence' => 'Synthetic independent bank opening evidence',
                     'operation_uuid' => '67777777-7777-4777-8777-777777777777'];
-                $bankId = $this->postJson('/api/treasury/accounts', $bank, $requestHeaders)
+                $bankId = $this->postJson('/api/treasury/accounts', $bank+['opening_permit'=>$issueOpeningFundingPermit($actor,$bank)], $requestHeaders)
                     ->assertOk()->json('account.id');
                 $statementPath = '/api/treasury/accounts/'.$bankId.'/bank-statements';
                 $statementPayload = ['reference' => 'QA-JAN-BANK-STMT', 'from_date' => '2027-01-31',
@@ -4312,13 +4349,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'operation_uuid' => '71000000-0000-4000-8000-000000000001']);
                 $this->postJson('/api/treasury/accounts', array_replace($lossAccount, ['opening_on' => '2027-02-01']), $requestHeaders)
                     ->assertUnprocessable()->assertJsonValidationErrors('opening_on');
-                $lossAccountId = $this->postJson('/api/treasury/accounts', $lossAccount, $requestHeaders)
+                $lossAccountId = $this->postJson('/api/treasury/accounts', $lossAccount+['opening_permit'=>$issueOpeningFundingPermit($actor,$lossAccount)], $requestHeaders)
                     ->assertOk()->json('account.id');
                 $lossFunding = ['collector_id' => $collector->id, 'amount' => '1.00',
                     'reference' => 'QA-JAN-LOSS-FUND', 'evidence' => 'Synthetic independent cash funding evidence',
                     'operation_uuid' => '71000000-0000-4000-8000-000000000002'];
                 $lossSessionId = $this->postJson('/api/treasury/accounts/'.$lossAccountId.'/fund-collector',
-                    $lossFunding, $requestHeaders)->assertOk()->json('cash_session.id');
+                    $lossFunding+['funding_permit'=>$issueOpeningFundingPermit($actor,$lossFunding,(int)$lossAccountId)], $requestHeaders)->assertOk()->json('cash_session.id');
                 $this->assertDatabaseHas('cash_session_fundings', ['cash_session_id' => $lossSessionId, 'issued_on' => '2027-01-31']);
                 $this->assertDatabaseHas('cash_sessions', ['id' => $lossSessionId, 'session_date' => '2027-01-31']);
                 $lossSessionPath = '/api/cash-sessions/'.$lossSessionId;
@@ -4467,7 +4504,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     'name' => 'Synthetic January collection bank',
                     'opening_reference' => 'QA-JAN-COLLECTION-OPEN',
                     'operation_uuid' => '72000000-0000-4000-8000-000000000001']);
-                $collectionBankId = $this->postJson('/api/treasury/accounts', $collectionBank, $requestHeaders)
+                $collectionBankId = $this->postJson('/api/treasury/accounts', $collectionBank+['opening_permit'=>$issueOpeningFundingPermit($actor,$collectionBank)], $requestHeaders)
                     ->assertOk()->json('account.id');
                 $collectionStatement = array_replace($statementPayload, [
                     'reference' => 'QA-JAN-COLLECTION-STMT', 'closing_amount' => '50.40',
