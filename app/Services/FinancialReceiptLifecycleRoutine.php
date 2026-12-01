@@ -239,10 +239,141 @@ final class FinancialReceiptLifecycleRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.strtr($sql, [
+        DB::unprepared('CREATE PROCEDURE financial_apply_receipt_lifecycle'.strtr($sql, [
             '__USER_TYPE__' => strtoupper(bin2hex(\App\Models\User::class)),
             '__PAYMENT_TYPE__' => strtoupper(bin2hex(Payment::class)), '__KEY__' => chr(96).'key'.chr(96),
         ]));
+        $signature = substr($sql, 0, strpos($sql, 'MODIFIES SQL DATA'));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.$signature.<<<'SQL'
+            MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
+                IF NOT COALESCE(BINARY p_action IN (BINARY 'request',BINARY 'reject',BINARY 'prove_intent'),0) THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Receipt monetary transition requires atomic void';
+                END IF;
+                CALL financial_apply_receipt_lifecycle(p_period,p_id,p_action,p_actor,p_reason,p_notes,p_via,p_stamp,p_updated);
+            END
+            SQL);
+        $this->installAtomicVoid();
+    }
+
+    private function installAtomicVoid(): void
+    {
+        $sql = <<<'SQL'
+            CREATE PROCEDURE financial_void_receipt_atomic(
+                IN p_period BIGINT UNSIGNED, IN p_id BIGINT UNSIGNED, IN p_actor BIGINT UNSIGNED,
+                IN p_reason TEXT, IN p_notes TEXT, IN p_via VARCHAR(16), IN p_stamp DATETIME,
+                IN p_uuid VARCHAR(36), IN p_request BIGINT UNSIGNED)
+            MODIFIES SQL DATA SQL SECURITY DEFINER
+            BEGIN
+                DECLARE subscriber_value BIGINT UNSIGNED;
+                DECLARE meter_value BIGINT UNSIGNED;
+                DECLARE original_meter BIGINT UNSIGNED;
+                DECLARE original_entry BIGINT UNSIGNED;
+                DECLARE ledger_value BIGINT UNSIGNED;
+                DECLARE minor_value BIGINT;
+                DECLARE epoch_value BIGINT UNSIGNED;
+                DECLARE version_value BIGINT UNSIGNED;
+                DECLARE day_value DATE;
+                DECLARE allocation_payload LONGTEXT;
+                DECLARE prior_revision BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE allocation_revision BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE prior_hash CHAR(64) DEFAULT NULL;
+                DECLARE invoice_value BIGINT UNSIGNED DEFAULT 0;
+                DECLARE next_invoice BIGINT UNSIGNED;
+                DECLARE ledger_bytes LONGTEXT;
+                DECLARE registry_bytes LONGTEXT;
+                DECLARE registry_stamp VARCHAR(32);
+                DECLARE prior_audit BIGINT UNSIGNED;
+                SAVEPOINT water_void_atomic;
+                ROLLBACK TO SAVEPOINT water_void_atomic;
+                BEGIN
+                    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN
+                        ROLLBACK TO SAVEPOINT water_void_atomic;
+                        RELEASE SAVEPOINT water_void_atomic;
+                        RESIGNAL;
+                    END;
+                    SET day_value=DATE(DATE_ADD(p_stamp,INTERVAL 3 HOUR));
+                    IF NOT COALESCE(REGEXP_LIKE(p_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c')
+                        AND BINARY p_via IN (BINARY 'gated',BINARY 'approval')
+                        AND CHAR_LENGTH(TRIM(p_reason)) BETWEEN 10 AND 1000
+                        AND (p_notes IS NULL OR CHAR_LENGTH(p_notes)<=1000)
+                        AND ((p_via='gated' AND p_request IS NULL AND p_notes IS NULL)
+                            OR (p_via='approval' AND p_request>0)),0) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void request invalid';
+                    END IF;
+                    SELECT fence_epoch INTO epoch_value FROM financial_scopes WHERE scope_key='water' AND mode='ACTIVE'
+                        AND active_freeze_uuid IS NULL AND currency='YER' AND timezone='Asia/Aden' AND calendar_version=1 FOR UPDATE;
+                    SELECT version INTO version_value FROM financial_periods WHERE id=p_period AND scope_key='water' AND state='OPEN'
+                        AND day_value>=start_on AND day_value<next_on FOR UPDATE;
+                    IF epoch_value IS NULL OR version_value IS NULL
+                        OR NOT EXISTS (SELECT 1 FROM payment_issuance_locks WHERE id=1 FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE BINARY operation_uuid=BINARY p_uuid FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void destination invalid';
+                    END IF;
+                    SELECT p.subscriber_id,p.meter_id,COALESCE(p.meter_id,p.retired_meter_id),p.amount*100,x.id
+                        INTO subscriber_value,meter_value,original_meter,minor_value,original_entry
+                        FROM payments p JOIN transactions x ON x.reference_id=p.id AND HEX(x.reference_type)='__PAYMENT_TYPE__'
+                        AND x.type='payment' AND x.deleted_at IS NULL AND x.amount=p.amount
+                        AND x.subscriber_id=p.subscriber_id AND x.meter_id<=>p.meter_id AND x.retired_meter_id<=>p.retired_meter_id
+                        WHERE p.id=p_id AND p.payment_method='cash' AND p.deleted_at IS NULL AND p.voided_at IS NULL FOR UPDATE;
+                    IF subscriber_value IS NULL OR minor_value<=0 THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void source invalid';
+                    END IF;
+                    IF p_via='approval' AND NOT EXISTS (SELECT 1 FROM audit_events a
+                        WHERE a.id=p_request AND a.event='financial.void_request_gated'
+                            AND HEX(a.entity_type)='__PAYMENT_TYPE__' AND a.entity_id=CAST(p_id AS CHAR)
+                            AND NOT EXISTS (SELECT 1 FROM audit_events n WHERE n.id>a.id AND n.entity_type=a.entity_type
+                                AND n.entity_id=a.entity_id AND n.event IN ('financial.void_request_gated','payment.void_requested',
+                                    'payment.void_rejected','payment.void_approved')) FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atomic receipt void approval request mismatch';
+                    END IF;
+                    SELECT COALESCE(MAX(id),0) INTO prior_audit FROM audit_events;
+                    CALL financial_append_source_ledger('payment_reversal',p_id,CONCAT('عكس الحركة المالية رقم ',original_entry),p_stamp,p_period);
+                    CALL financial_apply_receipt_lifecycle(p_period,p_id,'void',p_actor,p_reason,NULL,p_via,p_stamp,p_stamp);
+                    IF p_via='approval' THEN
+                        CALL financial_apply_receipt_lifecycle(p_period,p_id,'approve',p_actor,NULL,p_notes,NULL,p_stamp,p_stamp);
+                    END IF;
+                    CALL financial_derive_receipt_allocation(subscriber_value,allocation_payload);
+                    SELECT id,allocation_hash INTO prior_revision,prior_hash FROM payment_allocation_revisions
+                        WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    IF prior_hash IS NULL OR BINARY prior_hash<>BINARY SHA2(allocation_payload,256) THEN
+                        CALL financial_append_allocation_snapshot(subscriber_value,p_period,allocation_payload,p_stamp);
+                        SELECT id INTO allocation_revision FROM payment_allocation_revisions
+                            WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                    END IF;
+                    invoice_loop: LOOP
+                        SELECT MIN(id) INTO next_invoice FROM invoices WHERE subscriber_id=subscriber_value
+                            AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>invoice_value;
+                        IF next_invoice IS NULL THEN LEAVE invoice_loop; END IF;
+                        SET invoice_value=next_invoice;
+                        CALL financial_transition_invoice(p_period,invoice_value,'allocation',NULL,NULL,day_value,p_stamp);
+                        CALL financial_transition_invoice(p_period,invoice_value,'status',NULL,NULL,day_value,p_stamp);
+                    END LOOP;
+                    CALL financial_refresh_subscriber_balance(subscriber_value,p_period);
+                    IF meter_value IS NOT NULL THEN
+                        CALL financial_refresh_meter_balance(meter_value,p_period);
+                    END IF;
+                    SELECT id INTO ledger_value FROM transactions WHERE reference_id=p_id AND HEX(reference_type)='__PAYMENT_TYPE__'
+                        AND type='payment_reversal' AND deleted_at IS NULL FOR UPDATE;
+                    SET ledger_bytes=CONCAT('{"format":1,"transaction_id":"',ledger_value,
+                        '","subscriber_id":"',subscriber_value,'","original_meter_id":',
+                        IF(original_meter IS NULL,'null',CONCAT('"',original_meter,'"')),
+                        ',"posting_type":"payment_reversal","reference_type":',JSON_QUOTE(CONVERT(UNHEX('__PAYMENT_TYPE__') USING utf8mb4)),
+                        ',"reference_id":"',p_id,'","amount_minor":"',-minor_value,'","currency":"YER"}');
+                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,
+                        '","scope":"water","period_id":',p_period,',"effective_on":"',day_value,
+                        '","epoch":',epoch_value,',"version":',version_value,
+                        ',"legs":[{"source_type":"ledger_transaction","source_id":"',ledger_value,
+                        '","leg":"subscriber","amount_minor":"',-minor_value,'","currency":"YER","source_hash":"',
+                        SHA2(ledger_bytes,256),'"}]}');
+                    SET registry_stamp=DATE_FORMAT(p_stamp,'%Y-%m-%dT%H:%i:%s.000000Z');
+                    CALL financial_record_operation(p_uuid,'water',p_period,day_value,epoch_value,version_value,
+                        registry_stamp,SHA2(registry_bytes,256),registry_bytes);
+                    RELEASE SAVEPOINT water_void_atomic;
+                    SELECT p_id AS atomic_void_id,allocation_revision AS allocation_revision,prior_audit AS prior_audit;
+                END;
+            END
+            SQL;
+        DB::unprepared(str_replace('__PAYMENT_TYPE__', strtoupper(bin2hex(Payment::class)), $sql));
     }
 
     public function proveIntent(Payment $payment, int $actor, string $reason, string $uuid): void
