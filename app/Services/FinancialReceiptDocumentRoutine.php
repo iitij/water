@@ -27,7 +27,7 @@ final class FinancialReceiptDocumentRoutine
              IN p_payer BIGINT UNSIGNED, IN p_session BIGINT UNSIGNED, IN p_number VARCHAR(150),
              IN p_minor BIGINT, IN p_date DATE, IN p_method VARCHAR(32), IN p_reference TEXT,
              IN p_notes TEXT, IN p_reason TEXT, IN p_uuid CHAR(36), IN p_recorded DATETIME,
-             IN p_permit CHAR(64), IN p_payload LONGTEXT)
+             IN p_permit CHAR(64), IN p_payload LONGTEXT, IN p_decision_evidence TEXT)
             MODIFIES SQL DATA SQL SECURITY DEFINER BEGIN
                 DECLARE locked_scope VARCHAR(64) DEFAULT NULL;
                 DECLARE locked_period BIGINT UNSIGNED DEFAULT NULL;
@@ -46,6 +46,8 @@ final class FinancialReceiptDocumentRoutine
                 DECLARE ledger_bytes LONGTEXT;
                 DECLARE registry_bytes LONGTEXT;
                 DECLARE registry_stamp VARCHAR(32);
+                DECLARE counted_actor BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE counted_reference VARCHAR(150) DEFAULT NULL;
                 SAVEPOINT water_receipt_document;
                 ROLLBACK TO SAVEPOINT water_receipt_document;
                 BEGIN
@@ -234,7 +236,34 @@ final class FinancialReceiptDocumentRoutine
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Cash receipt permit binding failed';
                         END IF;
                         CALL financial_consume_operation_permit(p_permit,'cash_receipt',p_payer,p_period,SHA2(p_payload,256));
-                        -- Complete the ordinary cash receipt inside this same
+
+                    ELSEIF signed_document IS NOT NULL THEN
+                        UPDATE financial_operation_permits
+                            SET settlement_receipt_id=receipt_id,
+                                settlement_kind=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation')),
+                                settlement_reference=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference')),
+                                settlement_bank_reference=NULLIF(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.bank_reference')),'null'),
+                                settlement_evidence_hash=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.evidence_hash'))
+                            WHERE ticket_hash=SHA2(p_permit,256) AND operation_type='collection_settlement'
+                                AND payload_hash=SHA2(p_payload,256) AND consumed_at IS NULL AND settlement_receipt_id IS NULL;
+                        IF ROW_COUNT()<>1 THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit binding failed';
+                        END IF;
+                    END IF;
+                    IF JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='already_counted' THEN
+                        SET counted_actor=CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED);
+                        SET counted_reference=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference'));
+                        IF NOT COALESCE(CHAR_LENGTH(TRIM(p_decision_evidence)) BETWEEN 10 AND 2000
+                            AND BINARY SHA2(p_decision_evidence,256)=BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.evidence_hash')),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Counted receipt decision evidence mismatch';
+                        END IF;
+                        CALL financial_consume_operation_permit(p_permit,'collection_settlement',
+                            counted_actor,p_period,SHA2(p_payload,256));
+                    ELSEIF p_decision_evidence IS NOT NULL THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Unexpected counted receipt evidence';
+                    END IF;
+                    IF BINARY p_mode=BINARY 'cash' OR counted_actor IS NOT NULL THEN
+                        -- Complete the ordinary or counted cash receipt inside this same
                         -- savepoint. Nested routines have no commit authority.
                         CALL financial_derive_receipt_allocation(p_subscriber,allocation_payload);
                         CALL financial_append_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded);
@@ -276,25 +305,18 @@ final class FinancialReceiptDocumentRoutine
                             '","leg":"subscriber","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',
                             SHA2(ledger_bytes,256),'"}]}');
                         SET registry_stamp=DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z');
+                        IF counted_actor IS NOT NULL THEN
+                            CALL financial_record_collection_evidence(p_period,p_date,'late','approve',counted_actor,p_review,
+                                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,receipt_id,'already_counted',
+                                counted_reference,NULL,p_decision_evidence,p_recorded,p_recorded);
+                        END IF;
                         CALL financial_record_operation(p_uuid,'water',p_period,p_date,epoch_value,version_value,
                             registry_stamp,SHA2(registry_bytes,256),registry_bytes);
 
-                    ELSEIF signed_document IS NOT NULL THEN
-                        UPDATE financial_operation_permits
-                            SET settlement_receipt_id=receipt_id,
-                                settlement_kind=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation')),
-                                settlement_reference=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.reference')),
-                                settlement_bank_reference=NULLIF(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.bank_reference')),'null'),
-                                settlement_evidence_hash=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.evidence_hash'))
-                            WHERE ticket_hash=SHA2(p_permit,256) AND operation_type='collection_settlement'
-                                AND payload_hash=SHA2(p_payload,256) AND consumed_at IS NULL AND settlement_receipt_id IS NULL;
-                        IF ROW_COUNT()<>1 THEN
-                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt settlement permit binding failed';
+                        IF counted_actor IS NOT NULL THEN
+                            CALL financial_record_collection_evidence(p_period,p_date,'late','prove',counted_actor,p_review,
+                                NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,p_recorded,p_recorded);
                         END IF;
-                    END IF;
-                    IF JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='already_counted' THEN
-                        CALL financial_consume_operation_permit(p_permit,'collection_settlement',
-                            CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED),p_period,SHA2(p_payload,256));
                     END IF;
                     RELEASE SAVEPOINT water_receipt_document;
                     SELECT receipt_id AS receipt_id, allocation_revision AS allocation_revision;
@@ -311,13 +333,13 @@ final class FinancialReceiptDocumentRoutine
         if (! $service->allowsReceiptCreation($payment) || $payment->payment_date->toDateString() !== $context['effective_on']) {
             throw new \DomainException('receipt_document_context_invalid');
         }
-        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',', array_fill(0, 19, '?')).')');
+        $statement = DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',', array_fill(0, 20, '?')).')');
         try {
             $statement->execute([$context['period_id'], $mode, $review, $payment->subscriber_id,
                 $payment->meter_id, $payment->invoice_id, $payment->user_id, $payment->cash_session_id,
                 $payment->receipt_number, $minor, $payment->payment_date->toDateString(), $payment->payment_method,
                 $payment->reference_number, $payment->notes, $payment->reason, $payment->sync_uuid,
-                now()->utc()->format('Y-m-d H:i:s'), $authorization['permit'] ?? null, $authorization['payload'] ?? null]);
+                now()->utc()->format('Y-m-d H:i:s'), $authorization['permit'] ?? null, $authorization['payload'] ?? null, $authorization['decision_evidence'] ?? null]);
             $id = 0;
             $revisionId = 0;
             // The nested allocation and ledger routines return their own
@@ -353,7 +375,7 @@ final class FinancialReceiptDocumentRoutine
         foreach (['receipt_number', 'payment_method', 'reference_number', 'notes', 'reason', 'sync_uuid'] as $key) {
             if ($actual->$key !== $payment->$key) throw new \DomainException('receipt_document_result_mismatch');
         }
-        if ($mode === 'cash') {
+        if ($mode === 'cash' || ($authorization['decision_evidence'] ?? null) !== null) {
             $revision = DB::table('payment_allocation_revisions')->where('id', $revisionId)->lockForUpdate()->sole();
             if ((int) $revision->subscriber_id !== (int) $actual->subscriber_id
                 || ! app(AllocationSnapshotIntegrity::class)->valid($revision)) {
