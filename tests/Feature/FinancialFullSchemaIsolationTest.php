@@ -3727,7 +3727,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $propose = fn () => $terms->propose($reviewActor, $pendingId, '2026-12-10',
                 'QA-PENDING-TRANSFER-DOC', str_repeat('a', 64));
             // The isolated review endpoint accepts only an exact short-lived signed action.
-            $reviewHttp = function ($principal, string $action, int $id, array $data, bool $alter=false): array {
+            $reviewHttp = function ($principal, string $action, int $id, array $data, bool $alter=false, int $expected=200): array {
                 $intent=\App\Services\FinancialReviewEndpoint::intent($action,$id,$data);
                 $pair=sodium_crypto_sign_keypair();
                 $keys=['financial_candidate.admin_action_secret_key','financial_candidate.admin_action_public_key',
@@ -3752,7 +3752,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         json_encode($body,JSON_THROW_ON_ERROR));
                     $response=app(\App\Http\Middleware\FinancialHttpProcessBoundary::class)->handle($request,
                         fn()=>throw new \LogicException('Review reached general routing.'));
-                    $this->assertSame(200,$response->getStatusCode(),$response->getContent());
+                    $this->assertSame($expected,$response->getStatusCode(),$response->getContent());
                     return $response->getData(true);
                 } finally {
                     config($old);
@@ -3788,6 +3788,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertFalse($approveTerms()['created']);
             $this->assertDatabaseCount('financial_carry_terms', 1);
             $this->assertDatabaseCount('financial_carry_reviews', 1);
+            // Exercise the remaining fixed actions through the same signed
+            // review endpoint against settled sources. None may create a
+            // new document or change the registered financial state.
+            $reviewTables=['financial_carry_terms','financial_carry_reviews','custody_recoverable_proposals',
+                'custody_recoverable_approvals','treasury_postings','transactions','financial_posting_operations',
+                'financial_posting_events','financial_period_closures','financial_close_commands'];
+            $reviewState=fn()=>array_map(fn($table)=>DB::table($table)->get()->all(),$reviewTables);
+            $beforeReviewRejections=$reviewState();
+            $reviewHttp($reviewReceiver,'carry_custody_propose',(int)$session->id,$reviewData,false,409);
+            $reviewHttp($reviewReceiver,'carry_liability_propose',(int)$actor->id,
+                $reviewData+['source_key'=>'liability:lot-'.$lotId],false,409);
+            $reviewHttp($reviewActor,'recoverable_propose',(int)$shortSession->id,$reviewData,false,409);
+            $reviewHttp($reviewReceiver,'recoverable_approve',(int)$shortSession->id,
+                ['proposal_hash'=>str_repeat('a',64)],false,409);
+            $reviewHttp($reviewActor,'carry_approve',$proposal['proposal_id'],
+                ['proposal_hash'=>$proposal['proposal_hash']],false,409);
+            $this->assertEquals($beforeReviewRejections,$reviewState());
+            $this->assertSame(0,DB::transactionLevel());
             $this->assertDatabaseCount('financial_posting_operations', 19);
             $this->assertDatabaseCount('financial_posting_events', 22);
             // Independent equal physical observations at the actual cutoff.

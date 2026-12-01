@@ -566,3 +566,8 @@ Add a fixed dedicated review endpoint and admin bridge destination, with six exp
 ## Read-only financial review administration page candidate (2026-12-02)
 
 Expose the six explicit review actions in a dedicated Filament page admitted by the existing read-only admin bridge. Select recorded sources and immutable proposal ID/hash pairs; display source amount, reference, due date and evidence/proposal fingerprints. Candidate lists are bounded, not certified available balances. No direct review writer calls, no close capability, no grant changes. Add all-six exact-action contract checks to the existing review policy suite. Full signed transport coverage for remaining four operations and live browser/host acceptance are not yet established. CI pending.
+
+
+## Signed review rejection coverage for all remaining operations (2026-12-02)
+
+Extend the real full-schema review endpoint fixture to reject authenticated requests for fully handed-over custody, settled held lot and fully recovered shortage (proposal and approval), plus signed self-approval of the transit proposal. Compare review documents, ledger, treasury, registry and close state before/after. No synthetic outstanding balances are introduced into the existing cutoff fixture. Positive signed transport for the remaining four actions and live browser/host remain outstanding; the positive underlying writer scenarios are separate. CI pending; no production changes.
