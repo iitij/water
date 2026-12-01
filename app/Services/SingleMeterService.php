@@ -120,6 +120,8 @@ class SingleMeterService
      */
     public function replace(Meter $oldMeter, array $newMeterData, string $removedAt, string $reason, ?int $actorId = null): array
     {
+        if (config('database.financial_http_write_worker')===true || !empty(config('database.financial_runtime_identity')))
+            throw new \DomainException('meter_replacement_requires_independent_procedure');
         $work = function () use ($oldMeter, $newMeterData, $removedAt, $reason, $actorId): array {
             // The enclosing transaction owns the scope lock before issuance.
             // Replacement records physical provenance, not a financial posting.

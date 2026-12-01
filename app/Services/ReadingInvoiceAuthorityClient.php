@@ -30,6 +30,11 @@ final class ReadingInvoiceAuthorityClient
         return $this->requestPermit($actor,['meter'=>$document],'operation',MeterBirthPermitIssuer::OPERATION);
     }
 
+    public function meterReplacement(User $actor,array $document): string
+    {
+        return $this->requestPermit($actor,['meter'=>$document],'operation',MeterReplacementPermitIssuer::OPERATION);
+    }
+
     public function subscriber(User $actor,array $document): string
     {
         return $this->requestPermit($actor,['subscriber'=>$document],'operation',SubscriberBirthPermitIssuer::OPERATION);

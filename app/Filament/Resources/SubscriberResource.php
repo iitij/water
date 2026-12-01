@@ -277,6 +277,38 @@ class SubscriberResource extends Resource
                             throw \Illuminate\Validation\ValidationException::withMessages(['data'=>$error->getMessage()]);
                         }
                     }),
+                Action::make('replace_meter')
+                    ->label('استبدال العداد')
+                    ->visible(fn(Subscriber $record):bool=>config('database.financial_admin_bridge_worker')===true
+                        && (auth()->user()?->can('create',\App\Models\Meter::class)??false)
+                        && ($record->meters()->whereNull('removed_at')->exists()))
+                    ->form([
+                        Forms\Components\Hidden::make('sync_uuid')->default(fn()=>(string)\Illuminate\Support\Str::uuid()),
+                        Forms\Components\Hidden::make('old_meter_id')->default(fn(Subscriber $record)=>$record->meters()->whereNull('removed_at')->first()?->id),
+                        Forms\Components\TextInput::make('unique_code')->label('رقم العداد الجديد')->required()->maxLength(50),
+                        Forms\Components\TextInput::make('path_number')->label('رقم المسار')->numeric()->integer()->minValue(0),
+                        Forms\Components\TextInput::make('initial_reading')->label('القراءة الابتدائية')->default('0.00')->required(),
+                        Forms\Components\DatePicker::make('removed_at')->label('تاريخ النزع')->default(now('Asia/Aden'))->required(),
+                        Forms\Components\DatePicker::make('installed_at')->label('تاريخ التركيب')->default(now('Asia/Aden'))->required(),
+                        Forms\Components\Select::make('status')->label('الحالة')->options(['active'=>'نشط','inactive'=>'غير نشط'])->default('active')->required(),
+                        Forms\Components\Textarea::make('reason')->label('سبب الاستبدال')->required()->minLength(3)->maxLength(500),
+                    ])->requiresConfirmation()
+                    ->action(function(Subscriber $record,array $data):void {
+                        abort_unless(config('database.financial_admin_bridge_worker')===true,403);
+                        \Illuminate\Support\Facades\Gate::authorize('create',\App\Models\Meter::class);
+                        $old=$record->meters()->findOrFail((int)$data['old_meter_id']);
+                        \Illuminate\Support\Facades\Gate::authorize('update',$old);
+                        try {
+                            app(\App\Services\FinancialAdminBridge::class)->execute('meter_replace',(int)$old->id,[
+                                'subscriber_id'=>(int)$record->id,'unique_code'=>$data['unique_code'],
+                                'path_number'=>isset($data['path_number'])?(int)$data['path_number']:null,
+                                'initial_reading'=>(string)$data['initial_reading'],'installed_at'=>$data['installed_at'],
+                                'removed_at'=>$data['removed_at'],'status'=>$data['status'],'reason'=>$data['reason'],'sync_uuid'=>$data['sync_uuid']]);
+                            Notification::make()->title('تم استبدال العداد بنجاح')->success()->send();
+                        } catch (\DomainException $error) {
+                            throw \Illuminate\Validation\ValidationException::withMessages(['data'=>$error->getMessage()]);
+                        }
+                    }),
                 Action::make('ledger_statement')
                     ->label('كشف الحساب')
                     ->icon('heroicon-o-document-text')

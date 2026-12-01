@@ -38,7 +38,7 @@ final class FinancialAdminBridge
                 ->withoutRedirecting()->connectTimeout(3)->timeout(25)->post(rtrim($url,'/').'/'.$intent['path'],$intent['body']);
             $expected=match($action) {
                 'receipt_void_request'=>202,
-                'cash_receipt','subscriber_birth','meter_birth'=>201,
+                'cash_receipt','subscriber_birth','meter_birth','meter_replace'=>201,
                 default=>200,
             };
             if ($action==='reading_observation') $expected=201;

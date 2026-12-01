@@ -143,6 +143,23 @@ class MeterController extends ApiController
     {
         $this->authorizeApi(Meter::class, 'update');
         $this->authorizeApi(Meter::class, 'create');
+        if (config('database.financial_http_write_worker')===true || !empty(config('database.financial_runtime_identity'))) {
+            $input=$request->validate(['subscriber_id'=>['required','integer','min:1'],'old_meter_id'=>['required','integer','in:'.$id],
+                'unique_code'=>['required','string','max:50'],'path_number'=>['nullable','integer','min:0','max:2147483647'],
+                'initial_reading'=>['required','regex:/^\d{1,10}(?:\.\d{1,2})?$/D'],'installed_at'=>['required','date_format:Y-m-d'],
+                'status'=>['required','in:active,inactive'],'sync_uuid'=>['required','uuid'],'removed_at'=>['required','date_format:Y-m-d'],
+                'reason'=>['required','string','min:3','max:500'],'meter_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
+                'balance'=>['prohibited'],'new_meter'=>['prohibited']]);
+            $permit=$input['meter_permit']??null;
+            unset($input['meter_permit']);
+            try {
+                $replacement=app(\App\Services\FinancialMeterReplacementRoutine::class)->create($input,$request->user(),$permit);
+            } catch (\DomainException $error) {
+                throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+            }
+            return response()->json(['message'=>'تم استبدال العداد مع حماية المستندات المالية المرتبطة.',
+                'current_meter'=>$replacement->load('subscriber.square')],201);
+        }
 
         $data = $request->validate([
             'removed_at' => ['required', 'date', 'before_or_equal:today'],

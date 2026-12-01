@@ -36,7 +36,7 @@ final class ReadingInvoiceAuthorityEndpoint
             'reading_id'=>['required_without_all:observation,subscriber,meter,financial_request','prohibits:observation,subscriber,meter,financial_request','integer','min:1'],
             'observation'=>['required_without_all:reading_id,subscriber,meter,financial_request','prohibits:reading_id,subscriber,meter,financial_request','array:meter_id,reading_date,actual_reading_date,current_reading,submitted_period_start,submitted_period_end,sync_uuid,notes,image_path'],
             'subscriber'=>['required_without_all:reading_id,observation,meter,financial_request','prohibits:reading_id,observation,meter,financial_request','array:square_id,name,phone,address,status,subscription_start_date,sync_uuid'],
-            'meter'=>['required_without_all:reading_id,observation,subscriber,financial_request','prohibits:reading_id,observation,subscriber,financial_request','array:subscriber_id,unique_code,path_number,initial_reading,installed_at,status,sync_uuid'],
+            'meter'=>['required_without_all:reading_id,observation,subscriber,financial_request','prohibits:reading_id,observation,subscriber,financial_request','array:subscriber_id,unique_code,path_number,initial_reading,installed_at,status,sync_uuid,old_meter_id,removed_at,reason'],
             'financial_request'=>['required_without_all:reading_id,observation,subscriber,meter','prohibits:reading_id,observation,subscriber,meter','array:operation,arguments'],
         ]);
         $adminActor=null;
@@ -104,10 +104,12 @@ final class ReadingInvoiceAuthorityEndpoint
                 }
                 }
                 if (isset($data['meter'])) {
-                    $doc=app(MeterBirthPermitIssuer::class)->locked($actor,$data['meter'],$connection);
+                    $replacement=array_intersect(['old_meter_id','removed_at','reason'],array_keys($data['meter']))!==[];
+                    $doc=$replacement?app(MeterReplacementPermitIssuer::class)->locked($actor,$data['meter'],$connection)
+                        :app(MeterBirthPermitIssuer::class)->locked($actor,$data['meter'],$connection);
                     $ticket=$issuer->issueLocked($connection,$doc['actor_id'],$doc['period_id'],
-                        CashRefundPermitIssuer::payload($doc),MeterBirthPermitIssuer::OPERATION);
-                    return ['permit'=>$ticket,'operation'=>MeterBirthPermitIssuer::OPERATION];
+                        CashRefundPermitIssuer::payload($doc),$doc['operation']);
+                    return ['permit'=>$ticket,'operation'=>$doc['operation']];
                 }
                 if (isset($data['subscriber'])) {
                     $doc=app(SubscriberBirthPermitIssuer::class)->locked($actor,$data['subscriber'],$connection);

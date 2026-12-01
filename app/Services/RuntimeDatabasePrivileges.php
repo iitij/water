@@ -25,6 +25,7 @@ final class RuntimeDatabasePrivileges
         'financial_record_collection_evidence',
         'financial_create_subscriber',
         'financial_create_meter',
+        'financial_replace_meter',
         'financial_read_trigger_metadata',
     ];
 
@@ -354,7 +355,7 @@ final class RuntimeDatabasePrivileges
                 $issues[] = 'runtime_activity_columns_forbidden';
                 continue;
             }
-            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_issue_receipt_document|financial_transition_receipt|financial_void_receipt_atomic|financial_issue_invoice_document|financial_transition_invoice|financial_cancel_invoice_atomic|financial_record_observation|financial_record_receipt_correction|financial_transition_cash_session|financial_record_treasury_custody|financial_record_cash_control|financial_record_held_cash|financial_record_collection_evidence|financial_create_subscriber|financial_create_meter)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
+            if ($allowActivity && is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60(?:financial_issue_receipt_document|financial_transition_receipt|financial_void_receipt_atomic|financial_issue_invoice_document|financial_transition_invoice|financial_cancel_invoice_atomic|financial_record_observation|financial_record_receipt_correction|financial_transition_cash_session|financial_record_treasury_custody|financial_record_cash_control|financial_record_held_cash|financial_record_collection_evidence|financial_create_subscriber|financial_create_meter|financial_replace_meter)\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {
                 continue;
             }
             if (is_string($grant) && preg_match('/\AGRANT EXECUTE ON PROCEDURE \x60'.preg_quote($database, '/').'\x60\.\x60financial_read_trigger_metadata\x60 TO (?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)@(?:\x60[^\x60]+\x60|\x27[^\x27]+\x27)\z/', trim($grant))) {

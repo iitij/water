@@ -1167,7 +1167,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 ->assertExitCode(0);
             $this->assertTrue($writerInventory['runtime_required_routine_grants']['complete']);
             $this->artisan('financial:database-preflight',['--runtime-readiness'=>true])
-                ->expectsOutput('Required runtime routine grants: 16/16')
+                ->expectsOutput('Required runtime routine grants: 17/17')
                 ->expectsOutput('Trusted UTC wall clock accepted.')
                 ->assertExitCode(0);
             $privileges=app(\App\Services\RuntimeDatabasePrivileges::class);
@@ -2452,10 +2452,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $prior=[];
                 foreach ($settings as $key=>$value) $prior[$key]=config($key);
                 $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$payload);
-                $birth=in_array($action,['subscriber_birth','meter_birth'],true);
+                $birth=in_array($action,['subscriber_birth','meter_birth','meter_replace'],true);
                 $operation=$birth?$action:$intent['authority']['financial_request']['operation'];
                 $body=$intent['body'];
-                $expectedStatus=match($action) {'receipt_void_request'=>202,'cash_receipt','subscriber_birth','meter_birth'=>201,default=>200};
+                $expectedStatus=match($action) {'receipt_void_request'=>202,'cash_receipt','subscriber_birth','meter_birth','meter_replace'=>201,default=>200};
                 $header=\App\Services\FinancialAdminActionProof::HEADER;
                 $url=$settings['financial_candidate.reading_invoice_authority_url'];
                 try {
@@ -2527,7 +2527,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     if ($action==='cash_session_decision') $retry->assertStatus(409);
                     else $retry->assertStatus($expectedStatus);
                     if ($birth) {
-                        $key=$action==='subscriber_birth'?'subscriber':'meter';
+                        $key=match($action){'subscriber_birth'=>'subscriber','meter_replace'=>'current_meter',default=>'meter'};
                         $retry->assertJsonPath($key.'.id',$result[$key]['id']);
                     }
                     $this->assertSame(1,$calls);
@@ -4161,7 +4161,16 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->postJson('/api/meters',array_replace($meterInput,['initial_reading'=>'1.00']),$meterHeaders)->assertStatus(409);
                 $this->assertSame(1,DB::table('meters')->where('subscriber_id',$autoSubscriber->id)->count());
                 $this->assertDatabaseHas('financial_operation_permits',['meter_birth_uuid'=>$meterInput['sync_uuid'],'meter_birth_id'=>$meterId]);
-                $autoMeter=\App\Models\Meter::findOrFail($meterId);
+                $replacementInput=['subscriber_id'=>(int)$autoSubscriber->id,'unique_code'=>'QA-JAN-AUTO-METER-REPLACED',
+                    'path_number'=>null,'initial_reading'=>'0.00','installed_at'=>'2027-01-01','status'=>'active',
+                    'sync_uuid'=>'8cfecc64-3a86-4f99-9a6b-a445504de276','removed_at'=>'2027-01-01','reason'=>'Synthetic meter replacement'];
+                $replacement=$adminAction($actor,'meter_replace',(int)$meterId,$replacementInput);
+                $this->assertNotEquals($meterId,$replacement['current_meter']['id']);
+                $this->assertDatabaseMissing('meters',['id'=>$meterId]);
+                $this->assertSame(1,DB::table('meters')->where('subscriber_id',$autoSubscriber->id)->count());
+                $this->assertDatabaseHas('audit_events',['event'=>'meter.replaced','entity_id'=>(string)$replacement['current_meter']['id']]);
+                $this->assertSame('0.00',(string)\App\Models\Subscriber::findOrFail($autoSubscriber->id)->balance);
+                $autoMeter=\App\Models\Meter::findOrFail($replacement['current_meter']['id']);
             } finally {
                 config(['database.financial_http_write_worker'=>false]);
                 app('auth')->forgetGuards();
