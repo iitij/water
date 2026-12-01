@@ -733,26 +733,43 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $detailsBefore = DB::table('invoice_tariff_lines')->count();
             $itemsBefore = DB::table('invoice_items')->count();
             $numbersBefore = DB::table('document_sequences')->orderBy('kind')->orderBy('period')->get()->all();
+            $issuePeriod = (int) DB::table('financial_periods')->where('month','2026-11')->sole()->id;
+            $beforeIssueLedger = DB::table('transactions')->count();
+            $beforeIssueRegistry = DB::table('financial_posting_operations')->count();
+            $beforeIssueReadings = DB::table('readings')->orderBy('id')->get()->all();
+            DB::beginTransaction();
             try {
-                app(FinancialWriteGate::class)->withinOpenPeriod('water', '2026-11-25', $postingNow,
-                    function (array $context) use ($subscriber, $meter, $postingNow): void {
-                        $number = app(\App\Services\DocumentSequenceService::class)->reserveForIssue('INV', '202611');
-                        $ids = \App\Models\Reading::query()->where('meter_id', $meter->id)->where('is_invoiced', false)
-                            ->orderBy('period_start')->orderBy('period_end')->orderBy('id')->pluck('id')->map(fn ($id) => (int) $id)->all();
-                        $statement = DB::connection()->getPdo()->prepare('CALL financial_issue_invoice_document(?, ?, ?, ?, ?, ?, ?, ?)');
-                        try {
-                            $statement->execute([$context['period_id'], $subscriber->id, $meter->id, $number,
-                                '2026-11-25', null, json_encode($ids, JSON_THROW_ON_ERROR),
-                                $postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]);
-                            $this->assertGreaterThan(0, (int) $statement->fetchColumn());
-                        } finally {
-                            $statement->closeCursor();
+                $month='202611';
+                $last=(int) (DB::table('document_sequences')->where('kind','INV')->where('period',$month)->value('last_number') ?? 0);
+                $number='INV-'.$month.'-'.str_pad((string) ($last+1),4,'0',STR_PAD_LEFT);
+                $ids = \App\Models\Reading::query()->where('meter_id',$meter->id)->where('is_invoiced',false)
+                    ->orderBy('period_start')->orderBy('period_end')->orderBy('id')->pluck('id')->map(fn ($id)=>(int) $id)->all();
+                $stmt=DB::connection()->getPdo()->prepare('CALL financial_issue_invoice_document(?,?,?,?,?,?,?,?,?,?,?)');
+                $result=null;
+                try {
+                    $stmt->execute([$issuePeriod,$subscriber->id,$meter->id,$number,'2026-11-25',null,
+                        json_encode($ids,JSON_THROW_ON_ERROR),$postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s'),
+                        $actor->id,$invoiceUuid,'null']);
+                    do {
+                        if ($stmt->columnCount()>0) foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                            if (isset($row['atomic_invoice_id'])) $result=$row;
                         }
-                    });
-                $this->fail('Unregistered invoice survived gate commit.');
-            } catch (DomainException $error) {
-                $this->assertSame('financial_gate_source_write_mismatch', $error->getMessage());
+                    } while ($stmt->nextRowset());
+                } finally {
+                    $stmt->closeCursor();
+                }
+                $this->assertGreaterThan(0,(int) ($result['atomic_invoice_id'] ?? 0));
+                $this->assertDatabaseHas('financial_posting_operations',['operation_uuid'=>$invoiceUuid]);
+                $this->assertDatabaseHas('transactions',['reference_type'=>\App\Models\Invoice::class,
+                    'reference_id'=>$result['atomic_invoice_id'],'type'=>'invoice','amount'=>'-0.10']);
+                $this->assertSame(count($ids),DB::table('readings')->where('invoice_id',$result['atomic_invoice_id'])->where('is_invoiced',true)->count());
+                $this->assertDatabaseHas('audit_events',['event'=>'financial.invoice_issued','entity_id'=>(string) $result['atomic_invoice_id']]);
+            } finally {
+                DB::rollBack();
             }
+            $this->assertDatabaseCount('transactions',$beforeIssueLedger);
+            $this->assertDatabaseCount('financial_posting_operations',$beforeIssueRegistry);
+            $this->assertEquals($beforeIssueReadings,DB::table('readings')->orderBy('id')->get()->all());
             $this->assertDatabaseCount('invoices', $invoiceBefore);
             $this->assertDatabaseCount('invoice_tariff_lines', $detailsBefore);
             $this->assertDatabaseCount('invoice_items', $itemsBefore);
@@ -1142,7 +1159,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertSame(0, DB::transactionLevel());
             try {
                 DB::statement('CALL financial_append_source_ledger(?, ?, ?, ?, ?)',
-                    ['invoice', $invoice['invoice']->id, 'QA standalone source', '2026-11-25 08:30:00', $periodForAppend]);
+                    ['payment', $receiptId, 'QA standalone source', '2026-11-25 08:30:00', $periodForAppend]);
                 $this->fail('Standalone ledger append reached source processing.');
             } catch (QueryException $error) {
                 $this->assertSame(1644, (int) $error->errorInfo[1]);
@@ -1156,7 +1173,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->fail('Duplicate or missing ledger source was accepted.');
                 } catch (QueryException $error) {
                     $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertSame('Ledger append source missing or already posted', $error->errorInfo[2]);
+                    $this->assertSame($type === 'invoice' ? 'Invoice ledger requires atomic issuance or cancellation' :
+                        'Ledger append source missing or already posted', $error->errorInfo[2]);
                 }
                 $this->assertEquals($ledgerBefore, DB::table('transactions')->orderBy('id')->get()->all());
             }
