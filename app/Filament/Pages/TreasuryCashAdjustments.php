@@ -144,9 +144,11 @@ final class TreasuryCashAdjustments extends Page
             $release=str_starts_with($operation,'held_release_');
             $existingUuid=in_array($operation,['held_cancel','held_payout','held_release_withdraw'],true);
             $form=[
-                $release?Select::make('target_id')->label('الخزينة')->options(fn()=>$this->accountOptions())->searchable()->required()
-                    :TextInput::make('target_id')->label('رقم الالتزام المحتجز')->required()->integer()->minValue(1),
-                $existingUuid?TextInput::make('operation_uuid')->label($operation==='held_release_withdraw'?'معرّف الاقتراح':'معرّف تصريح الصرف')->required()->rules(['uuid'])
+                $release?Select::make('target_id')->label('الخزينة')->options(fn()=>$this->accountOptions())->searchable()->live()->required()
+                    :Select::make('target_id')->label('الالتزام المحتجز')->options(fn()=>$this->heldLiabilityOptions())->searchable()->live()->required(),
+                $existingUuid?Select::make('operation_uuid')->label($operation==='held_release_withdraw'?'اقتراح التحرير':'تصريح الصرف')
+                    ->options(fn(\Filament\Schemas\Components\Utilities\Get $get)=>$this->heldDocumentOptions($operation,(int)$get('target_id')))
+                    ->searchable()->required()->rules(['uuid'])
                     :Hidden::make('operation_uuid')->default(fn()=>(string)Str::uuid())->required()->rules(['uuid']),
             ];
             if (in_array($operation,['held_assign','held_authorize','held_payout','held_credit','held_release_propose'],true)) {
@@ -155,10 +157,16 @@ final class TreasuryCashAdjustments extends Page
             }
             if ($operation==='held_assign') $form[]=TextInput::make('subscriber_id')->label('رقم المشترك')->integer()->minValue(1)->required();
             if (in_array($operation,['held_authorize','held_payout','held_credit'],true))
-                $form[]=TextInput::make('assignment_uuid')->label('معرّف إثبات الملكية')->rules(['uuid'])->required();
+                $form[]=Select::make('assignment_uuid')->label('إثبات الملكية')
+                    ->options(fn(\Filament\Schemas\Components\Utilities\Get $get)=>$this->heldDocumentOptions('assignment',(int)$get('target_id')))
+                    ->searchable()->rules(['uuid'])->required();
             if ($operation==='held_authorize') $form[]=TextInput::make('executor_id')->label('رقم منفذ الصرف المستقل')->integer()->minValue(1)->required();
-            if ($operation==='held_release_propose') $form[]=TextInput::make('credit_id')->label('رقم مستند التخصيص')->integer()->minValue(1)->required();
-            if ($operation==='held_release_activation') $form[]=TextInput::make('proposal_uuid')->label('معرّف اقتراح التحرير')->rules(['uuid'])->required();
+            if ($operation==='held_release_propose') $form[]=Select::make('credit_id')->label('مستند التخصيص')
+                ->options(fn(\Filament\Schemas\Components\Utilities\Get $get)=>$this->heldDocumentOptions('credit',(int)$get('target_id')))
+                ->searchable()->required();
+            if ($operation==='held_release_activation') $form[]=Select::make('proposal_uuid')->label('اقتراح التحرير')
+                ->options(fn(\Filament\Schemas\Components\Utilities\Get $get)=>$this->heldDocumentOptions('held_release_withdraw',(int)$get('target_id')))
+                ->searchable()->rules(['uuid'])->required();
             $form[]=Textarea::make('evidence')->label('الدليل المستقل')->minLength(20)->maxLength(4000)->required();
             $actions[]=Action::make($operation)->label($label)
                 ->visible(fn()=>self::canAccess() && config('database.financial_admin_bridge_worker')===true
@@ -180,6 +188,43 @@ final class TreasuryCashAdjustments extends Page
                 });
         }
         return $actions;
+    }
+
+    private function heldLiabilityOptions():array
+    {
+        abort_unless(self::canAccess() && config('database.financial_admin_bridge_worker')===true,403);
+        return DB::table('treasury_held_cash_liabilities as l')
+            ->join('treasury_postings as p','p.id','=','l.treasury_posting_id')
+            ->join('treasury_accounts as a','a.id','=','p.treasury_account_id')
+            ->orderByDesc('l.id')->get(['l.id','l.amount_minor','a.code','a.name'])
+            ->mapWithKeys(fn($row)=>[$row->id=>'#'.$row->id.' | '.$row->code.' — '.$row->name
+                .' | أصل المبلغ: '.SignedMinor::decimal(SignedMinor::parse($row->amount_minor))])->all();
+    }
+
+    private function heldDocumentOptions(string $kind,int $id):array
+    {
+        abort_unless(self::canAccess() && config('database.financial_admin_bridge_worker')===true,403);
+        if ($id<=0) return [];
+        $query=match($kind) {
+            'assignment'=>DB::table('treasury_held_cash_assignments as d')->where('d.liability_id',$id),
+            'held_cancel','held_payout'=>DB::table('treasury_held_cash_payout_authorizations as d')
+                ->join('treasury_held_cash_assignments as a','a.operation_uuid','=','d.assignment_uuid')
+                ->where('a.liability_id',$id),
+            'held_release_withdraw'=>DB::table('held_cash_release_proposals as d')->where('d.treasury_account_id',$id),
+            'credit'=>DB::table('treasury_held_cash_credits as d')
+                ->join('treasury_held_cash_assignments as a','a.operation_uuid','=','d.assignment_uuid')
+                ->join('treasury_held_cash_liabilities as l','l.id','=','a.liability_id')
+                ->join('treasury_postings as p','p.id','=','l.treasury_posting_id')->where('p.treasury_account_id',$id),
+            default=>throw new DomainException('admin_held_selection'),
+        };
+        // Historical documents remain selectable for exact replay; availability
+        // and independence are revalidated by the locked authority and writer.
+        $key=$kind==='credit'?'id':'operation_uuid';
+        $amount=$kind==='credit'?'d.amount':'d.amount_minor';
+        return $query->orderByDesc('d.effective_on')->get(['d.'.$key.' as identity','d.reference','d.effective_on',$amount.' as displayed_amount'])
+            ->mapWithKeys(fn($row)=>[$row->identity=>$row->reference.' | '.$row->effective_on.' | '
+                .($kind==='credit'?(string)$row->displayed_amount:SignedMinor::decimal(SignedMinor::parse($row->displayed_amount)))
+                .' | '.$row->identity])->all();
     }
 
     private function accountOptions(): array
