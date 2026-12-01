@@ -2046,6 +2046,28 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $runtimeActor = \App\Models\User::query()->findOrFail($actor->id);
             $runtimeReceiver = \App\Models\User::query()->findOrFail($receiver->id);
             $this->actingAs($runtimeActor, 'sanctum');
+            $issueIndependentPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string {
+                $settings=array_replace($verifierSettings,[
+                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
+                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
+                    'database.financial_front_read_worker'=>false,
+                ]);
+                $prior=[];
+                foreach ($settings as $key=>$value) $prior[$key]=config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($settings);
+                    app('auth')->forgetGuards();
+                    $principal=\App\Models\User::findOrFail($principal->id);
+                    $this->actingAs($principal,'sanctum');
+                    return $action($principal);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($prior);
+                    app('auth')->forgetGuards();
+                }
+            };
             $recoveryUuid = '10000003-1111-4111-8111-111111111111';
             $recoveryProposal = app(\App\Services\CustodyShortageRecoveryProposal::class);
             $recovery = app(\App\Services\CustodyShortageRecoveryWriter::class);
@@ -2140,8 +2162,58 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertDatabaseCount('financial_posting_events', $eventsBefore);
             $this->assertDatabaseCount('custody_shortage_recoveries', 0);
             $this->assertSame(0, DB::transactionLevel());
-            $recovered = $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload,
+            $treasuryHttp($shortagePath.'/recovery-approval',$approvalPayload,$treasuryReceiverToken)->assertStatus(409);
+            $proposalId=(int)DB::table('audit_events')->where('event',$proposalEvent)
+                ->where('entity_id',(string)$shortSession->id)->value('id');
+            $recoveryPeriod=(int)DB::table('financial_periods')->where('scope_key','water')->where('month','2026-11')->value('id');
+            try {
+                DB::transaction(fn()=>DB::statement('CALL financial_record_cash_control(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',[
+                    $recoveryPeriod,'recover',$runtimeReceiver->id,$proposalId,null,null,null,null,null,null,null,null,
+                    '2026-11-25',$postingNow->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')]));
+                $this->fail('Recovery raw SQL accepted without independent authority.');
+            } catch (QueryException $error) {
+                $this->assertSame(1644,(int)$error->errorInfo[1]);
+                $this->assertStringContainsString('Recovery independent permit required',$error->getMessage());
+            }
+            $recoveryPermit=$issueIndependentPermit($runtimeReceiver,fn($principal)=>$recovery->prepare(
+                $principal,(int)$shortSession->id,$postingNow,$recoveryUuid));
+            $recoveryState=fn()=>[
+                'postings'=>DB::table('treasury_postings')->orderBy('id')->get()->all(),
+                'recoveries'=>DB::table('custody_shortage_recoveries')->orderBy('id')->get()->all(),
+                'operations'=>DB::table('financial_posting_operations')->orderBy('operation_uuid')->get()->all(),
+                'events'=>DB::table('financial_posting_events')->orderBy('id')->get()->all(),
+                'permit'=>DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$recoveryPermit))->sole(),
+            ];
+            $beforeRecovery=$recoveryState();
+            $db->setDefaultConnection($admin);
+            try {
+                DB::unprepared("CREATE TRIGGER qa_fail_shortage_recovery_registry BEFORE INSERT ON financial_posting_events FOR EACH ROW BEGIN
+                    IF NEW.operation_uuid='10000003-1111-4111-8111-111111111111' THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA shortage recovery registry failure';
+                    END IF; END");
+            } finally { $use('runtime'); }
+            try {
+                $this->actingAs($runtimeReceiver,'sanctum');
+                try {
+                    $recovery->approve($runtimeReceiver,(int)$shortSession->id,$postingNow,$recoveryUuid,$recoveryPermit);
+                    $this->fail('Shortage recovery committed without registry.');
+                } catch (DomainException $error) {
+                    $this->assertSame('shortage_recovery_permit_rejected',$error->getMessage());
+                    $cause=$error;
+                    while ($cause->getPrevious()!==null) $cause=$cause->getPrevious();
+                    $this->assertStringContainsString('QA shortage recovery registry failure',$cause->getMessage());
+                }
+                $this->assertEquals($beforeRecovery,$recoveryState());
+                $this->assertSame(0,DB::transactionLevel());
+            } finally {
+                $db->setDefaultConnection($admin);
+                try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_shortage_recovery_registry'); }
+                finally { $use('runtime'); }
+            }
+            $recovered = $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload+['recovery_permit'=>$recoveryPermit],
                 $treasuryReceiverToken)->assertOk()->assertJsonPath('registry_created', true)->json();
+            $this->assertNotNull($recoveryState()['permit']->consumed_at);
+            $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$recoveryUuid,'leg'=>'treasury','amount_minor'=>200]);
             $treasuryHttp($shortagePath.'/recovery-approval', $approvalPayload,
                 $treasuryReceiverToken)->assertOk()->assertJsonPath('registry_created', false);
             $this->actingAs($runtimeReceiver, 'sanctum');
@@ -2318,28 +2390,6 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $assignmentUuid = '10000007-1111-4111-8111-111111111111';
             $payoutUuid = '10000008-1111-4111-8111-111111111111';
             $creditUuid = '10000009-1111-4111-8111-111111111111';
-            $issueHeldPermit=function(\App\Models\User $principal,callable $action) use ($db,$use,$verifierSettings): string {
-                $settings=array_replace($verifierSettings,[
-                    'database.financial_http_write_worker'=>false,'database.financial_close_worker'=>false,
-                    'database.financial_review_worker'=>false,'database.financial_bank_import_worker'=>false,
-                    'database.financial_front_read_worker'=>false,
-                ]);
-                $prior=[];
-                foreach ($settings as $key=>$value) $prior[$key]=config($key);
-                try {
-                    $db->setDefaultConnection('full_refund_verifier');
-                    config($settings);
-                    app('auth')->forgetGuards();
-                    $principal=\App\Models\User::findOrFail($principal->id);
-                    $this->actingAs($principal,'sanctum');
-                    return $action($principal);
-                } finally {
-                    $use('runtime');
-                    $db->purge('full_refund_verifier');
-                    config($prior);
-                    app('auth')->forgetGuards();
-                }
-            };
             $assign = fn (?string $permit=null) => $held->assign($collector, $lotId, (int) $subscriber->id, 500,
                 'QA-FULL-HELD-OWNER', 'Synthetic independently documented ownership of funds',
                 $assignmentUuid, $date, $postingNow,$permit);
@@ -2381,7 +2431,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_independent_permit_required',$error->getMessage());
             }
-            $assignmentPermit=$issueHeldPermit($collector,fn($principal)=>$held->prepareAssignment($principal,$lotId,(int)$subscriber->id,500,
+            $assignmentPermit=$issueIndependentPermit($collector,fn($principal)=>$held->prepareAssignment($principal,$lotId,(int)$subscriber->id,500,
                 'QA-FULL-HELD-OWNER','Synthetic independently documented ownership of funds',$assignmentUuid,$date,$postingNow));
             try {
                 $held->assign($collector,$lotId,(int)$subscriber->id,499,'QA-FULL-HELD-OWNER',
@@ -2446,7 +2496,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $cancelTreasury = DB::table('treasury_postings')->count();
             $cancelOps = DB::table('financial_posting_operations')->count();
             $cancelEvents = DB::table('financial_posting_events')->count();
-            $cancelAuthPermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
+            $cancelAuthPermit=$issueIndependentPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
                 $principal,$surplusCollector,$assignmentUuid,200,'QA-FULL-HELD-CANCEL-AUTH',
                 'Synthetic prior authorization to be withdrawn independently',$cancelUuid,$date,$postingNow));
             $this->assertTrue($held->authorizePayout($shortCollector, $surplusCollector, $assignmentUuid, 200,
@@ -2485,7 +2535,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_cash_cancel_independence', $error->getMessage());
             }
-            $cancelPermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->preparePayoutCancellation($principal,$cancelUuid,$cancelEvidence,$date,$postingNow));
+            $cancelPermit=$issueIndependentPermit($shortCollector,fn($principal)=>$held->preparePayoutCancellation($principal,$cancelUuid,$cancelEvidence,$date,$postingNow));
             $this->assertTrue($held->cancelPayoutAuthorization($shortCollector, $cancelUuid, $cancelEvidence,
                 $date, $postingNow,$cancelPermit)['created']);
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$cancelPermit))->sole()->consumed_at);
@@ -2514,7 +2564,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'operation_uuid' => $cancelUuid, 'cancelled_by' => $shortCollector->id, 'evidence' => $cancelEvidence]);
             $this->assertSame(1, DB::table('audit_events')->where('event', 'treasury.held_cash_payout_cancelled')
                 ->where('entity_id', $cancelUuid)->count());
-            $authorizePermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
+            $authorizePermit=$issueIndependentPermit($shortCollector,fn($principal)=>$held->preparePayoutAuthorization(
                 $principal,$surplusCollector,$assignmentUuid,200,'QA-FULL-HELD-AUTH','Synthetic independent prior cash return authorization',
                 $payoutUuid,$date,$postingNow));
             $this->assertTrue($authorize($authorizePermit)['created']);
@@ -2526,7 +2576,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_independent_permit_required',$error->getMessage());
             }
-            $payoutPermit=$issueHeldPermit($surplusCollector,fn($principal)=>$held->preparePayout($principal,$assignmentUuid,200,
+            $payoutPermit=$issueIndependentPermit($surplusCollector,fn($principal)=>$held->preparePayout($principal,$assignmentUuid,200,
                 'QA-FULL-HELD-PAID','Synthetic signed receipt of cash by the owner',$payoutUuid,$date,$postingNow));
             $payoutState=fn()=>[
                 'documents'=>DB::table('treasury_held_cash_payouts')->orderBy('operation_uuid')->get()->all(),
@@ -2577,7 +2627,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_independent_permit_required',$error->getMessage());
             }
-            $creditPermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->prepareCredit($principal,$assignmentUuid,300,
+            $creditPermit=$issueIndependentPermit($shortCollector,fn($principal)=>$held->prepareCredit($principal,$assignmentUuid,300,
                 'QA-FULL-HELD-CREDIT','Synthetic owner authorization to settle subscriber account',$creditUuid,$date,$postingNow));
             $creditState=fn()=>[
                 'rows'=>array_map(fn($table)=>DB::table($table)->orderBy('id')->get()->all(),[
@@ -4595,8 +4645,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         ->assertStatus(409);
                 }
                 app('auth')->forgetGuards();
-                $this->postJson($lossPath.'/recovery-approval', ['operation_uuid' => $partial['operation_uuid']],
-                    $reviewHeaders)->assertOk();
+                $partialPermit=$issueIndependentPermit($receiver,fn($principal)=>app(\App\Services\CustodyShortageRecoveryWriter::class)->prepare(
+                    $principal,(int)$lossSessionId,now()->toDateTimeImmutable(),$partial['operation_uuid']));
+                $this->postJson($lossPath.'/recovery-approval', ['operation_uuid' => $partial['operation_uuid'],
+                    'recovery_permit'=>$partialPermit],$reviewHeaders)->assertOk();
+                $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$partialPermit))->sole()->consumed_at);
                 $this->assertSame(960, $register->inspect($actor, (int) $lossAccountId)['provisional_recorded_balance_minor']);
                 $this->assertDatabaseCount('financial_posting_operations', 35);
                 $this->assertDatabaseCount('financial_posting_events', 40);

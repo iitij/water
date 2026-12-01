@@ -34,9 +34,10 @@ final class CustodyShortageController extends ApiController
 
     public function approveRecovery(Request $request, int $id, CustodyShortageRecoveryWriter $service)
     {
-        $data = $this->input($request, ['operation_uuid' => ['required', 'uuid']]);
+        $data = $this->input($request, ['operation_uuid' => ['required', 'uuid'],
+            'recovery_permit' => ['sometimes','string','regex:/\A[0-9a-f]{64}\z/']]);
         return $this->respond(fn () => $service->approve($request->user(), $id, now()->toDateTimeImmutable(),
-            strtolower($data['operation_uuid'])));
+            strtolower($data['operation_uuid']),$data['recovery_permit']??null));
     }
 
     public function proposeLoss(Request $request, int $id, CustodyShortageLossDecision $service)

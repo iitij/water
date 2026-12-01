@@ -18,13 +18,29 @@ use Illuminate\Support\Facades\DB;
  * must commit together with the registry. No subscriber credit or debt. */
 final class CustodyShortageRecoveryWriter
 {
-    public function approve(User $actor, int $sessionId, DateTimeImmutable $now, ?string $operationUuid = null): array
+    public function approve(User $actor, int $sessionId, DateTimeImmutable $now, ?string $operationUuid = null,
+        ?string $permit = null): array
+    {
+        return $this->process($actor,$sessionId,$now,$operationUuid,$permit,null);
+    }
+
+    public function prepare(User $actor,int $sessionId,DateTimeImmutable $now,string $operationUuid): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->process($actor,$sessionId,$now,$operationUuid,null,$connection)['permit'];
+    }
+
+    private function process(User $actor,int $sessionId,DateTimeImmutable $now,?string $operationUuid,
+        ?string $permit,?int $verifier): array
     {
         CompletedCashRefundRequest::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         $local = $now->setTimezone(new DateTimeZone('Asia/Aden'));
         return app(FinancialWriteGate::class)->withinOpenPeriod('water', $local->format('Y-m-d'), $now,
-            function (array $context) use ($actor, $sessionId, $now, $local, $operationUuid): array {
+            function (array $context) use ($actor, $sessionId, $now, $local, $operationUuid,$permit,$verifier): array {
+                if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+                $bound=FinancialCashControlRoutine::enabled();
                 app(TreasuryFinancialWriteProtection::class)->requireActive();
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null
                     && app(CustodyShortageRecoveryProposalProtection::class)->active()
@@ -70,6 +86,7 @@ final class CustodyShortageRecoveryWriter
                     'shortage_recovery_account_invalid');
                 $existing = DB::table('custody_shortage_recoveries')->where('proposal_id', $proposal->id)->lockForUpdate()->first();
                 if ($existing) {
+                    $this->need($verifier===null,'shortage_recovery_permit_source_invalid');
                     $this->need((int) $existing->approved_by === (int) $actor->id
                         && $existing->effective_on === $context['effective_on'], 'shortage_recovery_replay_conflict');
                     $id = (int) $existing->id;
@@ -82,9 +99,25 @@ final class CustodyShortageRecoveryWriter
                         && ! DB::table('treasury_postings')->where('evidence_reference', $p['reference'])->exists()
                         && ! DB::table('financial_posting_operations')->where('operation_uuid', $p['operation_uuid'])->exists(),
                         'shortage_recovery_proposal_conflict');
-                    if (FinancialCashControlRoutine::enabled()) {
-                        [$id, $postingId] = app(FinancialCashControlRoutine::class)->recover((int) $proposal->id,
-                            (int) $actor->id, $context['effective_on']);
+                    if ($bound || $verifier!==null) {
+                        // The pre-existing source fingerprint uses PHP's default JSON escaping.
+                        // Bind the exact suffix independently, then SQL prepends generated IDs.
+                        $tail=json_encode([(int)$session->id,(int)$source['count_approval_id'],(int)$proposal->id,
+                            (int)$account->id,$amount,$context['effective_on'],$p['reference'],$p['operation_uuid'],
+                            (int)$p['proposed_by'],(int)$actor->id,$p['evidence'],$p['original_source_hash']??null],JSON_THROW_ON_ERROR);
+                        $watermark=json_decode(DB::selectOne('SELECT '.CashRefundPermitIssuer::watermarkSql().' AS evidence')->evidence,
+                            true,512,JSON_THROW_ON_ERROR);
+                        $payload=CashRefundPermitIssuer::payload(['operation'=>'custody_shortage_recovery','scope'=>'water',
+                            'currency'=>'YER','actor_id'=>(int)$actor->id,'operation_uuid'=>$p['operation_uuid'],
+                            'effective_on'=>$context['effective_on'],'period_id'=>$context['period_id'],
+                            'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],
+                            'source_tail'=>$tail,'source_watermark'=>$watermark]);
+                        if ($verifier!==null) return ['permit'=>app(RefundSourcePermitIssuer::class)->issueLocked($verifier,
+                            (int)$actor->id,$context['period_id'],$payload,'custody_shortage_recovery')];
+                        $this->need(is_string($permit) && preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,
+                            'shortage_recovery_independent_permit_required');
+                        [$id,$postingId]=app(FinancialCashControlRoutine::class)->recover((int)$proposal->id,
+                            (int)$actor->id,$context['effective_on'],$p['operation_uuid'],$permit,$payload);
                     } else {
                     $postingId = DB::table('treasury_postings')->insertGetId([
                         'treasury_account_id' => $p['account_id'], 'kind' => 'custody_shortage_recovery',
@@ -104,6 +137,10 @@ final class CustodyShortageRecoveryWriter
                 }
                 $leg = $this->leg($postingId);
                 $created = app(FinancialPostingRegistry::class)->record($context, $p['operation_uuid'], [$leg], $now);
+                if ($bound) {
+                    $this->need(! $created,'shortage_recovery_atomic_registry_missing');
+                    $created=$existing===null;
+                }
                 $this->need($created === ($existing === null), 'shortage_recovery_replay_conflict');
                 return ['recovery_id' => $id, 'posting_id' => $postingId, 'registry_created' => $created,
                     'recovered_minor' => $leg['amount_minor'], 'closure_authorized' => false];

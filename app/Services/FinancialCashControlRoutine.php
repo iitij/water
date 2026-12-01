@@ -68,6 +68,12 @@ final class FinancialCashControlRoutine
                 DECLARE v_loss_payload TEXT;
                 DECLARE v_loss_proposal BIGINT UNSIGNED;
                 DECLARE v_recovery_count INT;
+                DECLARE recovery_ticket VARCHAR(64);
+                DECLARE recovery_payload LONGTEXT;
+                DECLARE recovery_doc JSON;
+                DECLARE recovery_tail LONGTEXT;
+                DECLARE recovery_epoch BIGINT UNSIGNED;
+                DECLARE recovery_version BIGINT UNSIGNED;
                 DECLARE adjustment_ticket VARCHAR(64);
                 DECLARE adjustment_payload LONGTEXT;
                 DECLARE adjustment_doc JSON;
@@ -255,9 +261,18 @@ final class FinancialCashControlRoutine
                         SET v_document=LAST_INSERT_ID();
                     ELSEIF BINARY p_kind = BINARY 'recover' THEN
                         IF p_minor IS NOT NULL OR p_balance IS NOT NULL OR p_hash IS NOT NULL OR p_reference IS NOT NULL
-                            OR p_evidence IS NOT NULL OR p_accept IS NOT NULL OR p_classification IS NOT NULL OR p_reason IS NOT NULL THEN
+                            OR p_accept IS NOT NULL OR p_classification IS NOT NULL OR p_reason IS NOT NULL THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Recovery request invalid';
                         END IF;
+                        IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Recovery independent permit required';
+                        END IF;
+                        SET recovery_ticket=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.permit'));
+                        SET recovery_payload=JSON_UNQUOTE(JSON_EXTRACT(p_evidence,'$.payload'));
+                        IF NOT COALESCE(REGEXP_LIKE(recovery_ticket,'^[0-9a-f]{64}$','c') AND JSON_VALID(recovery_payload),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Recovery independent permit required';
+                        END IF;
+                        SET recovery_doc=CAST(recovery_payload AS JSON);
                         SELECT actor_user_id, entity_id, `after` INTO v_proposer, v_entity, v_proposal
                             FROM audit_events WHERE id = p_target
                             AND BINARY event = BINARY 'financial.custody_shortage_recovery_proposed'
@@ -318,6 +333,27 @@ final class FinancialCashControlRoutine
                             OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference = BINARY v_ref FOR UPDATE) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Recovery source invalid';
                         END IF;
+                        SELECT fence_epoch INTO recovery_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                        SELECT version INTO recovery_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                        SET recovery_tail=JSON_UNQUOTE(JSON_EXTRACT(recovery_doc,'$.source_tail'));
+                        IF NOT COALESCE(JSON_TYPE(JSON_EXTRACT(recovery_doc,'$.source_tail'))='STRING'
+                            AND JSON_VALID(recovery_tail)
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(recovery_doc,'$.operation'))=BINARY 'custody_shortage_recovery'
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(recovery_doc,'$.scope'))=BINARY 'water'
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(recovery_doc,'$.currency'))=BINARY 'YER'
+                            AND JSON_EXTRACT(recovery_doc,'$.actor_id')=p_actor
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(recovery_doc,'$.operation_uuid'))=BINARY v_uuid
+                            AND BINARY JSON_UNQUOTE(JSON_EXTRACT(recovery_doc,'$.effective_on'))=BINARY CAST(p_day AS CHAR)
+                            AND JSON_EXTRACT(recovery_doc,'$.period_id')=p_period
+                            AND JSON_EXTRACT(recovery_doc,'$.period_version')=recovery_version
+                            AND JSON_EXTRACT(recovery_doc,'$.fence_epoch')=recovery_epoch
+                            AND CAST(recovery_tail AS JSON)=JSON_ARRAY(v_session,v_approval,p_target,v_account,v_recovery,
+                                CAST(p_day AS CHAR),v_ref,v_uuid,v_proposer,p_actor,v_evidence,
+                                JSON_EXTRACT(v_proposal,'$.original_source_hash'))
+                            AND BINARY CAST(JSON_EXTRACT(recovery_doc,'$.source_watermark') AS CHAR)=BINARY CAST(__SOURCE_WATERMARK__ AS CHAR),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Recovery permit state invalid';
+                        END IF;
+                        CALL financial_consume_operation_permit(recovery_ticket,'custody_shortage_recovery',p_actor,p_period,SHA2(recovery_payload,256));
                         INSERT INTO treasury_postings (treasury_account_id,kind,amount_minor,effective_on,evidence_reference,
                             posted_by,created_at,updated_at) VALUES (v_account,'custody_shortage_recovery',v_recovery,p_day,
                             v_ref,p_actor,p_recorded,p_recorded);
@@ -328,6 +364,15 @@ final class FinancialCashControlRoutine
                             VALUES (v_session,v_account,v_posting,v_approval,p_target,v_proposer,p_actor,v_recovery,
                                 p_day,v_ref,v_uuid,v_evidence,p_recorded,p_recorded);
                         SET v_document = LAST_INSERT_ID();
+                        -- The independently signed tail preserves the original PHP JSON encoding,
+                        -- including escaped Unicode and slashes, without changing any historical hash.
+                        SET source_hash=SHA2(CONCAT('[',v_document,',',v_posting,',',SUBSTRING(recovery_tail,2)),256);
+                        SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',v_uuid,'","scope":"water","period_id":',p_period,
+                            ',"effective_on":"',p_day,'","epoch":',recovery_epoch,',"version":',recovery_version,
+                            ',"legs":[{"source_type":"treasury_posting","source_id":"',v_posting,
+                            '","leg":"treasury","amount_minor":"',v_recovery,'","currency":"YER","source_hash":"',source_hash,'"}]}');
+                        CALL financial_record_operation(v_uuid,'water',p_period,p_day,recovery_epoch,recovery_version,
+                            DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                     ELSE
                         IF BINARY p_kind=BINARY 'adjust' THEN
                             IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
@@ -547,9 +592,17 @@ final class FinancialCashControlRoutine
         return \App\Models\AuditEvent::query()->findOrFail($id);
     }
 
-    public function recover(int $proposal, int $actor, string $date): array
+    public function recover(int $proposal, int $actor, string $date, string $uuid, string $permit, string $payload): array
     {
-        return $this->call('recover', $actor, $proposal, date: $date);
+        try {
+            $result=$this->call('recover',$actor,$proposal,
+                evidence:json_encode(['permit'=>$permit,'payload'=>$payload],JSON_THROW_ON_ERROR),date:$date);
+        } catch (\Throwable $error) {
+            throw new \DomainException('shortage_recovery_permit_rejected',0,$error);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$uuid,$operation->payload_hash,1);
+        return $result;
     }
 
     private function call(string $kind, int $actor, int $target, ?int $minor = null, ?int $balance = null,
