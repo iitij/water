@@ -511,7 +511,7 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT allocation_hash INTO transfer_hash FROM payment_allocation_revisions
                                 WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                             IF transfer_hash IS NULL OR BINARY transfer_hash<>BINARY SHA2(transfer_allocation,256) THEN
-                                CALL financial_append_allocation_snapshot(subscriber_value,p_period,transfer_allocation,p_recorded);
+                                CALL financial_persist_allocation_snapshot(subscriber_value,p_period,transfer_allocation,p_recorded,TRUE);
                                 SELECT id INTO transfer_revision_from FROM payment_allocation_revisions
                                     WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                             END IF;
@@ -1119,7 +1119,7 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT allocation_hash INTO transfer_hash FROM payment_allocation_revisions
                                 WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                             IF transfer_hash IS NULL OR BINARY transfer_hash<>BINARY SHA2(transfer_allocation,256) THEN
-                                CALL financial_append_allocation_snapshot(subscriber_value,p_period,transfer_allocation,p_recorded);
+                                CALL financial_persist_allocation_snapshot(subscriber_value,p_period,transfer_allocation,p_recorded,TRUE);
                                 SELECT id INTO transfer_revision_from FROM payment_allocation_revisions
                                     WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                             END IF;
@@ -1239,7 +1239,7 @@ final class FinancialReceiptCorrectionRoutine
                             SELECT allocation_hash INTO transfer_hash FROM payment_allocation_revisions
                                 WHERE subscriber_id=transfer_account ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                             IF transfer_hash IS NULL OR BINARY transfer_hash<>BINARY SHA2(transfer_allocation,256) THEN
-                                CALL financial_append_allocation_snapshot(transfer_account,p_period,transfer_allocation,p_recorded);
+                                CALL financial_persist_allocation_snapshot(transfer_account,p_period,transfer_allocation,p_recorded,TRUE);
                                 IF transfer_pass=0 THEN
                                     SELECT id INTO transfer_revision_from FROM payment_allocation_revisions
                                         WHERE subscriber_id=transfer_account ORDER BY revision DESC LIMIT 1 FOR UPDATE;

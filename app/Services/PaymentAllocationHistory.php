@@ -66,10 +66,10 @@ class PaymentAllocationHistory
             return (int) $latest->id;
         }
         if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
-            $id = app(FinancialAllocationSnapshotRoutine::class)->append(
-                (int) $subscriber->id, $available, $allocated, $unallocated, $rows, $hash);
-            FinancialWriteGate::recordAllocationRevision($id);
-            return $id;
+            // The authorized financial parent must already have recorded the
+            // exact deterministic allocation. Never repair a missing revision
+            // by performing a second independent mutation under runtime grants.
+            throw new \DomainException('financial_atomic_allocation_required');
         }
         $id = DB::table('payment_allocation_revisions')->insertGetId([
             'subscriber_id' => $subscriber->id,

@@ -592,7 +592,7 @@ final class FinancialHeldCashRoutine
                                     SELECT allocation_hash INTO credit_prior_hash FROM payment_allocation_revisions
                                         WHERE subscriber_id=v_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                                     IF credit_prior_hash IS NULL OR BINARY credit_prior_hash<>BINARY SHA2(credit_allocation,256) THEN
-                                        CALL financial_append_allocation_snapshot(v_subscriber,p_period,credit_allocation,p_recorded);
+                                        CALL financial_persist_allocation_snapshot(v_subscriber,p_period,credit_allocation,p_recorded,TRUE);
                                     END IF;
                                     SET credit_invoice=0;
                                     credit_invoice_loop: LOOP

@@ -221,7 +221,7 @@ final class FinancialInvoiceDocumentRoutine
                     SELECT allocation_hash INTO prior_hash FROM payment_allocation_revisions
                         WHERE subscriber_id=p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                     IF prior_hash IS NULL OR BINARY prior_hash<>BINARY SHA2(allocation_payload,256) THEN
-                        CALL financial_append_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded);
+                        CALL financial_persist_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded,TRUE);
                         SELECT id INTO allocation_revision FROM payment_allocation_revisions
                             WHERE subscriber_id=p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                     END IF;

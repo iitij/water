@@ -325,7 +325,7 @@ final class FinancialInvoiceProjectionRoutine
                     SELECT allocation_hash INTO prior_hash FROM payment_allocation_revisions
                         WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                     IF prior_hash IS NULL OR BINARY prior_hash<>BINARY SHA2(allocation_payload,256) THEN
-                        CALL financial_append_allocation_snapshot(subscriber_value,p_period,allocation_payload,p_stamp);
+                        CALL financial_persist_allocation_snapshot(subscriber_value,p_period,allocation_payload,p_stamp,TRUE);
                         SELECT id INTO allocation_revision FROM payment_allocation_revisions
                             WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                     END IF;

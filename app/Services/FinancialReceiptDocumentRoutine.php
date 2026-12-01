@@ -277,7 +277,7 @@ final class FinancialReceiptDocumentRoutine
                         -- Complete the ordinary or counted cash receipt inside this same
                         -- savepoint. Nested routines have no commit authority.
                         CALL financial_derive_receipt_allocation(p_subscriber,allocation_payload);
-                        CALL financial_append_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded);
+                        CALL financial_persist_allocation_snapshot(p_subscriber,p_period,allocation_payload,p_recorded,TRUE);
                         SELECT id INTO allocation_revision FROM payment_allocation_revisions
                             WHERE subscriber_id=p_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
                         IF allocation_revision IS NULL THEN

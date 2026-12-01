@@ -1593,8 +1593,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $statement->execute([$subscriber->id, $periodId, $invalidPayload, '2026-11-25 08:30:00']);
                     $this->fail('Allocation snapshot omitted existing credit.');
                 } catch (\PDOException $error) {
-                    $this->assertSame(1644, (int) $error->errorInfo[1]);
-                    $this->assertSame('Allocation deterministic order mismatch', $error->errorInfo[2]);
+                    $this->assertSame(1370, (int) $error->errorInfo[1]);
                 } finally {
                     $statement->closeCursor();
                 }
@@ -1613,8 +1612,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $noncanonicalPayload = json_encode([(int) $subscriber->id, $plan['available'], 0,
                 $plan['available'], $unappliedRows], JSON_THROW_ON_ERROR);
             foreach ([
-                ['financial_append_allocation_snapshot', [$subscriber->id, $periodId, $unchangedPayload, '2026-11-25 08:30:00'], 1644, 'Allocation snapshot unchanged'],
-                ['financial_append_allocation_snapshot', [$subscriber->id, $periodId, $noncanonicalPayload, '2026-11-25 08:30:00'], 1644, 'Allocation deterministic order mismatch'],
+                ['financial_append_allocation_snapshot', [$subscriber->id, $periodId, $unchangedPayload, '2026-11-25 08:30:00'], 1370, null],
+                ['financial_append_allocation_snapshot', [$subscriber->id, $periodId, $noncanonicalPayload, '2026-11-25 08:30:00'], 1370, null],
+                ['financial_persist_allocation_snapshot', [$subscriber->id, $periodId, $unchangedPayload, '2026-11-25 08:30:00', 1], 1370, null],
                 ['financial_persist_allocation_snapshot', [$subscriber->id, $periodId, $unchangedPayload, '2026-11-25 08:30:00', 0], 1370, null],
             ] as [$routine, $arguments, $code, $message]) {
                 try {
