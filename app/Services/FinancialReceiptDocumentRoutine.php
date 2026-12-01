@@ -122,10 +122,10 @@ final class FinancialReceiptDocumentRoutine
                         END IF;
                     END IF;
                     -- Noncash receipts must already have independent authority.
-                    -- The cash late-review branch is also checked when supplied;
-                    -- already-counted allocations retain their separate workflow.
+                    -- Cash late reviews require a distinct signed operation for
+                    -- either new cash movement or already-counted allocation.
                     IF (BINARY p_mode = BINARY 'claim'
-                        OR (BINARY p_mode = BINARY 'late' AND BINARY p_method <> BINARY 'cash')
+                        OR BINARY p_mode = BINARY 'late'
                         OR p_permit IS NOT NULL OR p_payload IS NOT NULL) THEN
                         IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c')
                             AND JSON_VALID(p_payload) AND JSON_LENGTH(p_payload)=4,0) THEN
@@ -149,7 +149,15 @@ final class FinancialReceiptDocumentRoutine
                         IF NOT COALESCE(BINARY p_mode IN (BINARY 'claim', BINARY 'late')
                             AND JSON_UNQUOTE(JSON_EXTRACT(signed_statement,'$.scope'))='water'
                             AND JSON_UNQUOTE(JSON_EXTRACT(signed_statement,'$.currency'))='YER'
-                            AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))=IF(p_mode='claim','claim',IF(p_method='cash','late_cash','late_bank'))
+                            AND (JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))=IF(p_mode='claim','claim',IF(p_method='cash','late_cash','late_bank'))
+                                OR (p_mode='late' AND p_method='cash'
+                                    AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='already_counted'
+                                    AND EXISTS (SELECT 1 FROM late_receipt_reviews v JOIN cash_sessions c ON c.id=v.cash_session_id
+                                        WHERE v.id=p_review AND c.state='approved' AND c.settlement_basis='physical_cash'
+                                        AND CAST(c.id AS CHAR)=JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.destination_id'))
+                                        AND c.variance_amount=c.counted_amount-c.expected_amount
+                                        AND c.variance_amount*100-COALESCE((SELECT SUM(r.amount*100) FROM late_receipt_reviews r
+                                            WHERE r.cash_session_id=c.id AND r.status='approved' AND r.settlement_method='already_counted'),0)>=p_minor FOR UPDATE)))
                             AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.source_id'))=CAST(source_value AS CHAR)
                             AND BINARY JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.source_uuid'))=BINARY p_uuid
                             AND JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.amount_minor'))=CAST(p_minor AS CHAR)
@@ -172,6 +180,10 @@ final class FinancialReceiptDocumentRoutine
                     VALUES (p_subscriber, p_meter, p_invoice, p_payer, p_session, p_number,
                         p_minor / 100.00, p_date, p_method, p_reference, p_notes, p_reason, p_uuid, p_recorded, p_recorded);
                     SET receipt_id = LAST_INSERT_ID();
+                    IF JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.operation'))='already_counted' THEN
+                        CALL financial_consume_operation_permit(p_permit,'collection_settlement',
+                            CAST(JSON_UNQUOTE(JSON_EXTRACT(signed_document,'$.actor_id')) AS UNSIGNED),p_period,SHA2(p_payload,256));
+                    END IF;
                     RELEASE SAVEPOINT water_receipt_document;
                     SELECT receipt_id AS id;
                 END;
