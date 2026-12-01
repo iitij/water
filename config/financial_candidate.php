@@ -10,6 +10,8 @@ return [
     'settlement_source_public_keys' => [],
     // Enable only with a provisioned isolated issuer and signed settlement transport.
     'signed_collection_settlements' => false,
+    // Pilot until every ordinary cash entry and atomic execution boundary is migrated.
+    'independent_cash_receipts' => false,
     // Read-only archive: issuer => SHA-256 of raw public key => canonical base64 public key.
     // Deployment-controlled; never sufficient to establish current trust or authorize a posting.
     'refund_source_archived_public_keys' => [],
