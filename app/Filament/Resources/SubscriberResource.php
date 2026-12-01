@@ -40,6 +40,8 @@ class SubscriberResource extends Resource
     public static function form(Schema $form): Schema
     {
         return $form->schema([
+            Forms\Components\Hidden::make('sync_uuid')->default(fn()=>(string)\Illuminate\Support\Str::uuid())
+                ->dehydrated(fn()=>config('database.financial_admin_bridge_worker')===true),
             Section::make('البيانات الأساسية')
                 ->columns(2)
                 ->schema([
@@ -253,14 +255,14 @@ class SubscriberResource extends Resource
                 Action::make('ledger_statement')
                     ->label('كشف الحساب')
                     ->icon('heroicon-o-document-text')
-                    ->visible(fn (Subscriber $record): bool => static::canView($record))
+                    ->visible(fn (Subscriber $record): bool => config('database.financial_admin_bridge_worker')!==true && static::canView($record))
                     ->url(fn (Subscriber $record): string => static::getUrl('ledger-statement', ['record' => $record])),
-                ViewAction::make(),
-                EditAction::make(),
+                ViewAction::make()->visible(fn()=>config('database.financial_admin_bridge_worker')!==true),
+                EditAction::make()->visible(fn()=>config('database.financial_admin_bridge_worker')!==true),
             ])
             ->bulkActions([
                 BulkActionGroup::make([
-                    DeleteBulkAction::make(),
+                    DeleteBulkAction::make()->visible(fn()=>config('database.financial_admin_bridge_worker')!==true),
                 ]),
             ]);
     }

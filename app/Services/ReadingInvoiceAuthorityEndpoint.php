@@ -35,7 +35,7 @@ final class ReadingInvoiceAuthorityEndpoint
         $data=$request->validate([
             'reading_id'=>['required_without_all:observation,subscriber,financial_request','prohibits:observation,subscriber,financial_request','integer','min:1'],
             'observation'=>['required_without_all:reading_id,subscriber,financial_request','prohibits:reading_id,subscriber,financial_request','array:meter_id,reading_date,actual_reading_date,current_reading,submitted_period_start,submitted_period_end,sync_uuid,notes,image_path'],
-            'subscriber'=>['required_without_all:reading_id,observation,financial_request','prohibits:reading_id,observation,financial_request','array:square_id,name,phone,address,status,subscription_start_date'],
+            'subscriber'=>['required_without_all:reading_id,observation,financial_request','prohibits:reading_id,observation,financial_request','array:square_id,name,phone,address,status,subscription_start_date,sync_uuid'],
             'financial_request'=>['required_without_all:reading_id,observation,subscriber','prohibits:reading_id,observation,subscriber','array:operation,arguments'],
         ]);
         $adminActor=null;

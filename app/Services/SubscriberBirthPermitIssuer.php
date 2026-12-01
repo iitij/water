@@ -20,6 +20,7 @@ final class SubscriberBirthPermitIssuer
     public static function input(array $data): array
     {
         $data=Validator::make($data,[
+            'sync_uuid'=>['sometimes','required','uuid'],
             'square_id'=>['required','integer','min:1'],
             'name'=>['required','string','max:255'],
             'phone'=>['nullable','string','max:50'],
@@ -27,9 +28,11 @@ final class SubscriberBirthPermitIssuer
             'status'=>['nullable','in:active,inactive,suspended'],
             'subscription_start_date'=>['nullable','date'],
         ])->validate();
-        return ['square_id'=>(int)$data['square_id'],'name'=>$data['name'],'phone'=>$data['phone']??null,
+        $normalized=['square_id'=>(int)$data['square_id'],'name'=>$data['name'],'phone'=>$data['phone']??null,
             'address'=>$data['address']??null,'status'=>$data['status']??'active',
             'subscription_start_date'=>isset($data['subscription_start_date'])?Carbon::parse($data['subscription_start_date'])->toDateString():null];
+        if (isset($data['sync_uuid'])) $normalized['sync_uuid']=strtolower($data['sync_uuid']);
+        return $normalized;
     }
 
     public function locked(User $actor,array $input,?int $connection=null): array
@@ -54,8 +57,12 @@ final class SubscriberBirthPermitIssuer
         if (!DB::table('squares')->where('id',$data['square_id'])->lockForUpdate()->first()) {
             throw new DomainException('subscriber_birth_square_invalid');
         }
-        return ['operation'=>self::OPERATION,'scope'=>'water','currency'=>'YER','actor_id'=>(int)$actor->id,
+        $uuid=$data['sync_uuid']??null;
+        unset($data['sync_uuid']);
+        $document=['operation'=>self::OPERATION,'scope'=>'water','currency'=>'YER','actor_id'=>(int)$actor->id,
             'period_id'=>(int)$period->id,'period_version'=>(int)$period->version,'fence_epoch'=>(int)$scope->fence_epoch,
             'effective_on'=>$day,'arguments'=>array_values($data)];
+        if ($uuid!==null) $document['birth_uuid']=$uuid;
+        return $document;
     }
 }

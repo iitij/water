@@ -164,7 +164,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $sourceArgs[0] = $sourceTicket;
                 [$birthTicket,$birthPayload]=DB::transaction(function () use ($issuer,$connection,$actor,$subscriber): array {
                     $document=app(\App\Services\SubscriberBirthPermitIssuer::class)->locked($actor,[
-                        'square_id'=>$subscriber->square_id,'name'=>'QA isolated subscriber birth','status'=>'active'],$connection);
+                        'square_id'=>$subscriber->square_id,'name'=>'QA isolated subscriber birth','status'=>'active',
+                        'sync_uuid'=>'7df766a1-6be4-4c48-866b-134a39e74d42'],$connection);
                     $payload=\App\Services\CashRefundPermitIssuer::payload($document);
                     return [$issuer->issueLocked($connection,(int)$actor->id,$document['period_id'],$payload,'subscriber_birth'),$payload];
                 });
@@ -428,6 +429,31 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->assertSame('QA isolated subscriber birth', $birth->name);
                         $this->assertNotNull($birth->created_at);
                         $this->assertFalse($birth->transactions()->exists());
+                        $this->assertDatabaseHas('financial_operation_permits',[
+                            'subscriber_birth_uuid'=>'7df766a1-6be4-4c48-866b-134a39e74d42','subscriber_birth_id'=>$birthId]);
+                        $replay=DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?,?,?,?,?,?,?,?,?,?)');
+                        try {
+                            $replay->execute(array_replace($birthArgs,[8=>null]));
+                            $row=$replay->fetch(\PDO::FETCH_ASSOC);
+                            $this->assertSame($birthId,(int)$row['id']);
+                            $this->assertSame(1,(int)$row['replayed']);
+                        } finally {
+                            $replay->closeCursor();
+                        }
+                        $modified=json_decode($birthPayload,true,512,JSON_THROW_ON_ERROR);
+                        $modified['arguments'][1]='Altered replay identity';
+                        $replay=DB::connection()->getPdo()->prepare('CALL financial_create_subscriber(?,?,?,?,?,?,?,?,?,?)');
+                        try {
+                            $replay->execute(array_replace($birthArgs,[2=>'Altered replay identity',8=>null,
+                                9=>\App\Services\CashRefundPermitIssuer::payload($modified)]));
+                            $this->fail('Altered subscriber replay accepted.');
+                        } catch (\PDOException $error) {
+                            $this->assertSame(1644,(int)$error->errorInfo[1]);
+                            $this->assertSame('Subscriber birth replay mismatch',$error->errorInfo[2]);
+                        } finally {
+                            $replay->closeCursor();
+                        }
+                        $this->assertSame(count($birthBefore)+1,DB::table('subscribers')->count());
                     } finally {
                         DB::rollBack();
                     }

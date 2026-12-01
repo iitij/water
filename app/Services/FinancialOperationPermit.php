@@ -43,7 +43,10 @@ final class FinancialOperationPermit
             settlement_kind VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NULL,
             settlement_reference VARCHAR(150) NULL,
             settlement_bank_reference VARCHAR(150) NULL,
-            settlement_evidence_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL
+            settlement_evidence_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+            subscriber_birth_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL UNIQUE,
+            subscriber_birth_id BIGINT UNSIGNED NULL,
+            subscriber_birth_fingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL
         ) ENGINE=InnoDB");
         // Initially allow only the selected end-to-end pilot operation.
         // New names must be introduced with their actual atomic procedures.

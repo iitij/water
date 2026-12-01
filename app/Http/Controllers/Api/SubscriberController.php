@@ -71,6 +71,7 @@ class SubscriberController extends ApiController
             'subscription_start_date' => ['nullable', 'date'],
             'address' => ['nullable', 'string'],
             'subscriber_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
+            'sync_uuid'=>['sometimes','required','uuid'],
         ]);
         $permit=$data['subscriber_permit']??null;
         unset($data['subscriber_permit']);
@@ -79,7 +80,7 @@ class SubscriberController extends ApiController
         try {
             $subscriber = ($bound !== null && $bound !== '') || config('database.financial_http_write_worker') === true
                 ? app(\App\Services\FinancialSubscriberBirthRoutine::class)->create($data, $request->user(),$permit)
-                : Subscriber::create($data);
+                : Subscriber::create(\Illuminate\Support\Arr::except($data,['sync_uuid']));
         } catch (\DomainException $error) {
             throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
         }

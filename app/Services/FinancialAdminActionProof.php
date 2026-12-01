@@ -20,6 +20,19 @@ final class FinancialAdminActionProof
     {
         if ($id<=0) throw new DomainException('admin_action_id');
         if ($action==='reading_observation') return self::readingIntent($id,$data);
+        if ($action==='subscriber_birth') {
+            $keys=['sync_uuid','name','phone','address','status','subscription_start_date'];
+            if (array_diff($keys,array_keys($data))!==[] || array_diff(array_keys($data),$keys)!==[])
+                throw new DomainException('admin_subscriber_fields');
+            foreach ($data as $key=>$value) {
+                if ($value===null && in_array($key,['phone','address','subscription_start_date'],true)) continue;
+                if (!is_string($value)) throw new DomainException('admin_subscriber_fields');
+                $data[$key]=trim($value);
+                if ($data[$key]==='' && in_array($key,['phone','address','subscription_start_date'],true)) $data[$key]=null;
+            }
+            $body=SubscriberBirthPermitIssuer::input(['square_id'=>$id]+$data);
+            return ['path'=>'api/subscribers','body'=>$body,'authority'=>['subscriber'=>$body]];
+        }
         $keys=match($action) {
             'cash_count'=>['counted_amount','reference','evidence'],
             'cash_review'=>['accept','evidence'],
@@ -263,7 +276,7 @@ final class FinancialAdminActionProof
     {
         if (config('database.financial_http_write_worker')!==true) throw new DomainException('admin_action_runtime_role');
         $p=self::decode($request);
-        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings)\z/',$request->path())
+        if (!preg_match('/\Aapi\/(?:treasury\/(?:accounts\/[1-9][0-9]*\/cash-counts|cash-counts\/[1-9][0-9]*\/(?:review|adjustment))|cash-sessions\/[1-9][0-9]*\/(?:approve|handovers|shortage\/(?:recovery-proposals|recovery-approval|loss-proposal|loss-approval))|late-receipt-reviews\/[1-9][0-9]*\/decide|payments(?:\/[1-9][0-9]*\/(?:void|void-decision|refund|transfer-account))?|invoices\/[1-9][0-9]*\/cancel|readings|subscribers)\z/',$request->path())
             || !hash_equals($p['runtime'],self::hash(['path'=>$request->path(),'body'=>$request->json()->all()])))
             throw new DomainException('admin_action_runtime_binding');
         return $p['actor'];
@@ -281,6 +294,9 @@ final class FinancialAdminActionProof
             if ($raw===$body && self::readingContinuation($p,$body)) return $p['actor'];
             throw new DomainException('admin_reading_authority_binding');
         }
+        if (isset($body['subscriber']) && count($body)===1 && isset($body['subscriber']['sync_uuid'])
+            && hash_equals($p['authority'],self::hash($body))
+            && hash_equals($p['authority'],self::hash($request->json()->all()))) return $p['actor'];
         if (!in_array($body['financial_request']['operation']??null,['cash_count','cash_review','cash_adjustment','cash_session_decision','cash_handover',
                 'shortage_propose_recover','custody_shortage_recovery','shortage_propose_loss','shortage_approve_loss','collection_late_reject',
                 'receipt_void_request','receipt_void','receipt_void_reject','invoice_cancel','cash_refund','bank_refund','receipt_transfer','cash_receipt'],true)

@@ -34,6 +34,12 @@ final class FinancialSubscriberBirthRoutine
                 DECLARE version_value BIGINT UNSIGNED;
                 DECLARE day_value DATE;
                 DECLARE permit_doc JSON;
+                DECLARE birth_uuid VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL;
+                DECLARE birth_fingerprint CHAR(64) DEFAULT NULL;
+                DECLARE replay_actor BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE replay_id BIGINT UNSIGNED DEFAULT NULL;
+                DECLARE replay_fingerprint CHAR(64) DEFAULT NULL;
+                DECLARE replayed BOOLEAN DEFAULT FALSE;
                 SAVEPOINT water_subscriber_birth;
                 ROLLBACK TO SAVEPOINT water_subscriber_birth;
                 BEGIN
@@ -77,11 +83,14 @@ final class FinancialSubscriberBirthRoutine
                     SET day_value=DATE(DATE_ADD(p_recorded,INTERVAL 3 HOUR));
                     SELECT id,version INTO period_value,version_value FROM financial_periods WHERE scope_key='water'
                         AND state='OPEN' AND start_on<=day_value AND next_on>day_value FOR UPDATE;
-                    IF NOT COALESCE(period_value>0 AND REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c') AND JSON_VALID(p_payload),0) THEN
+                    IF NOT COALESCE(period_value>0 AND JSON_VALID(p_payload),0) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth independent permit required';
                     END IF;
                     SET permit_doc=CAST(p_payload AS JSON);
-                    IF NOT COALESCE(JSON_LENGTH(permit_doc)=9 AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
+                    SET birth_uuid=JSON_UNQUOTE(JSON_EXTRACT(permit_doc,'$.birth_uuid'));
+                    IF NOT COALESCE(((birth_uuid IS NULL AND JSON_LENGTH(permit_doc)=9)
+                        OR (JSON_LENGTH(permit_doc)=10 AND REGEXP_LIKE(birth_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$','c')))
+                        AND JSON_CONTAINS(permit_doc,JSON_OBJECT(
                         'operation','subscriber_birth','scope','water','currency','YER','actor_id',p_actor,
                         'period_id',period_value,'period_version',version_value,'fence_epoch',epoch_value,
                         'effective_on',CAST(day_value AS CHAR)))
@@ -89,13 +98,39 @@ final class FinancialSubscriberBirthRoutine
                             p_square,p_name,p_phone,p_address,p_status,CAST(p_start AS CHAR)) AS CHAR),0) THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth independent permit mismatch';
                     END IF;
-                    CALL financial_consume_operation_permit(p_permit,'subscriber_birth',p_actor,period_value,SHA2(p_payload,256));
-                    INSERT INTO subscribers (name, phone, address, square_id, balance, status,
-                        subscription_start_date, created_at, updated_at)
-                    VALUES (p_name, p_phone, p_address, p_square, 0, p_status, p_start, p_recorded, p_recorded);
-                    SET created_id = LAST_INSERT_ID();
+                    SET birth_fingerprint=SHA2(CAST(JSON_ARRAY(p_square,p_name,p_phone,p_address,p_status,CAST(p_start AS CHAR)) AS CHAR),256);
+                    IF birth_uuid IS NOT NULL THEN
+                        SELECT actor_id,subscriber_birth_id,subscriber_birth_fingerprint
+                            INTO replay_actor,replay_id,replay_fingerprint FROM financial_operation_permits
+                            WHERE subscriber_birth_uuid=birth_uuid AND operation_type='subscriber_birth' AND consumed_at IS NOT NULL FOR UPDATE;
+                    END IF;
+                    IF replay_id IS NOT NULL THEN
+                        IF NOT COALESCE(replay_actor=p_actor AND BINARY replay_fingerprint=BINARY birth_fingerprint,0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth replay mismatch';
+                        END IF;
+                        SET created_id=replay_id;
+                        SET replayed=TRUE;
+                    ELSE
+                        IF NOT COALESCE(REGEXP_LIKE(p_permit,'^[0-9a-f]{64}$','c'),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth independent permit required';
+                        END IF;
+                        CALL financial_consume_operation_permit(p_permit,'subscriber_birth',p_actor,period_value,SHA2(p_payload,256));
+                        INSERT INTO subscribers (name, phone, address, square_id, balance, status,
+                            subscription_start_date, created_at, updated_at)
+                        VALUES (p_name, p_phone, p_address, p_square, 0, p_status, p_start, p_recorded, p_recorded);
+                        SET created_id = LAST_INSERT_ID();
+                        IF birth_uuid IS NOT NULL THEN
+                            UPDATE financial_operation_permits SET subscriber_birth_uuid=birth_uuid,
+                                subscriber_birth_id=created_id,subscriber_birth_fingerprint=birth_fingerprint
+                                WHERE ticket_hash=SHA2(p_permit,256) AND operation_type='subscriber_birth'
+                                AND consumed_at IS NOT NULL AND subscriber_birth_uuid IS NULL;
+                            IF ROW_COUNT()<>1 THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Subscriber birth receipt missing';
+                            END IF;
+                        END IF;
+                    END IF;
                     RELEASE SAVEPOINT water_subscriber_birth;
-                    SELECT created_id AS id;
+                    SELECT created_id AS id,replayed AS replayed;
                 END;
             END
             SQL;
@@ -110,8 +145,10 @@ final class FinancialSubscriberBirthRoutine
             throw new \DomainException('subscriber_birth_actor_invalid');
         }
         $data=SubscriberBirthPermitIssuer::input($data);
-        $permit??=app(ReadingInvoiceAuthorityClient::class)->subscriber($actor,$data);
-        if (!preg_match('/\A[0-9a-f]{64}\z/',$permit)) throw new \DomainException('subscriber_birth_permit_required');
+        $known=isset($data['sync_uuid']) && DB::table('financial_operation_permits')
+            ->where('subscriber_birth_uuid',$data['sync_uuid'])->exists();
+        if (!$known) $permit??=app(ReadingInvoiceAuthorityClient::class)->subscriber($actor,$data);
+        if ($permit!==null && !preg_match('/\A[0-9a-f]{64}\z/',$permit)) throw new \DomainException('subscriber_birth_permit_required');
         return DB::transaction(function () use ($data, $actor,$permit): Subscriber {
             $doc=app(SubscriberBirthPermitIssuer::class)->locked($actor,$data);
             $payload=CashRefundPermitIssuer::payload($doc);
@@ -120,13 +157,16 @@ final class FinancialSubscriberBirthRoutine
                 $statement->execute([(int) $actor->id, (int) $data['square_id'], $data['name'],
                     $data['phone'] ?? null, $data['address'] ?? null, $data['status'] ?? 'active',
                     $data['subscription_start_date'],now()->utc()->format('Y-m-d H:i:s'),$permit,$payload]);
-                $id = (int) $statement->fetchColumn();
+                $result=$statement->fetch(\PDO::FETCH_ASSOC);
+                $id=(int)($result['id']??0);
+                $replayed=(int)($result['replayed']??0)===1;
             } catch (\PDOException $error) {
                 throw new \DomainException('subscriber_birth_permit_rejected',0,$error);
             } finally {
                 $statement->closeCursor();
             }
             $subscriber = Subscriber::query()->findOrFail($id);
+            if ($replayed) return $subscriber;
             if ((int) $subscriber->square_id !== (int) $data['square_id']
                 || $subscriber->name !== $data['name'] || $subscriber->status !== ($data['status'] ?? 'active')
                 || (string) $subscriber->balance !== '0.00' || $subscriber->created_at === null
