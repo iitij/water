@@ -504,8 +504,22 @@ final class TreasuryHeldCashLiabilityService
 
 
     /** Owner-authorized transfer of an identified claim to the same subscriber account. */
-    public function credit(User $actor, string $assignmentUuid, int $minor, string $reference,
-        string $evidence, string $uuid, string $date, DateTimeImmutable $now): array
+    public function credit(User $actor,string $assignmentUuid,int $minor,string $reference,
+        string $evidence,string $uuid,string $date,DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->creditProcess($actor,$assignmentUuid,$minor,$reference,$evidence,$uuid,$date,$now,$permit,null);
+    }
+
+    public function prepareCredit(User $actor,string $assignmentUuid,int $minor,string $reference,
+        string $evidence,string $uuid,string $date,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->creditProcess($actor,$assignmentUuid,$minor,$reference,$evidence,$uuid,$date,$now,null,$connection)['permit'];
+    }
+
+    private function creditProcess(User $actor,string $assignmentUuid,int $minor,string $reference,
+        string $evidence,string $uuid,string $date,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         $reference = mb_strtoupper(trim($reference));
         $evidence = trim($evidence);
@@ -516,7 +530,8 @@ final class TreasuryHeldCashLiabilityService
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'held_cash_credit_input');
         return $this->gate->withinOpenPeriod('water', $date, $now,
-            function (array $context) use ($actor, $assignmentUuid, $minor, $reference, $evidence, $uuid, $date, $now): array {
+            function (array $context) use ($actor, $assignmentUuid, $minor, $reference, $evidence, $uuid, $date, $now,$permit,$verifier): array {
+                if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $this->lock();
                 $this->requireWriteProtection();
                 app(SubscriberFinancialWriteProtection::class)->requireActive();
@@ -539,6 +554,7 @@ final class TreasuryHeldCashLiabilityService
                     'effective_on' => $date, 'reference' => $reference, 'evidence' => $evidence];
                 $old = \App\Models\TreasuryHeldCashCredit::where('operation_uuid', $uuid)->lockForUpdate()->first();
                 if ($old !== null) {
+                    $this->need($verifier===null,'held_cash_credit_conflict');
                     foreach ($record as $key => $value) {
                         $this->need((string) $old->$key === (string) $value, 'held_cash_credit_conflict');
                     }
@@ -559,32 +575,38 @@ final class TreasuryHeldCashLiabilityService
                     && ! DB::table('treasury_held_cash_payout_authorizations')->where('operation_uuid', $uuid)->exists(), 'held_cash_credit_conflict');
                 $ledger = app(TransactionService::class);
                 $before = $ledger->accountBalanceMinor($subscriber);
+                $bound=FinancialHeldCashRoutine::enabled();
+                if ($verifier!==null || $bound) {
+                    $payload=$this->heldAuthorityPayload('held_credit',$context,$actor,$lot,$uuid,null,$assignmentUuid,(int)$subscriber->id,$minor,$reference,$evidence);
+                    if ($verifier!==null) return ['permit'=>app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$actor->id,$context['period_id'],$payload,'held_credit')];
+                    $this->need(is_string($permit)&&preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,'held_independent_permit_required');
+                }
                 $doc = new \App\Models\TreasuryHeldCashCredit($record);
                 $this->need($this->issuingCredit === null, 'held_cash_credit_mutation_scope');
                 $this->issuingCredit = $doc;
                 try {
-                    if (FinancialHeldCashRoutine::enabled()) {
+                    if ($bound) {
                         $this->need($this->allowsCreditCreation($doc), 'held_cash_credit_document_writer_required');
-                        $persisted = app(FinancialHeldCashRoutine::class)->credit($record, $minor);
+                        $persisted = app(FinancialHeldCashRoutine::class)->credit($record,$minor,$permit,$payload);
                         $doc->setRawAttributes((array) $persisted, true);
                         $doc->exists = true;
                         $doc->wasRecentlyCreated = true;
                     } else {
                         $this->need($doc->save(['financial_held_credit_writer' => $this]), 'held_cash_credit_document_not_persisted');
                     }
-                    $ledger->recordTransaction($subscriber, 'held_cash_credit', $record['amount'],
+                    if (! $bound) $ledger->recordTransaction($subscriber, 'held_cash_credit', $record['amount'],
                         'تسوية فائض نقدي محتجز لصالح المشترك', $doc, heldCreditWriter: $this);
                 } finally {
                     $this->issuingCredit = null;
                 }
-                $this->need($this->registry->record($context, $uuid, $this->creditLegs($doc, $assignment, $lot), $now),
-                    'held_cash_credit_conflict');
+                $created=$this->registry->record($context,$uuid,$this->creditLegs($doc,$assignment,$lot),$now);
+                $this->need($created===!$bound,'held_cash_credit_conflict');
                 if (! FinancialHeldCashRoutine::enabled()) {
                     $this->treasury->requiredAudit('treasury.held_cash_credited', ['entity_type' => 'held_cash_credit',
                         'entity_id' => $doc->id, 'actor_user_id' => $actor->id,
                         'after' => $record + ['amount_minor' => $minor, 'cash_movement' => false]]);
                 }
-                app(PaymentService::class)->recalculateInvoices($subscriber);
+                if (! $bound) app(PaymentService::class)->recalculateInvoices($subscriber);
                 $this->need($ledger->accountBalanceMinor($subscriber) === SignedMinor::add($before, $minor),
                     'held_cash_credit_balance');
                 $this->need(app(FinancialReconciliationService::class)->inspect($subscriber)['matches'],

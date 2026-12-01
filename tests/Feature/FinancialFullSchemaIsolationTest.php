@@ -2568,10 +2568,54 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $this->assertTrue($paid['created']);
             $this->assertSame(200, $paid['paid_minor']);
             $this->assertFalse($pay()['created']);
-            $credit = fn () => $held->credit($shortCollector, $assignmentUuid, 300,
+            $credit = fn (?string $permit=null) => $held->credit($shortCollector, $assignmentUuid, 300,
                 'QA-FULL-HELD-CREDIT', 'Synthetic owner authorization to settle subscriber account',
-                $creditUuid, $date, $postingNow);
-            $credited = $credit();
+                $creditUuid, $date, $postingNow,$permit);
+            try {
+                $credit();
+                $this->fail('Held credit accepted without independent permit.');
+            } catch (DomainException $error) {
+                $this->assertSame('held_independent_permit_required',$error->getMessage());
+            }
+            $creditPermit=$issueHeldPermit($shortCollector,fn($principal)=>$held->prepareCredit($principal,$assignmentUuid,300,
+                'QA-FULL-HELD-CREDIT','Synthetic owner authorization to settle subscriber account',$creditUuid,$date,$postingNow));
+            $creditState=fn()=>[
+                'rows'=>array_map(fn($table)=>DB::table($table)->orderBy('id')->get()->all(),[
+                    'treasury_held_cash_credits','transactions','treasury_postings','subscribers','invoices',
+                    'payment_allocation_revisions','payment_allocations','financial_posting_events','audit_events']),
+                'operations'=>DB::table('financial_posting_operations')->orderBy('operation_uuid')->get()->all(),
+                'permit'=>DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$creditPermit))->sole(),
+            ];
+            $creditBefore=$creditState();
+            $db->setDefaultConnection($admin);
+            try {
+                DB::unprepared("CREATE TRIGGER qa_fail_held_credit_registry BEFORE INSERT ON financial_posting_events FOR EACH ROW BEGIN
+                    IF NEW.operation_uuid='10000009-1111-4111-8111-111111111111' AND NEW.leg='subscriber' THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='QA held credit registry failure';
+                    END IF; END");
+            } finally { $use('runtime'); }
+            try {
+                try {
+                    $credit($creditPermit);
+                    $this->fail('Held credit committed without complete registry.');
+                } catch (DomainException $error) {
+                    $this->assertSame('held_authority_permit_rejected',$error->getMessage());
+                    $cause=$error;
+                    while ($cause->getPrevious()!==null) $cause=$cause->getPrevious();
+                    $this->assertStringContainsString('QA held credit registry failure',$cause->getMessage());
+                }
+                $this->assertEquals($creditBefore,$creditState());
+                $this->assertSame(0,DB::transactionLevel());
+            } finally {
+                $db->setDefaultConnection($admin);
+                try { DB::unprepared('DROP TRIGGER IF EXISTS qa_fail_held_credit_registry'); }
+                finally { $use('runtime'); }
+            }
+            $credited = $credit($creditPermit);
+            $this->assertNotNull($creditState()['permit']->consumed_at);
+            $this->assertEquals($creditBefore['rows'][2],$creditState()['rows'][2]);
+            $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$creditUuid,'leg'=>'subscriber','amount_minor'=>300]);
+            $this->assertDatabaseHas('financial_posting_events',['operation_uuid'=>$creditUuid,'leg'=>'identified_liability','amount_minor'=>-300]);
             $this->assertTrue($credited['created']);
             $this->assertSame(300, $credited['credited_minor']);
             $this->assertSame(0, $credited['outstanding_minor']);

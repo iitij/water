@@ -67,6 +67,13 @@ final class FinancialHeldCashRoutine
                 DECLARE assignment_source LONGTEXT;
                 DECLARE assignment_hash VARCHAR(64);
                 DECLARE payout_hash VARCHAR(64);
+                DECLARE credit_ledger BIGINT UNSIGNED;
+                DECLARE credit_ledger_hash VARCHAR(64);
+                DECLARE credit_source_hash VARCHAR(64);
+                DECLARE credit_allocation LONGTEXT;
+                DECLARE credit_prior_hash VARCHAR(64);
+                DECLARE credit_invoice BIGINT UNSIGNED DEFAULT 0;
+                DECLARE credit_next_invoice BIGINT UNSIGNED;
                 DECLARE registry_bytes LONGTEXT;
                 DECLARE release_credit BIGINT UNSIGNED DEFAULT NULL;
                 DECLARE release_revision BIGINT UNSIGNED DEFAULT NULL;
@@ -354,7 +361,7 @@ final class FinancialHeldCashRoutine
                             operation_uuid,amount_minor,source_hash) VALUES (v_adjustment,v_posting,p_uuid,v_total,v_hash);
                         SET v_result = LAST_INSERT_ID();
                     ELSE
-                        IF BINARY p_kind IN (BINARY 'assign', BINARY 'authorize', BINARY 'cancel', BINARY 'payout') THEN
+                        IF BINARY p_kind IN (BINARY 'assign', BINARY 'authorize', BINARY 'cancel', BINARY 'payout', BINARY 'credit') THEN
                             IF NOT COALESCE(JSON_VALID(p_evidence) AND JSON_LENGTH(p_evidence)=2,0) THEN
                                 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Independent held authority permit required';
                             END IF;
@@ -416,7 +423,7 @@ final class FinancialHeldCashRoutine
                         IF NOT COALESCE(v_total > 0 AND p_day >= v_source_day,0) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Held cash lot invalid';
                         END IF;
-                        IF BINARY p_kind IN (BINARY 'assign',BINARY 'authorize',BINARY 'cancel',BINARY 'payout') THEN
+                        IF BINARY p_kind IN (BINARY 'assign',BINARY 'authorize',BINARY 'cancel',BINARY 'payout',BINARY 'credit') THEN
                             SELECT fence_epoch INTO authority_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
                             SELECT version INTO authority_version FROM financial_periods WHERE id=p_period FOR UPDATE;
                             IF NOT COALESCE(JSON_LENGTH(authority_doc)=IF(BINARY p_kind=BINARY 'payout',21,18)
@@ -571,6 +578,53 @@ final class FinancialHeldCashRoutine
                                                 'effective_on',CAST(p_day AS CHAR),'reference',p_reference,'evidence',p_evidence,
                                                 'amount_minor',p_minor,'cash_movement',JSON_EXTRACT('false','$')),
                                             'internal',p_recorded,p_recorded,p_recorded);
+                                    SELECT e.source_hash INTO assignment_hash FROM financial_posting_events e
+                                        WHERE BINARY e.operation_uuid=BINARY v_assignment AND e.scope_key='water'
+                                        AND e.source_type='held_cash_assignment' AND e.leg='identified_liability'
+                                        AND BINARY e.source_id=BINARY v_assignment AND e.amount_minor=v_assigned FOR UPDATE;
+                                    IF assignment_hash IS NULL THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held credit assignment registry missing';
+                                    END IF;
+                                    CALL financial_apply_source_ledger('held_cash_credit',v_result,
+                                        'تسوية فائض نقدي محتجز لصالح المشترك',p_recorded,p_period);
+                                    CALL financial_refresh_subscriber_balance(v_subscriber,p_period);
+                                    CALL financial_derive_receipt_allocation(v_subscriber,credit_allocation);
+                                    SELECT allocation_hash INTO credit_prior_hash FROM payment_allocation_revisions
+                                        WHERE subscriber_id=v_subscriber ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                                    IF credit_prior_hash IS NULL OR BINARY credit_prior_hash<>BINARY SHA2(credit_allocation,256) THEN
+                                        CALL financial_append_allocation_snapshot(v_subscriber,p_period,credit_allocation,p_recorded);
+                                    END IF;
+                                    SET credit_invoice=0;
+                                    credit_invoice_loop: LOOP
+                                        SELECT MIN(id) INTO credit_next_invoice FROM invoices WHERE subscriber_id=v_subscriber
+                                            AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>credit_invoice;
+                                        IF credit_next_invoice IS NULL THEN LEAVE credit_invoice_loop; END IF;
+                                        SET credit_invoice=credit_next_invoice;
+                                        CALL financial_transition_invoice(p_period,credit_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                        CALL financial_transition_invoice(p_period,credit_invoice,'status',NULL,NULL,p_day,p_recorded);
+                                    END LOOP;
+                                    SELECT id INTO credit_ledger FROM transactions WHERE HEX(reference_type)='__CREDIT_TYPE__'
+                                        AND reference_id=v_result AND type='held_cash_credit' AND deleted_at IS NULL FOR UPDATE;
+                                    IF credit_ledger IS NULL THEN
+                                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held credit subscriber posting missing';
+                                    END IF;
+                                    SET credit_ledger_hash=SHA2(CONCAT('{"format":1,"transaction_id":"',credit_ledger,
+                                        '","subscriber_id":"',v_subscriber,'","original_meter_id":null,"posting_type":"held_cash_credit","reference_type":',
+                                        JSON_QUOTE(CONVERT(UNHEX('__CREDIT_TYPE__') USING utf8mb4)),
+                                        ',"reference_id":"',v_result,'","amount_minor":"',p_minor,'","currency":"YER"}'),256);
+                                    SET credit_source_hash=SHA2(CONCAT('{"format":1,"uuid":"',p_uuid,'","assignment_uuid":"',v_assignment,
+                                        '","assignment_hash":"',assignment_hash,'","credit_id":"',v_result,'","subscriber_id":"',v_subscriber,
+                                        '","approved_by":"',p_actor,'","amount_minor":"',p_minor,'","effective_on":"',p_day,
+                                        '","reference":',JSON_QUOTE(p_reference),',"evidence":',JSON_QUOTE(p_evidence),
+                                        ',"ledger_hash":"',credit_ledger_hash,'"}'),256);
+                                    SET registry_bytes=CONCAT('{"format":1,"operation_uuid":"',p_uuid,'","scope":"water","period_id":',p_period,
+                                        ',"effective_on":"',p_day,'","epoch":',authority_epoch,',"version":',authority_version,
+                                        ',"legs":[{"source_type":"held_cash_credit","source_id":"',v_result,
+                                        '","leg":"identified_liability","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',credit_source_hash,
+                                        '"},{"source_type":"ledger_transaction","source_id":"',credit_ledger,
+                                        '","leg":"subscriber","amount_minor":"',p_minor,'","currency":"YER","source_hash":"',credit_ledger_hash,'"}]}');
+                                    CALL financial_record_operation(p_uuid,'water',p_period,p_day,authority_epoch,authority_version,
+                                        DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(registry_bytes,256),registry_bytes);
                                 END IF;
                             END IF;
                         END IF;
@@ -580,7 +634,7 @@ final class FinancialHeldCashRoutine
                 END;
             END
             SQL;
-        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace(['__USER_TYPE__','__SOURCE_WATERMARK__'],[strtoupper(bin2hex(User::class)),CashRefundPermitIssuer::watermarkSql()],$sql));
+        DB::unprepared('CREATE PROCEDURE '.self::NAME.str_replace(['__USER_TYPE__','__SOURCE_WATERMARK__','__CREDIT_TYPE__'],[strtoupper(bin2hex(User::class)),CashRefundPermitIssuer::watermarkSql(),strtoupper(bin2hex(\App\Models\TreasuryHeldCashCredit::class))],$sql));
     }
 
     public static function activationPayload(array $row, array $proof): string
@@ -711,11 +765,22 @@ final class FinancialHeldCashRoutine
         }
     }
 
-    public function credit(array $row, int $minor): object
+    public function credit(array $row,int $minor,?string $permit=null,?string $payload=null): object
     {
-        $id = $this->call('credit', $row['operation_uuid'], $row['approved_by'], assignment: $row['assignment_uuid'],
-            other: $row['subscriber_id'], minor: $minor, reference: $row['reference'], evidence: $row['evidence'], date: $row['effective_on']);
-        return $this->verify('treasury_held_cash_credits', $row, $id);
+        $envelope=$this->authorityEnvelope($permit,$payload);
+        $revisionBefore=(int)DB::table('payment_allocation_revisions')->max('id');
+        try {
+            $id=$this->call('credit',$row['operation_uuid'],$row['approved_by'],assignment:$row['assignment_uuid'],
+                other:$row['subscriber_id'],minor:$minor,reference:$row['reference'],evidence:$envelope,date:$row['effective_on']);
+        } catch (\Throwable $error) {
+            throw new \DomainException('held_authority_permit_rejected',0,$error);
+        }
+        $operation=DB::table('financial_posting_operations')->where('operation_uuid',$row['operation_uuid'])->lockForUpdate()->sole();
+        FinancialWriteGate::recordRegistryWrite(FinancialWriteGate::currentContext(),$row['operation_uuid'],$operation->payload_hash,2);
+        foreach (DB::table('payment_allocation_revisions')->where('id','>',$revisionBefore)->orderBy('id')->lockForUpdate()->get() as $revision) {
+            FinancialWriteGate::recordAllocationRevision((int)$revision->id);
+        }
+        return $this->verify('treasury_held_cash_credits',$row,$id);
     }
 
     private function call(string $kind, string $uuid, ?int $actor = null, ?int $target = null, ?string $assignment = null,

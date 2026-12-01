@@ -147,6 +147,9 @@ final class FinancialLedgerInsertRoutine
                 IF BINARY p_type=BINARY 'payment_refund' THEN
                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Refund ledger requires source operation';
                 END IF;
+                IF BINARY p_type=BINARY 'held_cash_credit' THEN
+                    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Held credit ledger requires atomic source operation';
+                END IF;
                 CALL financial_apply_source_ledger(p_type,p_source,p_description,p_recorded_at,p_period);
             END
             SQL);
