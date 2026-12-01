@@ -21,6 +21,7 @@ final class HeldCashReleaseProposalService
     public function propose(User $actor, int $accountId, int $creditId, int $minor,
         string $uuid, string $reference, string $evidence, DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_release_propose',['account_id'=>$accountId,'credit_id'=>$creditId,'minor'=>$minor,'uuid'=>$uuid,'reference'=>$reference,'evidence'=>$evidence],$permit,'held_cash_release_proposals','operation_uuid');
         return $this->proposeProcess($actor,$accountId,$creditId,$minor,$uuid,$reference,$evidence,$now,$permit,null);
     }
 
@@ -32,6 +33,43 @@ final class HeldCashReleaseProposalService
         return $this->proposeProcess($actor,$accountId,$creditId,$minor,$uuid,$reference,$evidence,$now,null,$connection)['permit'];
     }
 
+    private function authority(User $actor,string $operation,array $args,?string $permit,string $table,string $column): ?string
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit!==null || !$client->available() || DB::table($table)->where($column,$args['uuid'])->exists()) return $permit;
+        return $client->financialOperation($actor,$operation,$args);
+    }
+
+    private function permitPreview(int $accountId,DateTimeImmutable $now,?int $verifier,callable $work): mixed
+    {
+        $readiness=app(HeldCashReleaseReadiness::class);
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            $context=FinancialWriteGate::currentContext();
+            if ($context['scope']!=='water' || $context['effective_on']!==$now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'))
+                throw new DomainException('held_release_permit_context');
+            return $work($readiness->lockedPreview($accountId));
+        }
+        return $readiness->withinPreview($accountId,$now,$work);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $a,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        $now=now()->toDateTimeImmutable();
+        if ($operation==='held_release_activation') return $this->activationPermit($actor,$a['account_id'],$a['proposal_uuid'],
+            $a['uuid'],$a['evidence'],$now,$connection,true);
+        $result=match($operation) {
+            'held_release_propose'=>$this->proposeProcess($actor,$a['account_id'],$a['credit_id'],$a['minor'],$a['uuid'],
+                $a['reference'],$a['evidence'],$now,null,$connection),
+            'held_release_withdraw'=>$this->withdrawProcess($actor,$a['account_id'],$a['uuid'],$a['evidence'],$now,null,$connection),
+            'held_release_decide'=>$this->release($actor,$a['account_id'],$a['proposal_uuid'],$a['uuid'],$a['evidence'],$now,false,null,$connection),
+            default=>throw new DomainException('held_release_permit_operation'),
+        };
+        return $result['permit']??throw new DomainException('held_release_permit_source_exists');
+    }
+
     private function proposeProcess(User $actor,int $accountId,int $creditId,int $minor,string $uuid,string $reference,
         string $evidence,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
@@ -41,7 +79,7 @@ final class HeldCashReleaseProposalService
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1
             && mb_strlen($reference) >= 3 && mb_strlen($reference) <= 150
             && mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
-        return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
+        return $this->permitPreview($accountId,$now,$verifier,
             function (array $proof) use ($actor, $accountId, $creditId, $minor, $uuid, $reference, $evidence,$permit,$verifier): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
@@ -94,6 +132,7 @@ final class HeldCashReleaseProposalService
 
     public function withdraw(User $actor,int $accountId,string $uuid,string $evidence,DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_release_withdraw',['account_id'=>$accountId,'uuid'=>$uuid,'evidence'=>$evidence],$permit,'held_cash_release_withdrawals','proposal_uuid');
         return $this->withdrawProcess($actor,$accountId,$uuid,$evidence,$now,$permit,null);
     }
 
@@ -109,7 +148,7 @@ final class HeldCashReleaseProposalService
     {
         $evidence = trim($evidence);
         $this->need(mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
-        return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
+        return $this->permitPreview($accountId,$now,$verifier,
             function (array $proof) use ($actor, $accountId, $uuid, $evidence,$permit,$verifier): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
@@ -159,6 +198,7 @@ final class HeldCashReleaseProposalService
     public function recordRelease(User $actor, int $accountId, string $proposalUuid, string $uuid,
         string $evidence, DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_release_decide',['account_id'=>$accountId,'proposal_uuid'=>$proposalUuid,'uuid'=>$uuid,'evidence'=>$evidence],$permit,'held_cash_release_journal','operation_uuid');
         return $this->release($actor, $accountId, $proposalUuid, $uuid, $evidence, $now, false,$permit);
     }
 
@@ -174,6 +214,7 @@ final class HeldCashReleaseProposalService
     public function recordActiveRelease(User $actor, int $accountId, string $proposalUuid, string $uuid,
         string $evidence, DateTimeImmutable $now, ?string $permit = null): array
     {
+        $permit=$this->authority($actor,'held_release_activation',['account_id'=>$accountId,'proposal_uuid'=>$proposalUuid,'uuid'=>$uuid,'evidence'=>$evidence],$permit,'held_cash_release_journal','operation_uuid');
         return $this->release($actor, $accountId, $proposalUuid, $uuid, $evidence, $now, true, $permit);
     }
 
@@ -217,15 +258,23 @@ final class HeldCashReleaseProposalService
         CompletedCashRefundRequest::authenticated($actor);
         $issuer=app(RefundSourcePermitIssuer::class);
         $connection=$issuer->enter();
+        return $this->activationPermit($actor,$accountId,$proposalUuid,$uuid,$evidence,$now,$connection,false);
+    }
+
+    private function activationPermit(User $actor,int $accountId,string $proposalUuid,string $uuid,string $evidence,
+        DateTimeImmutable $now,int $connection,bool $alreadyAuthenticated): string
+    {
+        $issuer=app(RefundSourcePermitIssuer::class);
         $evidence=trim($evidence);
         $this->need(config('financial_candidate.active_held_release')===true
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/',$uuid)===1
             && mb_strlen($evidence)>=20 && mb_strlen($evidence)<=4000,'held_release_proposal_input');
-        return app(HeldCashReleaseReadiness::class)->withinPreview($accountId,$now,
-            function(array $proof) use($issuer,$connection,$actor,$proposalUuid,$uuid,$evidence): string {
+        return $this->permitPreview($accountId,$now,$connection,
+            function(array $proof) use($issuer,$connection,$actor,$proposalUuid,$uuid,$evidence,$alreadyAuthenticated): string {
                 $issuer->assertLocked($connection);
                 $actor=User::query()->lockForUpdate()->findOrFail($actor->id);
-                CompletedCashRefundRequest::authenticated($actor);
+                if (!$alreadyAuthenticated) CompletedCashRefundRequest::authenticated($actor);
+                abort_if($actor->isDisabled(),403);
                 $this->authorize($actor);
                 $this->verifyLocked($proof);
                 $this->verifiedActiveState($proof);
@@ -262,7 +311,7 @@ final class HeldCashReleaseProposalService
         $evidence = trim($evidence);
         $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1
             && mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000, 'held_release_proposal_input');
-        return app(HeldCashReleaseReadiness::class)->withinPreview($accountId, $now,
+        return $this->permitPreview($accountId,$now,$verifier,
             function (array $proof) use ($actor, $uuid, $evidence, $plan, $active, $proposalUuid, $permit,$verifier): array {
                 $this->authorize($actor);
                 $this->verifyLocked($proof);

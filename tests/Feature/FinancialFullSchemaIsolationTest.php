@@ -2626,8 +2626,21 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             } catch (DomainException $error) {
                 $this->assertSame('held_independent_permit_required',$error->getMessage());
             }
-            $assignmentPermit=$issueIndependentPermit($collector,fn($principal)=>$held->prepareAssignment($principal,$lotId,(int)$subscriber->id,500,
-                'QA-FULL-HELD-OWNER','Synthetic independently documented ownership of funds',$assignmentUuid,$date,$postingNow));
+            $heldEndpointPermit=function(\App\Models\User $principal,string $token,string $operation,array $args) use ($issueIndependentPermit): string {
+                return $issueIndependentPermit($principal,function() use ($token,$operation,$args): string {
+                    $headers=['Authorization'=>'Bearer '.$token];
+                    $body=['financial_request'=>['operation'=>$operation,'arguments'=>$args]];
+                    $invalid=$body;
+                    $invalid['financial_request']['arguments']['actor_id']=123456;
+                    $this->postJson('/api/financial-authority/reading-invoice',$invalid,$headers)->assertStatus(409);
+                    return $this->postJson('/api/financial-authority/reading-invoice',$body,$headers)->assertOk()
+                        ->assertJsonPath('operation',$operation)->assertJsonPath('operation_uuid',$args['uuid'])->json('permit');
+                });
+            };
+            $assignmentPermit=$heldEndpointPermit($collector,$collectorToken,'held_assign',[
+                'liability_id'=>$lotId,'subscriber_id'=>(int)$subscriber->id,'minor'=>500,
+                'reference'=>'QA-FULL-HELD-OWNER','evidence'=>'Synthetic independently documented ownership of funds',
+                'uuid'=>$assignmentUuid,'day'=>$date]);
             try {
                 $held->assign($collector,$lotId,(int)$subscriber->id,499,'QA-FULL-HELD-OWNER',
                     'Synthetic independently documented ownership of funds',$assignmentUuid,$date,$postingNow,$assignmentPermit);
@@ -2902,7 +2915,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             }
             $this->assertDatabaseMissing('held_cash_release_proposals',['operation_uuid'=>$releaseUuid]);
             $this->assertDatabaseMissing('audit_events',['event'=>'treasury.held_release_proposed','entity_id'=>$releaseUuid]);
-            $releaseTicket=$issueIndependentPermit($actor,fn($principal)=>$releaseService->prepareProposal($principal,$toId,$releaseCreditId,1,$releaseUuid,$releaseRef,$releaseEvidence,$postingNow));
+            $releaseTicket=$heldEndpointPermit($actor,$issued->plainTextToken,'held_release_propose',[
+                'account_id'=>$toId,'credit_id'=>$releaseCreditId,'minor'=>1,'uuid'=>$releaseUuid,
+                'reference'=>$releaseRef,'evidence'=>$releaseEvidence]);
             try {
                 $releaseService->propose($actor,$toId,$releaseCreditId,1,$releaseUuid,$releaseRef,$releaseEvidence,$postingNow);
                 $this->fail('Missing held release permit accepted.');
@@ -2930,7 +2945,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->assertSame('held_release_withdrawal_identity',$error->getMessage());
             }
             $this->actingAs(\App\Models\User::query()->findOrFail($receiver->id),'sanctum');
-            $withdrawTicket=$issueIndependentPermit($receiver,fn($principal)=>$releaseService->prepareWithdrawal($principal,$toId,$releaseUuid,$withdrawEvidence,$postingNow));
+            $withdrawTicket=$heldEndpointPermit($receiver,$treasuryReceiverToken,'held_release_withdraw',[
+                'account_id'=>$toId,'uuid'=>$releaseUuid,'evidence'=>$withdrawEvidence]);
             $withdraw = fn () => $releaseService->withdraw($receiver,$toId,$releaseUuid,$withdrawEvidence,$postingNow,$withdrawTicket);
             $this->assertTrue($withdraw()['created']);
             $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash',hash('sha256',$withdrawTicket))->sole()->consumed_at);

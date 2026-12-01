@@ -98,9 +98,9 @@ final class ReadingInvoiceAuthorityEndpoint
                 return ['permit'=>$ticket,'operation_uuid'=>$document['operation_uuid']];
             };
             $operation=$data['financial_request']['operation']??null;
-            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment'],true)) {
+            if (in_array($operation,['treasury_opening','collector_funding','treasury_dispatch','treasury_receive','cash_handover','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)) {
                 $arguments=$data['financial_request']['arguments']??[];
-                $date=in_array($operation,['collector_funding','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment'],true)?now('Asia/Aden')->toDateString():($arguments['day']??null);
+                $date=in_array($operation,['collector_funding','cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)?now('Asia/Aden')->toDateString():($arguments['day']??null);
                 if (!is_string($date)) throw new DomainException('financial_authority_date');
                 $result=app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,now()->toDateTimeImmutable(),$authorize);
             } else {
@@ -117,10 +117,13 @@ final class ReadingInvoiceAuthorityEndpoint
     private function financialPermit(User $actor,array $input,RefundSourcePermitIssuer $issuer,int $connection): array
     {
         $input=\Illuminate\Support\Facades\Validator::make($input,[
-            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment'],
+            'operation'=>['required','in:cash_receipt,receipt_void,invoice_cancel,receipt_transfer,cash_refund,bank_refund,receipt_void_request,receipt_void_reject,treasury_opening,collector_funding,treasury_dispatch,treasury_receive,cash_handover,cash_session_open,cash_session_close,cash_session_decision,cash_count,cash_review,cash_adjustment,held_assign,held_authorize,held_cancel,held_payout,held_credit,held_release_propose,held_release_withdraw,held_release_decide,held_release_activation'],
             'arguments'=>['required','array'],
         ])->validate();
         $operation=$input['operation'];
+        if (in_array($operation,['held_assign','held_authorize','held_cancel','held_payout','held_credit','held_release_propose','held_release_withdraw','held_release_decide','held_release_activation'],true)) {
+            return $this->heldPermit($actor,$operation,$input['arguments'],$connection);
+        }
         if (in_array($operation,['cash_session_open','cash_session_close','cash_session_decision','cash_count','cash_review','cash_adjustment'],true)) {
             return $this->cashControlPermit($actor,$operation,$input['arguments'],$connection);
         }
@@ -257,5 +260,29 @@ final class ReadingInvoiceAuthorityEndpoint
             default=>(string)$a['id'],
         };
         return ['permit'=>$ticket,'operation'=>$operation,'subject'=>$subject];
+    }
+
+    private function heldPermit(User $actor,string $operation,array $args,int $connection): array
+    {
+        $id=['required','integer','min:1'];
+        $uuid=['required','string','regex:/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/'];
+        $amount=['minor'=>['required','integer','min:1','max:99999999999999'],'reference'=>['required','string','min:3','max:150']];
+        $day=['day'=>['required','date_format:Y-m-d']];
+        $rules=['uuid'=>$uuid,'evidence'=>['required','string','min:20','max:4000']]+match($operation) {
+            'held_assign'=>$day+$amount+['liability_id'=>$id,'subscriber_id'=>$id],
+            'held_authorize'=>$day+$amount+['assignment_uuid'=>$uuid,'executor_id'=>$id],
+            'held_cancel'=>$day,
+            'held_payout','held_credit'=>$day+$amount+['assignment_uuid'=>$uuid],
+            'held_release_propose'=>$amount+['account_id'=>$id,'credit_id'=>$id],
+            'held_release_withdraw'=>['account_id'=>$id],
+            'held_release_decide','held_release_activation'=>['account_id'=>$id,'proposal_uuid'=>$uuid],
+        };
+        if (array_diff(array_keys($args),array_keys($rules))!==[]) throw new DomainException('financial_authority_arguments_invalid');
+        $a=\Illuminate\Support\Facades\Validator::make($args,$rules)->validate();
+        foreach (['minor','account_id','credit_id','liability_id','subscriber_id','executor_id'] as $key)
+            if (isset($a[$key])) $a[$key]=(int)$a[$key];
+        $service=str_starts_with($operation,'held_release_')?app(HeldCashReleaseProposalService::class):app(TreasuryHeldCashLiabilityService::class);
+        $ticket=$service->prepareWithinVerifierGate($actor,$operation,$a,$connection);
+        return ['permit'=>$ticket,'operation'=>$operation,'operation_uuid'=>$a['uuid']];
     }
 }

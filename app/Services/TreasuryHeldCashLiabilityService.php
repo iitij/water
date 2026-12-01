@@ -79,6 +79,7 @@ final class TreasuryHeldCashLiabilityService
     public function assign(User $actor,int $liabilityId,int $subscriberId,int $minor,string $reference,
         string $evidence,string $uuid,string $date,DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_assign',['liability_id'=>$liabilityId,'subscriber_id'=>$subscriberId,'minor'=>$minor,'reference'=>$reference,'evidence'=>$evidence,'uuid'=>$uuid,'day'=>$date],$permit,'treasury_held_cash_assignments','operation_uuid');
         return $this->assignProcess($actor,$liabilityId,$subscriberId,$minor,$reference,$evidence,$uuid,$date,$now,$permit,null);
     }
 
@@ -88,6 +89,42 @@ final class TreasuryHeldCashLiabilityService
         CompletedCashRefundRequest::authenticated($actor);
         $connection=app(RefundSourcePermitIssuer::class)->enter();
         return $this->assignProcess($actor,$liabilityId,$subscriberId,$minor,$reference,$evidence,$uuid,$date,$now,null,$connection)['permit'];
+    }
+
+    private function authority(User $actor,string $operation,array $args,?string $permit,string $table,string $column): ?string
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit!==null || !$client->available() || DB::table($table)->where($column,$args['uuid'])->exists()) return $permit;
+        return $client->financialOperation($actor,$operation,$args);
+    }
+
+    private function permitGate(string $date,DateTimeImmutable $now,?int $verifier,callable $work): array
+    {
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            $context=FinancialWriteGate::currentContext();
+            if ($context['scope']!=='water' || $context['effective_on']!==$date) throw new DomainException('held_permit_context');
+            return $work($context);
+        }
+        return $this->gate->withinOpenPeriod('water',$date,$now,$work);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $a,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        $now=now()->toDateTimeImmutable();
+        $result=match($operation) {
+            'held_assign'=>$this->assignProcess($actor,$a['liability_id'],$a['subscriber_id'],$a['minor'],$a['reference'],
+                $a['evidence'],$a['uuid'],$a['day'],$now,null,$connection),
+            'held_authorize'=>$this->authorizeProcess($actor,User::findOrFail($a['executor_id']),$a['assignment_uuid'],$a['minor'],
+                $a['reference'],$a['evidence'],$a['uuid'],$a['day'],$now,null,$connection),
+            'held_cancel'=>$this->cancelProcess($actor,$a['uuid'],$a['evidence'],$a['day'],$now,null,$connection),
+            'held_payout'=>$this->payoutProcess($actor,$a['assignment_uuid'],$a['minor'],$a['reference'],$a['evidence'],$a['uuid'],$a['day'],$now,null,$connection),
+            'held_credit'=>$this->creditProcess($actor,$a['assignment_uuid'],$a['minor'],$a['reference'],$a['evidence'],$a['uuid'],$a['day'],$now,null,$connection),
+            default=>throw new DomainException('held_permit_operation'),
+        };
+        return $result['permit']??throw new DomainException('held_permit_source_exists');
     }
 
     private function assignProcess(User $actor,int $liabilityId,int $subscriberId,int $minor,string $reference,
@@ -100,7 +137,7 @@ final class TreasuryHeldCashLiabilityService
             && mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'held_cash_assignment_input');
-        return $this->gate->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function (array $context) use ($actor, $liabilityId, $subscriberId, $minor, $reference, $evidence, $uuid, $date, $now,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $this->lock();
@@ -157,6 +194,7 @@ final class TreasuryHeldCashLiabilityService
     public function authorizePayout(User $authorizer,User $executor,string $assignmentUuid,int $minor,
         string $reference,string $evidence,string $uuid,string $date,DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($authorizer,'held_authorize',['executor_id'=>(int)$executor->id,'assignment_uuid'=>$assignmentUuid,'minor'=>$minor,'reference'=>$reference,'evidence'=>$evidence,'uuid'=>$uuid,'day'=>$date],$permit,'treasury_held_cash_payout_authorizations','operation_uuid');
         return $this->authorizeProcess($authorizer,$executor,$assignmentUuid,$minor,$reference,$evidence,$uuid,$date,$now,$permit,null);
     }
 
@@ -178,7 +216,7 @@ final class TreasuryHeldCashLiabilityService
             && $date === $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d')
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'held_cash_authorization_input');
-        return $this->gate->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function (array $context) use ($authorizer, $executor, $assignmentUuid, $minor, $reference, $evidence, $uuid, $date, $now,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $this->lock();
@@ -247,6 +285,7 @@ final class TreasuryHeldCashLiabilityService
     /** Cancellation does not discharge a liability; evidence must establish no cash was handed out. */
     public function cancelPayoutAuthorization(User $actor,string $uuid,string $evidence,string $date,DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_cancel',['uuid'=>$uuid,'evidence'=>$evidence,'day'=>$date],$permit,'treasury_held_cash_payout_cancellations','operation_uuid');
         return $this->cancelProcess($actor,$uuid,$evidence,$date,$now,$permit,null);
     }
 
@@ -262,7 +301,7 @@ final class TreasuryHeldCashLiabilityService
         $evidence = trim($evidence);
         $this->need(mb_strlen($evidence) >= 20 && mb_strlen($evidence) <= 4000
             && $date === $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d'), 'held_cash_cancel_input');
-        return $this->gate->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function (array $context) use ($actor, $uuid, $evidence, $date,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $this->lock();
@@ -412,6 +451,7 @@ final class TreasuryHeldCashLiabilityService
     public function payout(User $actor,string $assignmentUuid,int $minor,string $reference,
         string $evidence,string $uuid,string $date,DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_payout',['assignment_uuid'=>$assignmentUuid,'minor'=>$minor,'reference'=>$reference,'evidence'=>$evidence,'uuid'=>$uuid,'day'=>$date],$permit,'treasury_held_cash_payouts','operation_uuid');
         return $this->payoutProcess($actor,$assignmentUuid,$minor,$reference,$evidence,$uuid,$date,$now,$permit,null);
     }
 
@@ -433,7 +473,7 @@ final class TreasuryHeldCashLiabilityService
             && $date === $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d')
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'held_cash_payout_input');
-        return $this->gate->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function (array $context) use ($actor, $assignmentUuid, $minor, $reference, $evidence, $uuid, $date, $now,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $this->lock();
@@ -506,6 +546,7 @@ final class TreasuryHeldCashLiabilityService
     public function credit(User $actor,string $assignmentUuid,int $minor,string $reference,
         string $evidence,string $uuid,string $date,DateTimeImmutable $now,?string $permit=null): array
     {
+        $permit=$this->authority($actor,'held_credit',['assignment_uuid'=>$assignmentUuid,'minor'=>$minor,'reference'=>$reference,'evidence'=>$evidence,'uuid'=>$uuid,'day'=>$date],$permit,'treasury_held_cash_credits','operation_uuid');
         return $this->creditProcess($actor,$assignmentUuid,$minor,$reference,$evidence,$uuid,$date,$now,$permit,null);
     }
 
@@ -528,7 +569,7 @@ final class TreasuryHeldCashLiabilityService
             && $date === $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d')
             && preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'held_cash_credit_input');
-        return $this->gate->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function (array $context) use ($actor, $assignmentUuid, $minor, $reference, $evidence, $uuid, $date, $now,$permit,$verifier): array {
                 if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
                 $this->lock();
