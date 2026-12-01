@@ -17,6 +17,8 @@ return [
     'refund_source_archived_public_keys' => [],
     'active_held_release' => env('WATER_CANDIDATE_ACTIVE_HELD_RELEASE', false),
     'invoices' => env('WATER_CANDIDATE_INVOICES', false),
+    // Fixed HTTPS endpoint on separately deployed source verifier; never a caller-supplied URL.
+    'reading_invoice_authority_url' => env('WATER_READING_INVOICE_AUTHORITY_URL'),
     'subscriber_transfers' => env('WATER_CANDIDATE_SUBSCRIBER_TRANSFERS', false),
     'treasury_opening_funding' => env('WATER_CANDIDATE_TREASURY_OPENING_FUNDING', false),
     'treasury_transfers' => env('WATER_CANDIDATE_TREASURY_TRANSFERS', false),
