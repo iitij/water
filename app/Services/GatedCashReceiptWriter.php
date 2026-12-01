@@ -98,8 +98,13 @@ final class GatedCashReceiptWriter
                 $this->need($leg['amount_minor'] === AccountMoney::stored($payment)
                     && app(TransactionService::class)->accountBalanceMinor($subscriber) === ($existing
                         ? $before : \App\Support\SignedMinor::add($before, $leg['amount_minor'])), 'gated_cash_amount_mismatch');
+                $created = $this->registry->record($context, $uuid, [$leg], $now);
+                if (FinancialWriteGate::hasBoundWriter() && $existing === null) {
+                    $this->need(! $created, 'cash_receipt_atomic_registry_missing');
+                    $created = true; // SQL inserted the verified envelope; PHP performed exact replay verification.
+                }
                 return ['payment' => $payment, 'transaction_id' => (int) $entry->id,
-                    'registry_created' => $this->registry->record($context, $uuid, [$leg], $now)];
+                    'registry_created' => $created];
             });
     }
 
