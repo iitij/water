@@ -1588,14 +1588,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $periodId = (int) DB::table('financial_periods')->where('month', '2026-11')->sole()->id;
             $invalidPayload = json_encode([(int) $subscriber->id, 0, 0, 0, []], JSON_THROW_ON_ERROR);
             DB::transaction(function () use ($subscriber, $periodId, $invalidPayload, $allocationBefore, $allocationSnapshot): void {
-                $statement = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?, ?, ?, ?)');
+                $statement = null;
                 try {
+                    // Native MySQL prepares can reject EXECUTE privilege before
+                    // execute() is reached. Both phases belong in this assertion.
+                    $statement = DB::connection()->getPdo()->prepare('CALL financial_append_allocation_snapshot(?, ?, ?, ?)');
                     $statement->execute([$subscriber->id, $periodId, $invalidPayload, '2026-11-25 08:30:00']);
-                    $this->fail('Allocation snapshot omitted existing credit.');
+                    $this->fail('Standalone allocation snapshot reached execution.');
                 } catch (\PDOException $error) {
                     $this->assertSame(1370, (int) $error->errorInfo[1]);
                 } finally {
-                    $statement->closeCursor();
+                    $statement?->closeCursor();
                 }
                 $this->assertEquals($allocationBefore, $allocationSnapshot());
             });
