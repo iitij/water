@@ -808,8 +808,51 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $use('front');
                 $this->postJson('/api/payments', $payload, $headers)->assertStatus(503);
                 $use('runtime');
-                $receiptId = $this->postJson('/api/payments', $payload, $headers)
-                    ->assertCreated()->json('payment.id');
+                $cashPermitSettings = array_replace($verifierSettings, [
+                    'database.financial_http_write_worker' => false,
+                    'database.financial_close_worker' => false,
+                    'database.financial_review_worker' => false,
+                    'database.financial_bank_import_worker' => false,
+                    'database.financial_front_read_worker' => false,
+                ]);
+                $priorCashPermitSettings = [];
+                foreach ($cashPermitSettings as $key => $value) $priorCashPermitSettings[$key] = config($key);
+                try {
+                    $db->setDefaultConnection('full_refund_verifier');
+                    config($cashPermitSettings);
+                    app('auth')->forgetGuards();
+                    $cashPermitActor = \App\Models\User::findOrFail($actor->id);
+                    $this->actingAs($cashPermitActor, 'sanctum');
+                    $cashReceiptPermit = app(\App\Services\OrdinaryCashReceiptPermitIssuer::class)->prepare(
+                        $cashPermitActor, (int) $payload['subscriber_id'], $payload['amount'], $payload['sync_uuid'],
+                        $payload['payment_date'], null, (int) $payload['invoice_id'], null, null, null, null);
+                } finally {
+                    $use('runtime');
+                    $db->purge('full_refund_verifier');
+                    config($priorCashPermitSettings);
+                    app('auth')->forgetGuards();
+                }
+                $priorCashPermitFlag = config('financial_candidate.independent_cash_receipts');
+                config(['financial_candidate.independent_cash_receipts' => true]);
+                try {
+                    $this->postJson('/api/payments', $payload, $headers)->assertStatus(409);
+                    $this->postJson('/api/payments', $payload + ['cash_permit' => str_repeat('0', 64)], $headers)->assertStatus(409);
+                    $this->postJson('/api/payments', array_replace($payload, ['amount' => '0.05', 'cash_permit' => $cashReceiptPermit]), $headers)->assertStatus(409);
+                    $this->assertDatabaseCount('payments', 0);
+                    $this->assertDatabaseCount('financial_posting_operations', 1);
+                    $this->assertDatabaseHas('financial_operation_permits', [
+                        'ticket_hash' => hash('sha256', $cashReceiptPermit), 'consumed_at' => null, 'settlement_receipt_id' => null,
+                    ]);
+                    $receiptId = $this->postJson('/api/payments', $payload + ['cash_permit' => $cashReceiptPermit], $headers)
+                        ->assertCreated()->json('payment.id');
+                    $this->assertDatabaseHas('financial_operation_permits', [
+                        'ticket_hash' => hash('sha256', $cashReceiptPermit), 'operation_type' => 'cash_receipt',
+                        'settlement_receipt_id' => $receiptId, 'settlement_kind' => 'cash_receipt',
+                    ]);
+                    $this->assertNotNull(DB::table('financial_operation_permits')->where('ticket_hash', hash('sha256', $cashReceiptPermit))->sole()->consumed_at);
+                } finally {
+                    config(['financial_candidate.independent_cash_receipts' => $priorCashPermitFlag]);
+                }
                 $this->postJson('/api/subscribers/'.$subscriber->id.'/collect-payment', $payload, $headers)
                     ->assertCreated()->assertJsonPath('payment.id', $receiptId);
                 $this->postJson('/api/invoices/pay', $payload, $headers)
