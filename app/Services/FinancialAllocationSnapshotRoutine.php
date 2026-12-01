@@ -20,7 +20,7 @@ final class FinancialAllocationSnapshotRoutine
     {
         if (DB::getDriverName() !== 'mysql') throw new \LogicException('Allocation routine requires MySQL.');
         $this->installReceiptPlanner();
-        DB::unprepared('CREATE PROCEDURE financial_persist_allocation_snapshot"(
+        DB::unprepared("CREATE PROCEDURE financial_persist_allocation_snapshot(
             IN p_subscriber BIGINT UNSIGNED, IN p_period BIGINT UNSIGNED,
             IN p_payload LONGTEXT, IN p_created DATETIME, IN p_require_canonical BOOLEAN)
             MODIFIES SQL DATA SQL SECURITY DEFINER
