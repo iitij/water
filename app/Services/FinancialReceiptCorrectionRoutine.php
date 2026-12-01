@@ -83,6 +83,11 @@ final class FinancialReceiptCorrectionRoutine
                 DECLARE transfer_to_balance DECIMAL(65,0);
                 DECLARE transfer_reason TEXT;
                 DECLARE transfer_evidence TEXT;
+                DECLARE refund_uuid VARCHAR(36);
+                DECLARE refund_posting BIGINT UNSIGNED;
+                DECLARE refund_channel VARCHAR(16);
+                DECLARE refund_ledger_hash CHAR(64);
+                DECLARE refund_audit JSON;
                 DECLARE transfer_document JSON;
                 DECLARE transfer_source_uuid VARCHAR(36);
                 DECLARE transfer_original BIGINT UNSIGNED;
@@ -160,6 +165,18 @@ final class FinancialReceiptCorrectionRoutine
                         END IF;
                         CALL financial_consume_operation_permit(source_ticket,'refund_source_attestation',p_actor,p_period,SHA2(source_payload,256));
                         SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(source_payload,'$[6]'));
+                    END IF;
+                    IF BINARY p_kind=BINARY 'refund' AND BINARY p_method=BINARY 'bank_transfer' THEN
+                        IF NOT COALESCE(JSON_VALID(p_reason),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
+                        END IF;
+                        SET refund_audit=CAST(p_reason AS JSON);
+                        SET refund_uuid=JSON_UNQUOTE(JSON_EXTRACT(refund_audit,'$.uuid'));
+                        SET p_reason=JSON_UNQUOTE(JSON_EXTRACT(refund_audit,'$.reason'));
+                        IF NOT COALESCE(JSON_LENGTH(refund_audit)=2
+                            AND REGEXP_LIKE(refund_uuid,'^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$','c'),0) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
+                        END IF;
                     END IF;
                     IF BINARY p_kind=BINARY 'transfer' THEN
                         IF NOT COALESCE(JSON_VALID(p_reason),0) THEN
@@ -799,7 +816,9 @@ final class FinancialReceiptCorrectionRoutine
                     IF BINARY p_kind = BINARY 'refund' THEN
                         SELECT COALESCE(SUM(amount * 100),0) INTO prior_value FROM payment_refunds WHERE payment_id = p_payment FOR UPDATE;
                         SELECT COALESCE(SUM(amount * 100),0) INTO balance_value FROM transactions WHERE subscriber_id = subscriber_value AND deleted_at IS NULL FOR UPDATE;
-                        IF p_destination IS NOT NULL OR NOT COALESCE(p_minor > 0 AND p_minor <= 999999999999
+                        IF (BINARY p_method=BINARY 'treasury_cash' AND p_destination IS NOT NULL)
+                            OR (BINARY p_method=BINARY 'bank_transfer' AND p_destination IS NULL)
+                            OR NOT COALESCE(p_minor > 0 AND p_minor <= 999999999999
                             AND p_minor <= amount_value * 100 - prior_value AND p_minor <= balance_value
                             AND p_day >= date_value AND CHAR_LENGTH(TRIM(p_reference)) BETWEEN 3 AND 150
                             AND BINARY p_method IN (BINARY 'treasury_cash', BINARY 'bank_transfer'), 0)
@@ -813,10 +832,100 @@ final class FinancialReceiptCorrectionRoutine
                                 WHERE c.payment_id = p_payment AND t.kind = 'bank_collection' AND t.amount_minor = amount_value * 100 FOR UPDATE)) THEN
                             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Receipt refund capacity or evidence invalid';
                         END IF;
+                        IF BINARY p_method=BINARY 'bank_transfer' THEN
+                            SELECT channel INTO refund_channel FROM treasury_accounts WHERE id=p_destination
+                                AND opening_on<=p_day FOR UPDATE;
+                            IF NOT COALESCE(BINARY refund_channel=BINARY 'bank',0)
+                                OR NOT EXISTS (SELECT 1 FROM financial_posting_events e
+                                    JOIN financial_posting_operations o ON o.operation_uuid=e.operation_uuid AND o.scope_key='water'
+                                    WHERE e.scope_key='water' AND e.source_type='treasury_opening' AND e.leg='opening'
+                                    AND BINARY e.source_id=BINARY CAST(p_destination AS CHAR) FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM financial_posting_operations WHERE operation_uuid=refund_uuid FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_accounts WHERE BINARY opening_reference=BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM treasury_postings WHERE BINARY evidence_reference=BINARY p_reference FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM audit_events WHERE event='financial.completed_cash_refund_requested'
+                                    AND (BINARY entity_id=BINARY refund_uuid OR
+                                        BINARY JSON_UNQUOTE(JSON_EXTRACT(`after`,'$.reference'))=BINARY p_reference) FOR UPDATE)
+                                OR EXISTS (SELECT 1 FROM payment_refunds r WHERE r.payment_id=p_payment AND NOT EXISTS (
+                                    SELECT 1 FROM transactions t JOIN financial_posting_events e ON e.source_type='ledger_transaction'
+                                        AND e.leg='subscriber' AND e.scope_key='water' AND e.source_id=CAST(t.id AS CHAR)
+                                    JOIN treasury_postings b ON b.payment_refund_id=r.id AND b.kind='payment_refund'
+                                    JOIN financial_posting_events f ON f.source_type='treasury_posting' AND f.leg='treasury'
+                                        AND f.scope_key='water' AND f.source_id=CAST(b.id AS CHAR) AND f.operation_uuid=e.operation_uuid
+                                    WHERE t.reference_id=r.id AND HEX(t.reference_type)='__REFUND_TYPE__' AND t.type='payment_refund'
+                                        AND t.deleted_at IS NULL AND t.subscriber_id=r.subscriber_id AND t.amount=-r.amount
+                                        AND b.amount_minor=-r.amount*100 AND e.amount_minor=b.amount_minor AND f.amount_minor=b.amount_minor) FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund atomic authority invalid';
+                            END IF;
+                        END IF;
                         INSERT INTO payment_refunds (payment_id, subscriber_id, recorded_by, amount, disbursement_reference,
                             method, disbursed_on, reason, evidence, created_at, updated_at)
                         VALUES (p_payment, subscriber_value, p_actor, p_minor / 100.00, p_reference, p_method,
                             p_day, p_reason, p_evidence, p_recorded, p_recorded);
+                        IF BINARY p_method=BINARY 'bank_transfer' THEN
+                            SET doc_value=LAST_INSERT_ID();
+                            CALL financial_apply_source_ledger('payment_refund',doc_value,
+                                CONCAT('استرداد رصيد دائن - ',p_reference),p_recorded,p_period);
+                            CALL financial_refresh_subscriber_balance(subscriber_value,p_period);
+                            CALL financial_derive_receipt_allocation(subscriber_value,transfer_allocation);
+                            SELECT allocation_hash INTO transfer_hash FROM payment_allocation_revisions
+                                WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                            IF transfer_hash IS NULL OR BINARY transfer_hash<>BINARY SHA2(transfer_allocation,256) THEN
+                                CALL financial_append_allocation_snapshot(subscriber_value,p_period,transfer_allocation,p_recorded);
+                                SELECT id INTO transfer_revision_from FROM payment_allocation_revisions
+                                    WHERE subscriber_id=subscriber_value ORDER BY revision DESC LIMIT 1 FOR UPDATE;
+                            END IF;
+                            SET transfer_invoice=0;
+                            refund_invoice_loop: LOOP
+                                SELECT MIN(id) INTO transfer_next_invoice FROM invoices WHERE subscriber_id=subscriber_value
+                                    AND deleted_at IS NULL AND status NOT IN ('draft','cancelled') AND id>transfer_invoice;
+                                IF transfer_next_invoice IS NULL THEN LEAVE refund_invoice_loop; END IF;
+                                SET transfer_invoice=transfer_next_invoice;
+                                CALL financial_transition_invoice(p_period,transfer_invoice,'allocation',NULL,NULL,p_day,p_recorded);
+                                CALL financial_transition_invoice(p_period,transfer_invoice,'status',NULL,NULL,p_day,p_recorded);
+                            END LOOP;
+                            IF EXISTS (SELECT 1 FROM invoices WHERE subscriber_id=subscriber_value AND deleted_at IS NULL
+                                AND status NOT IN ('draft','cancelled') AND amount_paid<total_amount FOR UPDATE) THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund affects settled invoices';
+                            END IF;
+                            INSERT INTO treasury_postings (treasury_account_id,payment_refund_id,kind,amount_minor,
+                                effective_on,evidence_reference,posted_by,created_at,updated_at)
+                            VALUES (p_destination,doc_value,'payment_refund',-p_minor,p_day,p_reference,p_actor,p_recorded,p_recorded);
+                            SET refund_posting=LAST_INSERT_ID();
+                            INSERT INTO audit_events (actor_user_id,event,entity_type,entity_id,`after`,source,occurred_at,created_at,updated_at)
+                            VALUES (p_actor,'treasury.posted','treasury_posting',CAST(refund_posting AS CHAR),
+                                JSON_OBJECT('treasury_account_id',p_destination,'cash_handover_id',NULL,'payment_refund_id',doc_value,
+                                    'kind','payment_refund','amount_minor',-p_minor,'effective_on',CAST(p_day AS CHAR),'evidence_reference',p_reference),
+                                'internal',p_recorded,p_recorded,p_recorded);
+                            SELECT id INTO transfer_out FROM transactions WHERE HEX(reference_type)='__REFUND_TYPE__'
+                                AND reference_id=doc_value AND type='payment_refund' AND deleted_at IS NULL FOR UPDATE;
+                            SELECT fence_epoch INTO transfer_epoch FROM financial_scopes WHERE scope_key='water' FOR UPDATE;
+                            SELECT version INTO transfer_version FROM financial_periods WHERE id=p_period FOR UPDATE;
+                            SET transfer_out_bytes=CONCAT('{"format":1,"transaction_id":"',transfer_out,
+                                '","subscriber_id":"',subscriber_value,'","original_meter_id":null,"posting_type":"payment_refund","reference_type":',
+                                JSON_QUOTE(CONVERT(UNHEX('__REFUND_TYPE__') USING utf8mb4)),
+                                ',"reference_id":"',doc_value,'","amount_minor":"',-p_minor,'","currency":"YER"}');
+                            SET refund_ledger_hash=SHA2(transfer_out_bytes,256);
+                            SET transfer_in_bytes=CONCAT('{"format":1,"posting_id":"',refund_posting,
+                                '","kind":"payment_refund","account_id":"',p_destination,'","channel":"bank","source_id":"',doc_value,
+                                '","parent":{"payment_id":"',p_payment,'","subscriber_id":"',subscriber_value,
+                                '","refund_ledger_hash":"',refund_ledger_hash,'","reason":',JSON_QUOTE(p_reason),
+                                '},"source_actor":"',p_actor,'","posted_by":"',p_actor,'","amount_minor":"',-p_minor,
+                                '","effective_on":"',p_day,'","reference":',JSON_QUOTE(p_reference),
+                                ',"evidence":',JSON_QUOTE(p_evidence),',"currency":"YER"}');
+                            SET transfer_out_leg=CONCAT('{"source_type":"ledger_transaction","source_id":"',transfer_out,
+                                '","leg":"subscriber","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',refund_ledger_hash,'"}');
+                            SET transfer_in_leg=CONCAT('{"source_type":"treasury_posting","source_id":"',refund_posting,
+                                '","leg":"treasury","amount_minor":"',-p_minor,'","currency":"YER","source_hash":"',SHA2(transfer_in_bytes,256),'"}');
+                            SET transfer_registry=CONCAT('{"format":1,"operation_uuid":"',refund_uuid,'","scope":"water","period_id":',p_period,
+                                ',"effective_on":"',p_day,'","epoch":',transfer_epoch,',"version":',transfer_version,',"legs":[',
+                                transfer_out_leg,',',transfer_in_leg,']}');
+                            CALL financial_record_operation(refund_uuid,'water',p_period,p_day,transfer_epoch,transfer_version,
+                                DATE_FORMAT(p_recorded,'%Y-%m-%dT%H:%i:%s.000000Z'),SHA2(transfer_registry,256),transfer_registry);
+                            RELEASE SAVEPOINT water_receipt_correction;
+                            SELECT doc_value AS atomic_refund_id,transfer_revision_from AS allocation_revision;
+                            LEAVE main;
+                        END IF;
                     ELSE
                         IF NOT COALESCE(p_destination > 0 AND p_destination <> subscriber_value
                             AND p_day = DATE(DATE_ADD(p_recorded, INTERVAL 3 HOUR)), 0)
@@ -1105,10 +1214,39 @@ final class FinancialReceiptCorrectionRoutine
         ]));
     }
 
-    public function refund(PaymentRefund $expected, GatedRefundWriter $writer): PaymentRefund
+    public function refund(PaymentRefund $expected, GatedRefundWriter $writer, ?int $accountId=null, ?string $uuid=null): PaymentRefund
     {
         $expected->assertGatedWriter($writer);
         $context = FinancialWriteGate::currentContext();
+        if ($expected->method==='bank_transfer') {
+            FinancialWriteGate::requireConfiguredRuntimeContext();
+            if ($accountId===null || $uuid===null) throw new \DomainException('bank_refund_atomic_context_required');
+            $statement=DB::connection()->getPdo()->prepare('CALL '.self::NAME.'('.implode(',',array_fill(0,12,'?')).')');
+            $result=null;
+            try {
+                $statement->execute([$context['period_id'],'refund',$expected->payment_id,$expected->recorded_by,$accountId,
+                    \App\Support\FinancialAmount::parse($expected->amount)->minor,$expected->disbursement_reference,$expected->method,
+                    $expected->disbursed_on->toDateString(),json_encode(['uuid'=>$uuid,'reason'=>$expected->reason],JSON_THROW_ON_ERROR),
+                    $expected->evidence,now()->utc()->format('Y-m-d H:i:s')]);
+                do {
+                    if ($statement->columnCount()>0) foreach ($statement->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                        if (array_key_exists('atomic_refund_id',$row)) $result=$row;
+                    }
+                } while ($statement->nextRowset());
+            } finally {
+                $statement->closeCursor();
+            }
+            $actual=PaymentRefund::query()->findOrFail((int) ($result['atomic_refund_id'] ?? 0));
+            $this->verify($actual,$expected,['payment_id','subscriber_id','recorded_by']);
+            if ($actual->disbursed_on->toDateString()!==$expected->disbursed_on->toDateString()
+                || $actual->disbursement_reference!==$expected->disbursement_reference || $actual->method!==$expected->method) {
+                throw new \DomainException('receipt_correction_result_mismatch');
+            }
+            if ((int) ($result['allocation_revision'] ?? 0)>0) FinancialWriteGate::recordAllocationRevision((int) $result['allocation_revision']);
+            $operation=DB::table('financial_posting_operations')->where('operation_uuid',$uuid)->lockForUpdate()->sole();
+            FinancialWriteGate::recordRegistryWrite($context,$uuid,$operation->payload_hash,2);
+            return $actual;
+        }
         $actual = PaymentRefund::query()->findOrFail($this->call([
             $context['period_id'], 'refund', $expected->payment_id, $expected->recorded_by, null,
             \App\Support\FinancialAmount::parse($expected->amount)->minor,

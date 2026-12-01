@@ -131,3 +131,8 @@ The next candidate makes receipt account transfer a single savepoint in the exis
 ## Atomic account transfer acceptance and independent authority (2026-12-01)
 
 4df547a416628abeb2b7ec66ebae27b89073f38a passed all three workflows (46585938743, 46585938757, 46585938751). This candidate binds a one-use independent verifier permit to the actor, source receipt, both subscribers, amount, period/epoch/version, UUID and documented reason/evidence. SQL consumes it before the atomic transfer; matching completed replay remains permit-free. Candidate API accepts transfer_permit; no production activation or hosting verifier transport certification. CI pending. Ordinary refunds and remaining monetary families remain open.
+
+
+## Transfer permit acceptance and atomic bank refund (2026-12-01)
+
+e546c1f03faa0edfb842685fc7be4ab0ac232059 passed all three workflows (46587872790, 46587872734, 46587872838). The new candidate moves ordinary bank refunds into one SQL savepoint with source document, ledger reversal of credit, canonical allocation, invoice status, subscriber balance, treasury posting, audit and two-leg registry. Old document-only calls and separate bank refund ledger/treasury calls are rejected. Existing cash refund / independently evidenced completed-cash refund paths remain unchanged because the held-reserve and incident rules must not be bypassed. Independent bank refund authority and cash refund atomic exclusivity remain open; CI pending; no production activation.

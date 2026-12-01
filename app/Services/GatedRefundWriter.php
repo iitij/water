@@ -231,7 +231,7 @@ final class GatedRefundWriter
                 $this->mutationIdentity = [$paymentId, $reference, $accountId, (int) $actor->id];
                 $this->completedCashReviewer = $reviewer === null ? null : (int) $reviewer->id;
                 try {
-                    $refund = $this->refunds->record($payment, $actor, $amount, $reference, $method, $date, $reason, $evidence, $this);
+                    $refund = $this->refunds->record($payment, $actor, $amount, $reference, $method, $date, $reason, $evidence, $this, $accountId, $uuid);
                     $posting = $this->treasury->post($actor, $accountId, 'payment_refund', (int) $refund->id, $this);
                 } finally {
                     $this->mutationIdentity = null;
@@ -246,8 +246,9 @@ final class GatedRefundWriter
                     && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $replay ? 0 : -$minor),
                     'gated_refund_effect_mismatch');
                 $created = $this->registry->record($context, $uuid, $legs, $now);
-                $this->need($created === ! $replay, 'gated_refund_operation_conflict');
-                $result = ['refund' => $refund, 'posting' => $posting, 'transaction_id' => (int) $entry->id, 'registry_created' => $created];
+                $atomicBank=FinancialWriteGate::hasBoundWriter() && $method==='bank_transfer';
+                $this->need($created === (! $replay && ! $atomicBank), 'gated_refund_operation_conflict');
+                $result = ['refund' => $refund, 'posting' => $posting, 'transaction_id' => (int) $entry->id, 'registry_created' => ! $replay];
                 if ($reviewer !== null) {
                     if ($created) {
                         if (FinancialCashControlRoutine::enabled()) {

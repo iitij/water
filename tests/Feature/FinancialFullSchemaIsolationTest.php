@@ -3863,7 +3863,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 $this->travelTo(\Carbon\Carbon::parse('2027-01-30T21:30:00Z'));
                 $this->postJson($refundPath, array_replace($refundPayload, ['disbursed_on' => '2027-02-01']), $reviewHeaders)
                     ->assertUnprocessable()->assertJsonValidationErrors('disbursed_on');
+                $bankRefundPeriod=(int) DB::table('financial_periods')->where('month','2027-01')->sole()->id;
+                $bankRefundState=fn()=>array_map(fn($table)=>DB::table($table)->count(),[
+                    'payment_refunds','transactions','treasury_postings','payment_allocation_revisions',
+                    'financial_posting_operations','financial_posting_events','audit_events']);
+                $beforeBankRefund=$bankRefundState();
+                try {
+                    DB::transaction(fn()=>DB::statement('CALL financial_record_receipt_correction(?,?,?,?,?,?,?,?,?,?,?,?)',[
+                        $bankRefundPeriod,'refund',$creditReceiptId,$receiver->id,null,10,
+                        $refundPayload['disbursement_reference'],'bank_transfer','2027-01-31',
+                        $refundPayload['reason'],$refundPayload['evidence'],now()->utc()->format('Y-m-d H:i:s'),
+                    ]));
+                    $this->fail('Document-only bank refund accepted.');
+                } catch (QueryException $error) {
+                    $this->assertSame(1644,(int)$error->errorInfo[1]);
+                    $this->assertStringContainsString('Bank refund requires atomic operation',$error->getMessage());
+                }
+                $this->assertSame($beforeBankRefund,$bankRefundState());
                 $refundResult = $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()->json();
+                $this->assertSame(2,DB::table('financial_posting_events')->where('operation_uuid',$refundPayload['operation_uuid'])->count());
+                $this->assertDatabaseHas('audit_events',['event'=>'payment.refunded','entity_id'=>(string)$refundResult['refund']['id']]);
+                $this->assertDatabaseHas('audit_events',['event'=>'treasury.posted','entity_id'=>(string)$refundResult['posting']['id']]);
                 $this->assertSame(-10, (int) $refundResult['posting']['amount_minor']);
                 $this->postJson($refundPath, $refundPayload, $reviewHeaders)->assertOk()
                     ->assertJsonPath('refund.id', $refundResult['refund']['id']);

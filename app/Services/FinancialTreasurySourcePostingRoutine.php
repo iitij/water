@@ -73,6 +73,10 @@ final class FinancialTreasurySourcePostingRoutine
                             AND BINARY r.name=BINARY 'super_admin' AND BINARY r.guard_name=BINARY 'web') THEN
                         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Treasury source posting authority invalid';
                     END IF;
+                    IF BINARY p_kind=BINARY 'payment_refund' AND EXISTS (SELECT 1 FROM payment_refunds
+                        WHERE id=p_source AND BINARY method=BINARY 'bank_transfer' FOR UPDATE) THEN
+                        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Bank refund requires atomic operation';
+                    END IF;
                     IF BINARY p_kind = BINARY 'reserve_surplus' THEN
                         SELECT h.cash_session_id,a.id,t.id,CAST(s.variance_amount*100 AS SIGNED),o.operation_uuid
                             INTO v_session,v_approval,v_result,v_reserved,v_uuid
