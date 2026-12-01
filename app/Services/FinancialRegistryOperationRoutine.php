@@ -46,6 +46,49 @@ final class FinancialRegistryOperationRoutine
                         RELEASE SAVEPOINT water_registry_operation;
                         RESIGNAL;
                     END;
+                    -- Settlement registration requires the complete authorized source,
+                    -- not merely a valid receipt or a syntactically valid envelope.
+                    IF EXISTS (SELECT 1 FROM noncash_collection_claims WHERE BINARY sync_uuid=BINARY p_uuid FOR UPDATE)
+                        OR EXISTS (SELECT 1 FROM late_receipt_reviews WHERE BINARY sync_uuid=BINARY p_uuid FOR UPDATE) THEN
+                        IF NOT EXISTS (SELECT 1 FROM payments d
+                            JOIN financial_operation_permits t ON t.settlement_receipt_id=d.id
+                            WHERE BINARY d.sync_uuid=BINARY p_uuid AND d.deleted_at IS NULL AND d.voided_at IS NULL
+                            AND d.cash_session_id IS NULL AND d.payment_date=p_effective
+                            AND t.operation_type='collection_settlement' AND t.consumed_at IS NOT NULL
+                            AND t.consumed_at<=t.expires_at AND t.period_id=p_period AND t.fence_epoch=p_epoch
+                            AND t.period_version=p_version
+                            AND ((t.settlement_kind='claim' AND EXISTS (SELECT 1 FROM noncash_collection_claims c
+                                    WHERE c.payment_id=d.id AND c.status='cleared' AND c.decided_by=t.actor_id
+                                    AND BINARY c.sync_uuid=BINARY p_uuid AND BINARY SHA2(c.decision_evidence,256)=BINARY t.settlement_evidence_hash))
+                                OR (t.settlement_kind IN ('late_bank','late_cash','already_counted')
+                                    AND EXISTS (SELECT 1 FROM late_receipt_reviews r WHERE r.payment_id=d.id
+                                        AND r.status='approved' AND r.decided_by=t.actor_id AND BINARY r.sync_uuid=BINARY p_uuid
+                                        AND BINARY SHA2(r.evidence,256)=BINARY t.settlement_evidence_hash
+                                        AND r.settlement_method=CASE t.settlement_kind WHEN 'late_bank' THEN 'verified_non_cash'
+                                            WHEN 'late_cash' THEN 'separate_handover' ELSE 'already_counted' END)))
+                            AND leg_count=IF(t.settlement_kind='already_counted',1,2)
+                            AND EXISTS (SELECT 1 FROM transactions x
+                                WHERE x.reference_id=d.id AND HEX(x.reference_type)='".strtoupper(bin2hex(\App\Models\Payment::class))."'
+                                AND x.type='payment' AND x.deleted_at IS NULL AND x.amount=d.amount
+                                AND x.subscriber_id=d.subscriber_id
+                                AND JSON_CONTAINS(JSON_EXTRACT(p_payload,'$.legs'), JSON_OBJECT(
+                                    'source_type','ledger_transaction','source_id',CAST(x.id AS CHAR),'leg','subscriber',
+                                    'amount_minor',CAST(CAST(d.amount*100 AS SIGNED) AS CHAR),'currency','YER')))
+                            AND (t.settlement_kind='already_counted'
+                                OR EXISTS (SELECT 1 FROM treasury_postings x
+                                    LEFT JOIN treasury_bank_collections b ON b.id=x.treasury_bank_collection_id
+                                    LEFT JOIN treasury_late_cash_receipts l ON l.id=x.treasury_late_cash_receipt_id
+                                    LEFT JOIN late_receipt_reviews r ON r.id=l.late_receipt_review_id
+                                    WHERE x.amount_minor=d.amount*100 AND x.effective_on=p_effective
+                                    AND ((t.settlement_kind IN ('claim','late_bank') AND x.kind='bank_collection' AND b.payment_id=d.id)
+                                        OR (t.settlement_kind='late_cash' AND x.kind='late_cash_receipt' AND r.payment_id=d.id))
+                                    AND JSON_CONTAINS(JSON_EXTRACT(p_payload,'$.legs'), JSON_OBJECT(
+                                        'source_type','treasury_posting','source_id',CAST(x.id AS CHAR),'leg','treasury',
+                                        'amount_minor',CAST(CAST(d.amount*100 AS SIGNED) AS CHAR),'currency','YER'))))
+                            FOR UPDATE) THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Financial settlement registry incomplete';
+                        END IF;
+                    END IF;
                     INSERT INTO financial_posting_operations
                         (operation_uuid, period_id, scope_key, effective_on, fence_epoch,
                          period_version, recorded_at_utc, payload_hash, canonical_payload)
