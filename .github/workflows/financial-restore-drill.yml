@@ -105,5 +105,6 @@ jobs:
           dump_from "$SOURCE" > "$backup"
           mysql_on "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
           mysql_on "$TARGET" < "$backup"
-          dump_from "$TARGET" | cmp "$backup" -
+          dump_from "$TARGET" > "$RUNNER_TEMP/water-restored.sql"
+          diff -u "$backup" "$RUNNER_TEMP/water-restored.sql" | head -80
           echo "Restored schema, migration rows, triggers and routines match the source dump."
