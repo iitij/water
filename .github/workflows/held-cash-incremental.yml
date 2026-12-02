@@ -49,17 +49,41 @@ jobs:
         run: |
           set -euo pipefail
           for suite in RuntimeDatabasePrivilegesTest FinancialCloseWriterPrivilegesTest FinancialReviewWriterPrivilegesTest FinancialPrivilegeEvidenceBundleTest FinancialDirectWriterInventoryTest FinancialPredecessorOpeningReconciliationTest; do
-            vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "tests/Unit/${suite}.php"
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "tests/Unit/${suite}.php" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::Unit suite failed (${suite}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
           done
       - name: Verify close coordinator, failure rollback and adjacent-period continuity
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseCoordinatorTest.php
       - name: Verify affected invoice authorization, single-meter and cash session suites
         run: |
           set -euo pipefail
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::SQLite affected suite failed (${label}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          }
           for suite in SingleCurrentMeterTest PostedFinancialDocumentTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
-            vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "tests/Feature/${suite}.php"
+            run_checked "$suite" "tests/Feature/${suite}.php"
           done
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_release_invoice_|test_release_reading_batch_invoice_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
   mysql:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
@@ -152,8 +176,23 @@ jobs:
       - name: Verify affected invoice authorization, single-meter and cash session suites
         run: |
           set -euo pipefail
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::MySQL affected suite failed (${label}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          }
           for suite in SingleCurrentMeterTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
-            vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "tests/Feature/${suite}.php"
+            run_checked "$suite" "tests/Feature/${suite}.php"
           done
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter '^(?!.*test_legacy_ledger_command_is_read_only_even_with_missing_posting)' tests/Feature/PostedFinancialDocumentTest.php
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_release_invoice_|test_release_reading_batch_invoice_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+          run_checked PostedFinancialDocumentTest --filter 'test_posted_invoice_is_immutable_and_server_derives_total|test_posted_receipt_rejects_amount_date_and_owner_changes_but_allows_notes_and_void|test_ledger_rejects_wrong_document_amount_owner_type_and_missing_reference|test_unposted_draft_edit_does_not_create_ledger_entry' tests/Feature/PostedFinancialDocumentTest.php
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_' tests/Feature/GatedCashCountAdjustmentWriterTest.php

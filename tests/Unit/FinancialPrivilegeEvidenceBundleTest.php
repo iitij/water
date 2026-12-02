@@ -130,6 +130,7 @@ final class FinancialPrivilegeEvidenceBundleTest extends TestCase
             $encoded[$role] = base64_encode($raw[$role]);
         }
         $parsed = FinancialPrivilegeEvidenceBundle::configuredPublicKeys(json_encode($encoded, JSON_THROW_ON_ERROR));
+        ksort($raw, SORT_STRING);
         $this->assertSame($raw, $parsed);
 
         foreach ([

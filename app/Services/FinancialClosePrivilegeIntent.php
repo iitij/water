@@ -71,9 +71,9 @@ final class FinancialClosePrivilegeIntent
     }
 
     /** Trusted roots are deployment configuration, never values from a command bundle. */
-    public function configuredTrustRoots(): array
+    public static function configuredTrustRoots(): array
     {
-        $identities = $this->configuredIdentities();
+        $identities = self::configuredIdentities();
         ksort($identities, SORT_STRING);
         $roles = ['close', 'review', 'runtime'];
         if (array_keys($identities) !== $roles) {
@@ -107,7 +107,7 @@ final class FinancialClosePrivilegeIntent
     }
 
     /** Bind the expected verifier identities to the actual worker configuration. */
-    private function configuredIdentities(): array
+    private static function configuredIdentities(): array
     {
         return ['close' => config('database.financial_close_worker_identity'),
             'review' => config('database.financial_review_worker_identity'),

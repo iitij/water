@@ -55,7 +55,7 @@ final class FinancialDatabasePreflight extends Command
                 if (($result['accepted'] ?? false) !== true) return self::FAILURE;
                 if ($role === 'close') {
                     try {
-                        app(\App\Services\FinancialClosePrivilegeIntent::class)->configuredTrustRoots();
+                        \App\Services\FinancialClosePrivilegeIntent::configuredTrustRoots();
                     } catch (\DomainException $error) {
                         $this->error($error->getMessage());
                         return self::FAILURE;

@@ -117,9 +117,22 @@ jobs:
           SQL
       - name: Verify exact grant policy and actual separate connections
         run: |
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialReviewWriterPrivilegesTest.php
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialReviewWriterLiveIsolationTest.php
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseWriterPrivilegesTest.php
-          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseWriterLiveIsolationTest.php
+          set -euo pipefail
+          for target in \
+            tests/Unit/FinancialReviewWriterPrivilegesTest.php \
+            tests/Feature/FinancialReviewWriterLiveIsolationTest.php \
+            tests/Unit/FinancialCloseWriterPrivilegesTest.php \
+            tests/Feature/FinancialCloseWriterLiveIsolationTest.php; do
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$target" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::Restricted MySQL suite failed ($target): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          done
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialPrivilegeEvidenceBundleTest.php
           vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RuntimeDatabasePrivilegesTest.php
