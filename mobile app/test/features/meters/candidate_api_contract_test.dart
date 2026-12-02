@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:water_project/core/database/app_database.dart';
+import 'package:water_project/core/error/failures.dart';
 import 'package:water_project/core/finance/finance_api_client.dart';
 import 'package:water_project/core/fouad/api_client.dart';
 import 'package:water_project/features/invoices/data/datasources/invoices_remote_datasource.dart';
@@ -139,7 +140,7 @@ void main() {
     );
   });
 
-  test('subscriber, invoice, and reading endpoints include operation UUIDs', () async {
+  test('subscriber writes keep UUIDs while manual invoice writes fail closed', () async {
     final sentBodies = <String, Map<String, dynamic>>{};
     final dio = Dio(BaseOptions(baseUrl: 'https://water.test/api/'));
     dio.interceptors.add(InterceptorsWrapper(
@@ -191,23 +192,35 @@ void main() {
     expect(sentBodies['subscribers/33/collect-payment']?['sync_uuid'], matches(_uuidPattern));
 
     final invoicesDs = InvoicesRemoteDataSource(FinanceApiClient(dio));
-    await invoicesDs.generateMeter(const GenerateMeterInvoiceRequest(
-      subscriberId: 33,
-      meterId: 52,
-    ));
-    expect(
-      sentBodies['invoices/generate-meter']?['operation_uuid'],
-      matches(_uuidPattern),
+    await expectLater(
+      invoicesDs.generateMeter(const GenerateMeterInvoiceRequest(
+        subscriberId: 33,
+        meterId: 52,
+      )),
+      throwsA(isA<UnexpectedFailure>()),
     );
-
-    await invoicesDs.create(<String, dynamic>{'subscriber_id': 33, 'meter_id': 52});
-    expect(sentBodies['invoices']?['operation_uuid'], matches(_uuidPattern));
+    await expectLater(
+      invoicesDs.create(<String, dynamic>{'subscriber_id': 33, 'meter_id': 52}),
+      throwsA(isA<UnexpectedFailure>()),
+    );
+    await expectLater(
+      invoicesDs.update(71, <String, dynamic>{'total_amount': 1}),
+      throwsA(isA<UnexpectedFailure>()),
+    );
+    await expectLater(invoicesDs.recalculate(71), throwsA(isA<UnexpectedFailure>()));
+    await expectLater(invoicesDs.bulkRecalculate([71]), throwsA(isA<UnexpectedFailure>()));
+    expect(sentBodies.containsKey('invoices/generate-meter'), isFalse);
+    expect(sentBodies.containsKey('invoices'), isFalse);
+    expect(sentBodies.containsKey('invoices/71'), isFalse);
 
     await invoicesDs.cancel(71, 'فاتورة مكررة عن طريق الخطأ');
     expect(sentBodies['invoices/71/cancel']?['operation_uuid'], matches(_uuidPattern));
 
     final readingsDs = ReadingsRemoteDataSource(dio);
-    await readingsDs.bulkIssueInvoices([101, 102]);
-    expect(sentBodies['readings/bulk-invoice']?['operation_uuid'], matches(_uuidPattern));
+    await expectLater(
+      readingsDs.bulkIssueInvoices([101, 102]),
+      throwsA(isA<UnexpectedFailure>()),
+    );
+    expect(sentBodies.containsKey('readings/bulk-invoice'), isFalse);
   });
 }
