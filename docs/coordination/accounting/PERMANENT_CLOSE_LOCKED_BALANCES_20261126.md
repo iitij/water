@@ -149,3 +149,19 @@ The four release blockers remain:
 4. Independent close: test-only signed challenge flow exists, but separate target verifier/journal ownership and actual staging identity separation remain unproven. The close gate must remain fail-closed.
 
 No staging/production command, migration, database write, backup/restore drill or deployment was performed. No subscriber/reading data was repaired, deleted or reset. Production remains unchanged.
+
+
+## Latest run checkpoint — 2026-12-02
+
+The current code checkpoint is `b0742b82b6df0e13581d286f8806259774646fc6`; the PR branch's latest tip may include coordination-only commits after that code checkpoint. PR #202 remains open/draft/unmerged on `release/resume-175-final-accounting-integration`, based on `main` `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+
+The exact authorized lineage was rechecked:
+- #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c`: 40 commits, no divergence.
+- #201 → code checkpoint `b0742b8`: 1,115 commits ahead, zero behind, merge base exactly #201.
+- No excluded #176–#190, #192–#194, or foundation branch was used.
+
+On prior code head `c8aa106fb1597a4688c2aae8a6c72cc8d37bc359`, review isolation [46950116317](https://github.com/iitij/water/actions/runs/46950116317) and isolated MySQL restore [46950116351](https://github.com/iitij/water/actions/runs/46950116351) succeeded. Full-schema [46950116333](https://github.com/iitij/water/actions/runs/46950116333) failed before its schema/close scenario: 18 errors, zero assertions in the invoice feature test, all caused by MySQL 1419 when the `protect_user_identity_delete` trigger was created by `2026_11_25_010000_protect_user_identity.php:25`. The workflow set `log_bin_trust_function_creators=1` only after that test. Commit `b0742b8` moves the same setting to an early step on the disposable MySQL service before database-backed tests. This does not grant SUPER to QA or change any application migration.
+
+No Actions run/status was visible for `b0742b8` at the last check; the correction remains unverified. Do not infer success from the ancestor runs. Re-run only the affected full-schema workflow after the new commit is picked up; the review and restore suites passed on the prior head and are unaffected by this workflow-ordering change.
+
+**Approval remains NOT APPROVED.** Actual shortage/recovery/carry documents and adjacent-period evidence on staging are absent; exhaustive Flutter/Filament/CLI/queue/raw-SQL writer coverage and restricted release/refund execution remain uncertified; no current-head integrated SQLite/MySQL cycle is recorded; the independent staging verifier/journal and real two-person close remain unproven. Namecheap staging, backup scheduling, full restore and G2–G6 remain open. No production or staging data/configuration was changed; no subscriber/reading data was repaired, deleted or reset.
