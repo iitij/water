@@ -12,7 +12,7 @@
 
 ## Latest repository observation
 
-The PR head before the file-boundary change was `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`, 1,074 commits ahead of accepted #201 with no divergence. This checkpoint advanced the candidate to `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28` (1,075 commits ahead, no divergence). PR #202 remains open and draft.
+The PR head before the file-boundary change was `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`, 1,074 commits ahead of accepted #201 with no divergence. The file-boundary change is at `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28`; the current head is `8aac5de1a58462116439b8b3c072459c46be4fd7`, 1,076 commits ahead with no divergence. PR #202 remains open, draft and mergeable; mergeability is not acceptance.
 
 The detailed chronology is maintained in [FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md](../FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md). Four workflows completed successfully on exactly `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`:
 

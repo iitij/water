@@ -621,3 +621,9 @@ The previous checkpoint's statement that `70b84f1` had no workflow runs was inco
 All jobs and steps in those four runs concluded successfully. The full-schema run included the restricted-account fixture, three-role signed close CLI transition, and restore of the closed accounting fixture with reading attachments. The restore run included restricted trigger-metadata verification and populated legacy meter-impact checks. These are CI fixtures, not live staging evidence.
 
 The new candidate commit `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28` adds the protected evidence-file boundary and corresponding fail-closed assertions. At the time of this update, no Actions run was yet attached to `e5681c5`; do not treat the `70b84f1` green runs as validation of the new change. The PHPDoc placement in the helper was corrected in the follow-up commit. Fresh CI remains required.
+
+## Current head after checkpoint correction (2026-12-02)
+
+PR #202 now points to `8aac5de1a58462116439b8b3c072459c46be4fd7`, 1,076 commits ahead of accepted #201 with no divergence. GitHub reports the PR open, draft, and mergeable; mergeability is not acceptance.
+
+The four green workflows listed above ran on `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`. The code/test change was introduced at `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28`; `8aac5de` only corrected PHPDoc placement and the CI record. No Actions run is attached to either newer commit yet. The new file-boundary assertions therefore remain unexecuted and the candidate is not accepted.
