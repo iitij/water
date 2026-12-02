@@ -22,7 +22,6 @@ import '../../data/models/invoice_model.dart';
 import '../../domain/repositories/invoices_repository.dart';
 import '../cubit/invoice_generation_cubit.dart';
 import '../cubit/invoice_generation_state.dart';
-import '../pages/invoice_create_edit_screen.dart';
 import '../widgets/invoice_actions.dart';
 
 part 'invoice_generate_sheet_body.dart';
@@ -37,58 +36,15 @@ part 'invoice_generate_sheet_body.dart';
 enum GenerateInvoiceMode { meter, manual }
 
 /// قائمة اختيار محرّك الإصدار (تُفتح من FAB في `SCR-14` ومن مسار `/invoices/generate`).
-Future<GenerateInvoiceMode?> showGenerateInvoicePicker(BuildContext context) async {
-  final selected = await showModalBottomSheet<GenerateInvoiceMode>(
+Future<GenerateInvoiceMode?> showGenerateInvoicePicker(
+  BuildContext context,
+) async {
+  await showModalBottomSheet<void>(
     context: context,
     showDragHandle: true,
-    builder: (sheetContext) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: Text(
-              'إصدار فاتورة',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-          ),
-          _PickerTile(
-            icon: Icons.calculate_outlined,
-            color: FinanceColors.meter,
-            title: 'فاتورة عداد',
-            subtitle: 'من القراءات غير المفوترة',
-            onTap: () => Navigator.of(sheetContext).pop(GenerateInvoiceMode.meter),
-          ),
-
-          if (context.canCreateInvoices)
-            _PickerTile(
-              icon: Icons.edit_note_outlined,
-              color: AppColors.neutral,
-              title: 'إنشاء يدوي',
-              subtitle: 'إدخال المبالغ يدوياً (يطابق CreateInvoice)',
-              onTap: () => Navigator.of(sheetContext).pop(GenerateInvoiceMode.manual),
-            ),
-          const SizedBox(height: 8),
-        ],
-      ),
-    ),
+    builder: (_) => const _AutomaticInvoiceOnlyNotice(),
   );
-
-  if (selected == null || !context.mounted) return null;
-
-  if (selected == GenerateInvoiceMode.manual) {
-    await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(builder: (_) => const InvoiceCreateEditScreen()),
-    );
-    return selected;
-  }
-
-  await _openSheet(context, selected);
-  return selected;
-}
-
-Future<void> _openSheet(BuildContext context, GenerateInvoiceMode mode) {
-  return GenerateMeterInvoiceSheet.show(context);
+  return null;
 }
 
 class GenerateMeterInvoiceSheet extends StatelessWidget {
@@ -96,26 +52,60 @@ class GenerateMeterInvoiceSheet extends StatelessWidget {
 
   final String? preselectedSubscriberId;
 
-  static Future<void> show(BuildContext context, {String? preselectedSubscriberId}) {
+  static Future<void> show(
+    BuildContext context, {
+    String? preselectedSubscriberId,
+  }) {
     return showModalBottomSheet<void>(
       context: context,
-      isScrollControlled: true,
+      showDragHandle: true,
       useSafeArea: true,
-      builder: (_) => _GenerateSheetHost(
-        parentContext: context,
-        mode: GenerateInvoiceMode.meter,
-        preselectedSubscriberId: preselectedSubscriberId,
-      ),
+      builder: (_) => const _AutomaticInvoiceOnlyNotice(),
     );
   }
 
   @override
-  Widget build(BuildContext context) => _GenerateSheetHost(
-        parentContext: context,
-        mode: GenerateInvoiceMode.meter,
-        preselectedSubscriberId: preselectedSubscriberId,
-      );
+  Widget build(BuildContext context) =>
+      const _AutomaticInvoiceOnlyNotice();
 }
+
+class _AutomaticInvoiceOnlyNotice extends StatelessWidget {
+  const _AutomaticInvoiceOnlyNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(
+              Icons.lock_outline_rounded,
+              size: 44,
+              color: theme.colorScheme.primary,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'الإصدار اليدوي غير متاح',
+              style: theme.textTheme.titleLarge,
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'تُصدر الفاتورة تلقائياً من القراءة بعد اعتمادها. '
+              'لا يمكن بدء إصدار يدوي من هذه الشاشة.',
+              style: theme.textTheme.bodyMedium,
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 
 
 class LiveSummaryCard extends StatelessWidget {
