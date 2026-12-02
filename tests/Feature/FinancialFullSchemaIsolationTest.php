@@ -29,6 +29,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
         $db = app('db');
         $admin = $db->getDefaultConnection();
         $this->assertTrue(app(FinancialTriggerMetadata::class)->deploymentVerified());
+        app(FinancialTriggerMetadata::class)->install();
+        $this->assertTrue(app(FinancialTriggerMetadata::class)->deploymentVerified());
         $expected = app(FinancialGuardInventory::class)->inspect();
         $this->assertNotEmpty($expected);
         $this->assertNotContains(false, $expected, json_encode($expected));
