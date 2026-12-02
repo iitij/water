@@ -33,10 +33,10 @@ class SingleCurrentMeterTest extends TestCase
         ]);
     }
 
-    private function issueAutomaticInvoiceFromReading(Meter $meter, int $units): \\App\\Models\\Invoice
+    private function issueAutomaticInvoiceFromReading(Meter $meter, int $units): \App\Models\Invoice
     {
-        \\App\\Models\\Tariff::create(['name' => 'Synthetic measured tariff', 'unit_price' => 1, 'is_active' => true]);
-        \\App\\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
+        \App\Models\Tariff::create(['name' => 'Synthetic measured tariff', 'unit_price' => 1, 'is_active' => true]);
+        \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
 
         $response = $this->postJson('/api/readings', [
             'meter_id' => $meter->id,
@@ -47,7 +47,7 @@ class SingleCurrentMeterTest extends TestCase
         $invoiceId = $response->json('invoice_data.id');
         $this->assertNotNull($invoiceId);
 
-        return \\App\\Models\\Invoice::findOrFail((int) $invoiceId);
+        return \App\Models\Invoice::findOrFail((int) $invoiceId);
     }
 
     private function measuredConsumption(Meter $meter, int $units): void
@@ -189,7 +189,7 @@ class SingleCurrentMeterTest extends TestCase
         Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'NEW-CURRENT']);
     }
 
-        public function test_new_consumption_invoice_is_issued_automatically_from_the_only_current_meter(): void
+    public function test_new_consumption_invoice_is_issued_automatically_from_the_only_current_meter(): void
     {
         $subscriber = $this->subscriber();
         $current = Meter::create([
@@ -209,7 +209,7 @@ class SingleCurrentMeterTest extends TestCase
         ]);
     }
 
-        public function test_manual_invoice_issue_is_forbidden_without_an_assigned_meter(): void
+    public function test_manual_invoice_issue_is_forbidden_without_an_assigned_meter(): void
     {
         $subscriber = $this->subscriber();
 
@@ -221,7 +221,7 @@ class SingleCurrentMeterTest extends TestCase
         $this->assertDatabaseCount('invoices', 0);
     }
 
-        public function test_manual_invoice_issue_is_forbidden_for_retired_subscription_fees(): void
+    public function test_manual_invoice_issue_is_forbidden_for_retired_subscription_fees(): void
     {
         $subscriber = $this->subscriber();
         Meter::create([
@@ -237,17 +237,17 @@ class SingleCurrentMeterTest extends TestCase
         $this->assertDatabaseCount('invoices', 0);
     }
 
-        public function test_filament_invoice_resource_has_no_manual_create_or_edit_entrypoint(): void
+    public function test_filament_invoice_resource_has_no_manual_create_or_edit_entrypoint(): void
     {
-        $resource = \\App\\Filament\\Resources\\InvoiceResource::class;
+        $resource = \App\Filament\Resources\InvoiceResource::class;
 
         $this->assertFalse($resource::canCreate());
-        $this->assertFalse($resource::canEdit(new \\App\\Models\\Invoice()));
+        $this->assertFalse($resource::canEdit(new \App\Models\Invoice()));
         $this->assertSame(['index'], array_keys($resource::getPages()));
     }
 
-    
-        public function test_manual_invoice_endpoint_is_forbidden_even_for_a_retired_meter(): void
+
+    public function test_manual_invoice_endpoint_is_forbidden_even_for_a_retired_meter(): void
     {
         $subscriber = $this->subscriber();
         $old = Meter::create([
@@ -315,7 +315,7 @@ class SingleCurrentMeterTest extends TestCase
         ]);
     }
 
-        public function test_old_meter_invoice_and_receipt_survive_replacement(): void
+    public function test_old_meter_invoice_and_receipt_survive_replacement(): void
     {
         $subscriber = $this->subscriber();
         $old = Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'OLD-DEBT']);
@@ -332,11 +332,11 @@ class SingleCurrentMeterTest extends TestCase
         ])->assertCreated()->json('payment.id');
 
         $billed = $old->readings()->firstOrFail();
-        $pending = \\App\\Models\\Reading::create([
+        $pending = \App\Models\Reading::create([
             'meter_id' => $old->id, 'reading_date' => '2026-03-01', 'current_reading' => '120.00',
         ]);
-        $linesBefore = \\Illuminate\\Support\\Facades\\DB::table('invoice_tariff_lines')->orderBy('id')->get()->all();
-        $balanceBefore = app(\\App\\Services\\TransactionService::class)->accountBalanceMinor($subscriber);
+        $linesBefore = \Illuminate\Support\Facades\DB::table('invoice_tariff_lines')->orderBy('id')->get()->all();
+        $balanceBefore = app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber);
         $financeBefore = $this->financialRowsWithoutMeterProvenance();
 
         $new = $this->postJson('/api/meters/'.$old->id.'/replace', [
@@ -352,8 +352,8 @@ class SingleCurrentMeterTest extends TestCase
         $this->assertDatabaseMissing('readings', ['id' => $pending->id]);
         $this->assertDatabaseHas('readings', ['id' => $billed->id, 'meter_id' => null,
             'retired_meter_id' => $old->id, 'invoice_id' => $invoice, 'consumption_units' => 100]);
-        $this->assertEquals($linesBefore, \\Illuminate\\Support\\Facades\\DB::table('invoice_tariff_lines')->orderBy('id')->get()->all());
-        $this->assertSame($balanceBefore, app(\\App\\Services\\TransactionService::class)->accountBalanceMinor($subscriber));
+        $this->assertEquals($linesBefore, \Illuminate\Support\Facades\DB::table('invoice_tariff_lines')->orderBy('id')->get()->all());
+        $this->assertSame($balanceBefore, app(\App\Services\TransactionService::class)->accountBalanceMinor($subscriber));
         $this->assertEquals($financeBefore, $this->financialRowsWithoutMeterProvenance());
         $this->assertSame(60.0, $subscriber->getAccountDebt());
         $this->assertSame($new, $subscriber->fresh()->currentMeter->id);
