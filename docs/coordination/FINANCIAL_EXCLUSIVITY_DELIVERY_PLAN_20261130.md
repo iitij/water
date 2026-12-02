@@ -637,3 +637,16 @@ No workflow run is attached to `e5681c5`, `8aac5de`, or `580f9cd` at the time of
 The Namecheap workflow inventory was reviewed. The existing remote audit, database connection, backup, and administrator operations are manual workflows restricted to `main`; some mutate production configuration or cron. The stage-browser workflow only tests a synthetic PDF browser and is not a full application staging environment. No full Water staging deployment/verification run was found in the recent Actions history. No Namecheap operation was dispatched and no hosting configuration was changed.
 
 The file-path hardening reduces accidental exposure but does not establish an independently owned verifier process or durable remote challenge journal. The staging gate remains closed.
+
+
+## Strict close authorization gate correction (2026-12-02)
+
+Implementation commit `ffc6b46b19498d4ee96e69bb4c2c7be47c401ee0` adds a single strict writer-certification gate to `FinancialCloseReadinessProofSource`. It requires all five explicit flags (`raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `runtime_privileges_verified`, `complete_writer_coverage_verified`, `closure_authorized`), an observed operation surface with no unclassified writes and zero direct financial DML, explicit entrypoint verification for every writer/direct-writer row, and acceptance of every known operational gap. The gate is called by `FinancialClosePrivilegeIntent` before a challenge can be issued and recomputed by the readiness proof under the close transaction for freeze/prepare/approve. Abort recovery and read-only approval replay are not converted into close authorization.
+
+QA harness follow-up `c48e0e60b3ce25e29cff1dcfb91a291337fefed2` explicitly scopes the synthetic lifecycle test override to the `testing` environment. The full-schema fixture first checks that default false certification blocks the intent before challenge issuance, then enables the override only for its disposable signed-flow test and restores it in `finally`. No staging/production override is available through environment configuration.
+
+The current diagnostic still reports strict flags false and known held-release/refund entrypoint gaps unaccepted. Therefore freeze/prepare/approve are now intentionally blocked on the real candidate until actual proof exists. This is a safety correction, not completion of writer exclusivity.
+
+At code head `c48e0e60b3ce25e29cff1dcfb91a291337fefed2`, PR #202 is open/draft/unmerged. #175-to-#201 remains exactly 40 commits; #201 to candidate is 1,081 ahead, zero behind, merge base #201. Base `main` is `0681c12f47d6b542c35d6d487a2bb810762bfb16`. No Actions workflow run or commit status exists for `ffc6b46` or `c48e0e6`; only unrelated `reject-removed-feature` check 46933940184 succeeded. Prior green workflows 46922709853, 46922710078, 46922710075 and 46922709890 are on `70b84f1` and do not validate this change. Run the affected full-schema workflow on the new code before acceptance; do not refresh unrelated suites.
+
+Namecheap audit remains undispatched pending the documented cPanel SSH authorization and `NAMECHEAP_SSH_PRIVATE_KEY` secret. No full application staging workflow is present; the PDF browser trial is not staging. Production remains unchanged and close approval is not authorized.
