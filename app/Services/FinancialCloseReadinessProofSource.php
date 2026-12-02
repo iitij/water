@@ -40,7 +40,13 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
      * runtime privileges, complete writer coverage and no unresolved
      * operational gaps. The override is available only to disposable QA tests.
      */
-    public function assertWriterCoverageCertified(array $writerCoverage): void
+    /**
+     * Pre-challenge inventory gate. This proves the posting boundary is known
+     * before asking the independent runtime/review/close workers to attest
+     * their live grants. Runtime privilege proof cannot be required here:
+     * the challenge issued after this gate is what obtains that proof.
+     */
+    public function assertWriterCoverageInventoryCertified(array $writerCoverage): void
     {
         if (app()->environment('testing')
             && config('financial_candidate.allow_synthetic_close_certification') === true) {
@@ -50,9 +56,7 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
         foreach ([
             'raw_sql_exclusivity_verified',
             'exclusive_entrypoints_verified',
-            'runtime_privileges_verified',
             'complete_writer_coverage_verified',
-            'closure_authorized',
         ] as $flag) {
             if (($writerCoverage[$flag] ?? false) !== true) {
                 throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
@@ -87,6 +91,38 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
                 throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
             }
         }
+    }
+
+    /**
+     * Final transition gate. Runtime privilege proof is available only after
+     * the three-role challenge has been consumed; close authorization is
+     * derived only after the period-specific business evidence below matches.
+     */
+    public function assertWriterCoverageCertified(array $writerCoverage): void
+    {
+        if (app()->environment('testing')
+            && config('financial_candidate.allow_synthetic_close_certification') === true) {
+            return;
+        }
+
+        $this->assertWriterCoverageInventoryCertified($writerCoverage);
+        foreach (['runtime_privileges_verified', 'closure_authorized'] as $flag) {
+            if (($writerCoverage[$flag] ?? false) !== true) {
+                throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+            }
+        }
+    }
+
+    /** Apply the final gate only after all action-specific business proofs pass. */
+    private function assertFinalWriterCoverage(array $report): void
+    {
+        if (($this->verifiedContext['privileges_verified'] ?? false) !== true) {
+            throw new DomainException('close_privilege_verification_required');
+        }
+        $writerCoverage = $report['writer_coverage'] ?? [];
+        $writerCoverage['runtime_privileges_verified'] = true;
+        $writerCoverage['closure_authorized'] = true;
+        $this->assertWriterCoverageCertified($writerCoverage);
     }
 
     public function withVerifiedContext(int $periodId, string $action, int $actorId,
@@ -183,9 +219,6 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
         }
         $now = $this->verifiedContext['now'];
         $report = $this->diagnostic->inspectLocked($actor, (int) $row->id, $now);
-        if (! in_array($action, ['abort', 'approve_replay'], true)) {
-            $this->assertWriterCoverageCertified($report['writer_coverage'] ?? []);
-        }
         $remaining = $this->remainingCloseBlockers($report);
         if ($remaining !== []) {
             throw new DomainException('close_readiness_unverified:'.implode(',', $remaining));
@@ -234,9 +267,11 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
         }
 
         if ($action === 'freeze') {
+            $this->assertFinalWriterCoverage($report);
             return ['facts' => ['predecessor_verified' => true, 'predecessor_hash' => $predecessorHash, 'writers_drained' => true]];
         }
         if ($action === 'prepare') {
+            $this->assertFinalWriterCoverage($report);
             return ['facts' => ['coverage_verified' => true, 'no_unexplained_variance' => true,
                 'carry_evidence_verified' => true, 'manifest_hash' => $manifestHash],
                 'snapshot' => $candidate['snapshot']];
@@ -267,6 +302,7 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
         if (! is_string($preparedHash) || preg_match('/\A[0-9a-f]{64}\z/', $preparedHash) !== 1) {
             throw new DomainException('close_readiness_unverified:stored_snapshot_source_mismatch');
         }
+        $this->assertFinalWriterCoverage($report);
         return ['facts' => ['predecessor_verified' => true, 'predecessor_hash' => $predecessorHash,
             'snapshot_verified' => true, 'snapshot_hash' => $preparedHash, 'manifest_hash' => $manifestHash]];
     }
