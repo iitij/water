@@ -213,6 +213,19 @@ jobs:
             # Print table names only; evidence and signed payloads stay private.
             LC_ALL=C comm -3 "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows" |
               sed -n 's/^\s*INSERT INTO `\([^`]*\)`.*/\1/p' | sort | uniq -c
+            # Audit rows contain signed and financial data. Compare by primary
+            # key and column without writing field values to the job log.
+            sql "$SOURCE" -e "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='audit_events' ORDER BY ORDINAL_POSITION" > "$snapshot/audit-columns"
+            while IFS= read -r column; do
+              [[ "$column" =~ ^[a-zA-Z0-9_]+$ ]]
+              query="SELECT id, IFNULL(SHA2(CAST(\`$column\` AS BINARY),256),'NULL') FROM audit_events ORDER BY id"
+              for side in SOURCE TARGET; do
+                sql "${!side}" -e "$query" > "$snapshot/$side.audit"
+              done
+              if ! cmp -s "$snapshot/SOURCE.audit" "$snapshot/TARGET.audit"; then
+                echo "Restored audit column differs: $column"
+              fi
+            done < "$snapshot/audit-columns"
             exit 1
           fi
           sql "$TARGET" -e "SELECT DISTINCT image_path FROM readings WHERE image_path IS NOT NULL AND image_path <> ''" > "$snapshot/image-paths"
