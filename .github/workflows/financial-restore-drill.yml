@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/financial-restore-drill.yml'
       - 'database/migrations/**'
+      - 'scripts/staging/meter-migration-impact.sql'
 permissions:
   contents: read
 jobs:
@@ -139,3 +140,30 @@ jobs:
             exit 1
           fi
           grep -q 'ERROR 1142 (42000)' "$RUNNER_TEMP/restore-reader-error"
+      - name: Verify read-only meter upgrade impact on populated legacy fixtures
+        env:
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          admin() {
+            docker exec -i "$TARGET" mysql -uroot -pdisposable_root_password "$@"
+          }
+          admin <<'SQL'
+          CREATE DATABASE meter_impact_fixture;
+          USE meter_impact_fixture;
+          CREATE TABLE migrations (migration VARCHAR(200) PRIMARY KEY);
+          CREATE TABLE meters (subscriber_id INT, removed_at DATETIME, deleted_at DATETIME);
+          INSERT INTO meters VALUES (1,NULL,NULL),(1,NULL,NULL),(1,NOW(),NULL),(2,NULL,NOW()),(3,NULL,NULL);
+          CREATE USER 'impact_reader'@'localhost' IDENTIFIED BY 'disposable_impact';
+          GRANT SELECT ON meter_impact_fixture.* TO 'impact_reader'@'localhost';
+          SQL
+          report() {
+            docker exec -i "$TARGET" mysql -uimpact_reader -pdisposable_impact -NB meter_impact_fixture < scripts/staging/meter-migration-impact.sql
+          }
+          first=2026_11_12_230000_enforce_one_current_meter_per_subscriber
+          second=2026_11_14_010000_enforce_one_meter_record_per_subscriber
+          printf '%s\t0\t1\n%s\t0\t3\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
+          report | diff - "$RUNNER_TEMP/expected-meter-impact"
+          admin meter_impact_fixture -e "INSERT INTO migrations VALUES ('$first'),('$second')"
+          printf '%s\t1\t0\n%s\t1\t0\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
+          report | diff - "$RUNNER_TEMP/expected-meter-impact"
