@@ -6454,7 +6454,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $action = \Filament\Actions\Testing\TestAction::make('issue_invoices')->table()->bulk();
         $modal = \Livewire\Livewire::test($page)->selectTableRecords([$reading->id])
             ->mountAction($action)->setActionData(['operation_uuid' => $batchUuid]);
-        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'CLOSED']);
+        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'FROZEN']);
         $modal->callMountedAction()->assertHasActionErrors();
         $modal->assertActionDataSet(['operation_uuid' => $batchUuid]);
         $this->assertDatabaseCount('invoices', 0);
@@ -6468,6 +6468,20 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->assertDatabaseHas('financial_posting_events', ['operation_uuid' => $uuid, 'leg' => 'subscriber', 'amount_minor' => -10]);
         $this->assertSame(1, DB::table('financial_posting_events')->where('operation_uuid', $uuid)->count());
         $this->assertDatabaseCount('invoices', 1);
+        $closedSubscriber = Subscriber::create(['name' => 'Synthetic closed filament subscriber', 'square_id' => $subscriber->square_id, 'status' => 'active']);
+        $closedMeter = \App\Models\Meter::create(['subscriber_id' => $closedSubscriber->id, 'unique_code' => 'QA-FILAMENT-BULK-CLOSED']);
+        $this->createMeasuredReading(['meter_id' => $closedMeter->id, 'reading_date' => '2026-11-24',
+            'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 2]);
+        $closedReading = \App\Models\Reading::where('meter_id', $closedMeter->id)->sole();
+        $closedUuid = '99999999-9999-4999-8999-999999999999';
+        $closedDerivedUuid = \Ramsey\Uuid\Uuid::uuid5($closedUuid, 'water:reading-batch:meter:'.$closedMeter->id)->toString();
+        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'CLOSED']);
+        $this->actingAs($actor, 'web');
+        \Livewire\Livewire::test($page)->selectTableRecords([$closedReading->id])
+            ->mountAction($action)->setActionData(['operation_uuid' => $closedUuid])
+            ->callMountedAction()->assertHasActionErrors();
+        $this->assertDatabaseCount('invoices', 1);
+        $this->assertSame(0, DB::table('financial_posting_events')->where('operation_uuid', $closedDerivedUuid)->count());
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('candidateSwitchStates')]

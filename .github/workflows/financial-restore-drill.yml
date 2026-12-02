@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/financial-restore-drill.yml'
       - 'database/migrations/**'
+      - 'scripts/hosting/water-backup.sh'
       - 'scripts/staging/meter-migration-impact.sql'
 permissions:
   contents: read
@@ -117,6 +118,47 @@ jobs:
           normalize_columns "$RUNNER_TEMP/water-restored.sql" > "$RUNNER_TEMP/target-normalized"
           diff -u "$RUNNER_TEMP/source-normalized" "$RUNNER_TEMP/target-normalized" | head -80
           echo "Restored schema, migration rows, triggers and routines match the source dump."
+      - name: Verify water-backup.sh trigger and routine restore drill without SUPER privilege
+        env:
+          SOURCE: ${{ job.services.mysql.id }}
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          bash -n scripts/hosting/water-backup.sh
+          eval "$(sed -n '/^  strip_definer_sql()/,/^  }/p' scripts/hosting/water-backup.sh)"
+          eval "$(sed -n '/^  normalize_dump_sql()/,/^  }/p' scripts/hosting/water-backup.sh)"
+          src_sql="$RUNNER_TEMP/drill-source.sql"
+          imp_sql="$RUNNER_TEMP/drill-import.sql"
+          out_sql="$RUNNER_TEMP/drill-restored.sql"
+          trap 'rm -f "$src_sql" "$imp_sql" "$out_sql"' EXIT
+          dump_opts=(--single-transaction --quick --skip-lock-tables --routines --triggers --hex-blob --no-tablespaces --skip-comments --skip-dump-date --order-by-primary --default-character-set=utf8mb4 --set-gtid-purged=OFF)
+          docker exec "$SOURCE" mysqldump -uroot -pdisposable_root_password "${dump_opts[@]}" water_test > "$src_sql"
+          docker exec -i "$TARGET" mysql -uroot -pdisposable_root_password <<'SQL'
+          CREATE DATABASE IF NOT EXISTS water_drill CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER IF NOT EXISTS 'water_drill'@'%' IDENTIFIED BY 'disposable_drill_pw';
+          GRANT ALL PRIVILEGES ON water_drill.* TO 'water_drill'@'%';
+          FLUSH PRIVILEGES;
+          SQL
+          strip_definer_sql "$src_sql" > "$imp_sql"
+          docker exec -i "$TARGET" mysql -uwater_drill -pdisposable_drill_pw --comments water_drill < "$imp_sql"
+          docker exec "$TARGET" mysqldump -uwater_drill -pdisposable_drill_pw "${dump_opts[@]}" water_drill > "$out_sql"
+          normalize_dump_sql "$src_sql" > "$RUNNER_TEMP/drill-expected.sql"
+          normalize_dump_sql "$out_sql" > "$RUNNER_TEMP/drill-actual.sql"
+          if ! cmp -s "$RUNNER_TEMP/drill-expected.sql" "$RUNNER_TEMP/drill-actual.sql"; then
+            diff -u "$RUNNER_TEMP/drill-expected.sql" "$RUNNER_TEMP/drill-actual.sql" | head -40
+            exit 1
+          fi
+          trig_q='SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME'
+          rout_q='SELECT ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, SECURITY_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() ORDER BY ROUTINE_NAME, ROUTINE_TYPE'
+          docker exec -i "$SOURCE" mysql -uroot -pdisposable_root_password -N -B water_test -e "$trig_q" > "$RUNNER_TEMP/drill-src-trig"
+          docker exec -i "$TARGET" mysql -uwater_drill -pdisposable_drill_pw -N -B water_drill -e "$trig_q" > "$RUNNER_TEMP/drill-tgt-trig"
+          test -s "$RUNNER_TEMP/drill-src-trig"
+          cmp -s "$RUNNER_TEMP/drill-src-trig" "$RUNNER_TEMP/drill-tgt-trig"
+          docker exec -i "$SOURCE" mysql -uroot -pdisposable_root_password -N -B water_test -e "$rout_q" > "$RUNNER_TEMP/drill-src-rout"
+          docker exec -i "$TARGET" mysql -uwater_drill -pdisposable_drill_pw -N -B water_drill -e "$rout_q" > "$RUNNER_TEMP/drill-tgt-rout"
+          test -s "$RUNNER_TEMP/drill-src-rout"
+          cmp -s "$RUNNER_TEMP/drill-src-rout" "$RUNNER_TEMP/drill-tgt-rout"
+          echo "water-backup.sh unprivileged DEFINER-stripped restore drill verified tables, triggers, and routines."
       - name: Verify restored trigger metadata through a restricted worker
         env:
           TARGET: ${{ job.services.restore.id }}
