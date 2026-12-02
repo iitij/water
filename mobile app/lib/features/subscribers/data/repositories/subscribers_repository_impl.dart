@@ -1,3 +1,5 @@
+import 'package:uuid/uuid.dart';
+
 import '../../../../core/fouad/json_read.dart';
 import '../../../squares/domain/entities/square.dart';
 import '../../domain/entities/subscriber.dart';
@@ -8,8 +10,10 @@ import '../models/subscriber_model.dart';
 double _d(Object? v) => jDouble(v);
 
 class SubscribersRepositoryImpl implements SubscribersRepository {
-  SubscribersRepositoryImpl(this._remote);
+  SubscribersRepositoryImpl(this._remote, {Uuid uuid = const Uuid()})
+      : _uuid = uuid;
   final SubscribersRemoteDatasource _remote;
+  final Uuid _uuid;
 
   @override
   Future<List<Subscriber>> getSubscribers({String? query, int? squareId, SubscriberStatus? status, int? perPage}) =>
@@ -36,7 +40,11 @@ class SubscribersRepositoryImpl implements SubscribersRepository {
   }
 
   @override
-  Future<Subscriber> createSubscriber(Subscriber draft) => _remote.create(_payload(draft));
+  Future<Subscriber> createSubscriber(Subscriber draft) =>
+      _remote.create(<String, dynamic>{
+        ..._payload(draft),
+        'sync_uuid': _uuid.v4(),
+      });
 
   @override
   Future<Subscriber> updateSubscriber(Subscriber s) => _remote.update(s.id, _payload(s));
@@ -70,6 +78,7 @@ class SubscribersRepositoryImpl implements SubscribersRepository {
         'amount': amount,
         if (invoiceId != null) 'invoice_id': invoiceId,
         'payment_method': method,
+        'sync_uuid': _uuid.v4(),
         if (reason != null && reason.isNotEmpty) 'reason': reason,
       });
 }

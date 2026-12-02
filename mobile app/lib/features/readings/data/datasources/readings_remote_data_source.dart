@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../../../core/network/api_endpoints.dart';
 import '../../../../core/network/paginated_collection.dart';
@@ -99,18 +100,27 @@ class ReadingsRemoteDataSource {
     await _dio.delete<dynamic>(ApiEndpoints.reading(readingId));
   }
 
-  Future<Map<String, dynamic>> bulkIssueInvoices(List<int> readingIds) async {
+  Future<Map<String, dynamic>> bulkIssueInvoices(
+    List<int> readingIds, {
+    String? operationUuid,
+  }) async {
+    final supplied = operationUuid?.trim() ?? '';
+    final uuid = supplied.isNotEmpty ? supplied : const Uuid().v4();
+    final body = <String, dynamic>{
+      'ids': readingIds,
+      'operation_uuid': uuid,
+    };
     try {
       final response = await _dio.post<dynamic>(
         ApiEndpoints.readingBulkInvoice,
-        data: {'ids': readingIds},
+        data: body,
       );
       return _asMap(response.data);
     } on DioException catch (error) {
       if (error.response?.statusCode != 404) rethrow;
       final response = await _dio.post<dynamic>(
         ApiEndpoints.readingBulkIssueInvoices,
-        data: {'ids': readingIds},
+        data: body,
       );
       return _asMap(response.data);
     }

@@ -506,6 +506,7 @@ class ReadingsRepositoryImpl implements ReadingsRepository {
     }
     final response = await _remote.bulkIssueInvoices(
       readings.map((reading) => reading.id!).toList(growable: false),
+      operationUuid: _uuid.v4(),
     );
     final created = _asInt(response['invoices_created']) ??
         _asInt(response['created_count']) ??

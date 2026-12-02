@@ -93,6 +93,11 @@ class MetersRemoteDataSource {
     return _extractObject(response.data, keys: const ['subscriber', 'data']);
   }
 
+  Future<Map<String, dynamic>> fetchMeter(int meterId) async {
+    final response = await _dio.get<dynamic>('${ApiEndpoints.meters}/$meterId');
+    return _extractObject(response.data, keys: const ['meter', 'data']);
+  }
+
   Future<Map<String, dynamic>> saveMeter(
     Map<String, dynamic> payload, {
     int? meterId,

@@ -1,4 +1,5 @@
 import 'package:equatable/equatable.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../../../core/finance/finance_search.dart';
 import '../../../../core/utils/json_utils.dart';
@@ -175,20 +176,26 @@ class GenerateMeterInvoiceRequest extends Equatable {
     required this.meterId,
     this.includeReadings = true,
     this.notes,
+    this.operationUuid,
   });
 
   final int subscriberId;
   final int meterId;
   final bool includeReadings;
   final String? notes;
+  final String? operationUuid;
 
   /// جسم الطلب لـ `POST /api/invoices/generate-meter` (§2.3-38).
-  Map<String, dynamic> toJson() => <String, dynamic>{
-    'subscriber_id': subscriberId,
-    'meter_id': meterId,
-    'include_readings': includeReadings,
-    if (notes != null && notes!.isNotEmpty) 'notes': notes,
-  };
+  Map<String, dynamic> toJson() {
+    final supplied = operationUuid?.trim() ?? '';
+    return <String, dynamic>{
+      'subscriber_id': subscriberId,
+      'meter_id': meterId,
+      'include_readings': includeReadings,
+      'operation_uuid': supplied.isNotEmpty ? supplied : const Uuid().v4(),
+      if (notes != null && notes!.isNotEmpty) 'notes': notes,
+    };
+  }
 
   @override
   List<Object?> get props => <Object?>[
@@ -196,6 +203,7 @@ class GenerateMeterInvoiceRequest extends Equatable {
     meterId,
     includeReadings,
     notes,
+    operationUuid,
   ];
 }
 

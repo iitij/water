@@ -1,3 +1,5 @@
+import 'package:uuid/uuid.dart';
+
 import '../../../../core/error/failures.dart';
 import '../../../../core/finance/finance_api_client.dart';
 import '../../../../core/network/finance_endpoints.dart';
@@ -90,8 +92,14 @@ class InvoicesRemoteDataSource {
   }
 
   /// #37 `POST /api/invoices` — إنشاء يدوي (يطابق `CreateInvoice` في Filament).
-  Future<InvoiceModel> create(Map<String, dynamic> payload) =>
-      _mutate(() => _client.post(FinanceEndpoints.invoices, body: payload));
+  Future<InvoiceModel> create(Map<String, dynamic> payload) {
+    final body = Map<String, dynamic>.from(payload);
+    final supplied = body['operation_uuid']?.toString().trim() ?? '';
+    if (supplied.isEmpty) {
+      body['operation_uuid'] = const Uuid().v4();
+    }
+    return _mutate(() => _client.post(FinanceEndpoints.invoices, body: body));
+  }
 
   /// #38 `POST /api/invoices/generate-meter`
   Future<InvoiceModel> generateMeter(GenerateMeterInvoiceRequest request) =>
@@ -108,10 +116,17 @@ class InvoicesRemoteDataSource {
       _mutate(() => _client.put(FinanceEndpoints.invoice(id), body: payload));
 
   /// Online-only cancellation; the server requires an original posting.
-  Future<InvoiceModel> cancel(int id, String reason) => _mutate(
-    () => _client.post('${FinanceEndpoints.invoice(id)}/cancel',
-        body: <String, dynamic>{'reason': reason}),
-  );
+  Future<InvoiceModel> cancel(int id, String reason, {String? operationUuid}) {
+    final supplied = operationUuid?.trim() ?? '';
+    return _mutate(
+      () => _client.post('${FinanceEndpoints.invoice(id)}/cancel',
+          body: <String, dynamic>{
+            'reason': reason,
+            'operation_uuid':
+                supplied.isNotEmpty ? supplied : const Uuid().v4(),
+          }),
+    );
+  }
 
   /// #42 `DELETE /api/invoices/{id}`
   Future<void> delete(int id) async {

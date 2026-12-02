@@ -30,6 +30,10 @@ void main() {
       removedAt: any(named: 'removedAt'),
       initialReading: 100.25,
       pathNumber: 7,
+      subscriberId: 3,
+      installedAt: any(named: 'installedAt'),
+      status: 'active',
+      syncUuid: any(named: 'syncUuid'),
     )).thenAnswer((_) async => replacement);
 
     await tester.pumpWidget(MaterialApp(
@@ -63,6 +67,10 @@ void main() {
       removedAt: any(named: 'removedAt'),
       initialReading: any(named: 'initialReading'),
       pathNumber: any(named: 'pathNumber'),
+      subscriberId: any(named: 'subscriberId'),
+      installedAt: any(named: 'installedAt'),
+      status: any(named: 'status'),
+      syncUuid: any(named: 'syncUuid'),
     ));
 
     await tester.enterText(
@@ -88,6 +96,10 @@ void main() {
       removedAt: any(named: 'removedAt'),
       initialReading: 100.25,
       pathNumber: 7,
+      subscriberId: 3,
+      installedAt: any(named: 'installedAt'),
+      status: 'active',
+      syncUuid: any(named: 'syncUuid', that: matches(RegExp(r'^[0-9a-f-]{36}$'))),
     )).called(1);
   });
 }

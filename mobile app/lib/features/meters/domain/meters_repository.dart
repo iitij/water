@@ -19,6 +19,10 @@ abstract interface class MetersRepository {
     required String removedAt,
     required double initialReading,
     int? pathNumber,
+    int? subscriberId,
+    String? installedAt,
+    String status = 'active',
+    String? syncUuid,
   });
   Future<void> deleteMeter(int meterId);
   Future<({int deletedCount, int skippedCount})> bulkDeleteMeters(List<int> meterIds);

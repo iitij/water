@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../data/models/meter.dart';
 import '../../domain/meters_repository.dart';
@@ -25,6 +26,7 @@ class _MeterReplacementDialogState extends State<MeterReplacementDialog> {
   final _reason = TextEditingController();
   bool _saving = false;
   String? _error;
+  String? _syncUuid;
 
   @override
   void dispose() {
@@ -58,13 +60,19 @@ class _MeterReplacementDialogState extends State<MeterReplacementDialog> {
       _error = null;
     });
     try {
+      final today = DateTime.now().toIso8601String().split('T').first;
+      _syncUuid ??= const Uuid().v4();
       final replacement = await widget.repository.replaceMeter(
         meterId: widget.meter.id,
         uniqueCode: _code.text.trim(),
         pathNumber: _path.text.trim().isEmpty ? null : int.parse(_path.text.trim()),
         initialReading: double.parse(_initial.text.trim()),
         reason: _reason.text.trim(),
-        removedAt: DateTime.now().toIso8601String().split('T').first,
+        removedAt: today,
+        subscriberId: widget.meter.subscriberId,
+        installedAt: today,
+        status: widget.meter.status,
+        syncUuid: _syncUuid,
       );
       if (!mounted) return;
       Navigator.of(context).pop(replacement);
