@@ -272,7 +272,7 @@ class CashSessionApiTest extends TestCase
         $new = $this->postJson('/api/cash-sessions', [])->assertCreated()->json('cash_session.id');
         $payload = ['subscriber_id' => $this->subscriber->id, 'invoice_id' => $this->invoice->id,
             'cash_session_id' => $old, 'sync_uuid' => (string) Str::uuid(),
-            'amount' => '125.25', 'payment_method' => 'cash', 'payment_date' => today()->toDateString()];
+            'amount' => '125.25', 'payment_method' => 'cash', 'payment_date' => today('Asia/Aden')->toDateString()];
         $case = $this->postJson('/api/late-receipt-reviews', $payload)->assertSuccessful()->json('review.id');
         $this->postJson('/api/late-receipt-reviews', $payload)->assertSuccessful()->assertJsonPath('review.id', $case);
         $this->postJson('/api/late-receipt-reviews', array_replace($payload, ['amount' => '126.25']))->assertConflict();
@@ -284,14 +284,14 @@ class CashSessionApiTest extends TestCase
         $this->postJson("/api/late-receipt-reviews/{$case}/decide", $decision)->assertUnprocessable();
         $account = app(\App\Services\TreasuryRegisterService::class)->open($supervisor, [
             'code' => 'LATE-CASH', 'name' => 'Synthetic late cash treasury', 'channel' => 'cash',
-            'opening_on' => today()->toDateString(), 'opening_amount' => '0', 'opening_reference' => 'LATE-CASH-OPEN',
+            'opening_on' => today('Asia/Aden')->toDateString(), 'opening_amount' => '0', 'opening_reference' => 'LATE-CASH-OPEN',
             'opening_evidence' => 'Independent physical opening count',
         ]);
-        $clear = ['treasury_account_id' => $account['id'], 'received_on' => today()->toDateString(),
+        $clear = ['treasury_account_id' => $account['id'], 'received_on' => today('Asia/Aden')->toDateString(),
             'evidence_reference' => $decision['evidence_reference'], 'evidence' => $decision['evidence']];
         $clearUrl = "/api/late-receipt-reviews/{$case}/clear-cash";
         $this->postJson($clearUrl, $clear + ['amount' => '1.00'])->assertUnprocessable();
-        $this->postJson($clearUrl, array_replace($clear, ['received_on' => today()->subDay()->toDateString()]))->assertUnprocessable();
+        $this->postJson($clearUrl, array_replace($clear, ['received_on' => today('Asia/Aden')->subDay()->toDateString()]))->assertUnprocessable();
         $this->assertDatabaseCount('payments', 0);
         $this->assertDatabaseCount('treasury_postings', 0);
         $id = $this->postJson($clearUrl, $clear)->assertOk()->assertJsonPath('review.status', 'approved')
