@@ -14,6 +14,44 @@ final class FinancialPrivilegeEvidenceBundle
     public const ROLES = ['runtime', 'review', 'close'];
     private const MAX_AGE_SECONDS = 300;
 
+    /** Parse deployment-pinned Ed25519 public keys. Empty means close is disabled. */
+    public static function configuredPublicKeys(string $json): array
+    {
+        try {
+            $decoded = json_decode($json, false, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            throw new DomainException('privilege_evidence_trust_roots_invalid');
+        }
+        if (! $decoded instanceof \stdClass) {
+            throw new DomainException('privilege_evidence_trust_roots_invalid');
+        }
+        $encoded = get_object_vars($decoded);
+        if ($encoded === []) return [];
+
+        $roles = self::ROLES;
+        sort($roles, SORT_STRING);
+        $providedRoles = array_keys($encoded);
+        sort($providedRoles, SORT_STRING);
+        if ($providedRoles !== $roles) {
+            throw new DomainException('privilege_evidence_trust_roles_invalid');
+        }
+
+        $keys = [];
+        foreach ($roles as $role) {
+            $value = $encoded[$role];
+            $binary = is_string($value) ? base64_decode($value, true) : false;
+            if (! is_string($binary) || strlen($binary) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES
+                || base64_encode($binary) !== $value) {
+                throw new DomainException('privilege_evidence_public_key_invalid');
+            }
+            $keys[$role] = $binary;
+        }
+        if (count(array_unique($keys)) !== count(self::ROLES)) {
+            throw new DomainException('privilege_evidence_trust_roots_not_distinct');
+        }
+        return $keys;
+    }
+
     public function sign(array $observation, string $secretKey): array
     {
         $this->validate($observation);

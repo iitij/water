@@ -53,14 +53,57 @@ final class FinancialClosePrivilegeIntent
     private function consumeContext(array $context, string $challenge, array $envelopes,
         array $identities, array $keys, FinancialPrivilegeChallengeJournal $journal): array
     {
+        $trusted = $this->configuredTrustRoots();
         ksort($identities, SORT_STRING);
-        if ($identities !== $this->configuredIdentities()) {
+        if ($identities !== $trusted['identities']) {
             return ['bundle_verified' => false, 'challenge_consumed' => false,
                 'issues' => ['close_privilege_intent_identity_mismatch'],
                 'exclusive_entrypoints_verified' => false, 'closure_authorized' => false];
         }
+        ksort($keys, SORT_STRING);
+        if ($keys !== $trusted['public_keys']) {
+            return ['bundle_verified' => false, 'challenge_consumed' => false,
+                'issues' => ['close_privilege_intent_trust_root_mismatch'],
+                'exclusive_entrypoints_verified' => false, 'closure_authorized' => false];
+        }
         return $journal->consume($envelopes, $context + ['challenge' => $challenge],
             $identities, $keys, time());
+    }
+
+    /** Trusted roots are deployment configuration, never values from a command bundle. */
+    public function configuredTrustRoots(): array
+    {
+        $identities = $this->configuredIdentities();
+        ksort($identities, SORT_STRING);
+        $roles = ['close', 'review', 'runtime'];
+        if (array_keys($identities) !== $roles) {
+            throw new DomainException('close_privilege_trust_identities_unconfigured');
+        }
+        foreach ($identities as $identity) {
+            if (! is_string($identity) || ! preg_match('/\A[A-Za-z0-9_]+@[A-Za-z0-9_.:%-]+\z/', $identity)) {
+                throw new DomainException('close_privilege_trust_identities_unconfigured');
+            }
+        }
+        if (count(array_unique(array_map(static fn (string $identity): string =>
+            explode('@', $identity, 2)[0], $identities))) !== 3) {
+            throw new DomainException('close_privilege_trust_identities_not_distinct');
+        }
+
+        $keys = config('financial_candidate.close_privilege_public_keys', []);
+        if (! is_array($keys)) throw new DomainException('close_privilege_trust_roots_unconfigured');
+        ksort($keys, SORT_STRING);
+        if (array_keys($keys) !== $roles) {
+            throw new DomainException('close_privilege_trust_roots_unconfigured');
+        }
+        foreach ($keys as $key) {
+            if (! is_string($key) || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES) {
+                throw new DomainException('close_privilege_trust_roots_unconfigured');
+            }
+        }
+        if (count(array_unique($keys)) !== 3) {
+            throw new DomainException('close_privilege_trust_roots_not_distinct');
+        }
+        return ['identities' => $identities, 'public_keys' => $keys];
     }
 
     /** Bind the expected verifier identities to the actual worker configuration. */
@@ -108,6 +151,7 @@ final class FinancialClosePrivilegeIntent
             || config('database.financial_close_worker') !== true || DB::getDriverName() !== 'mysql') {
             throw new DomainException('close_privilege_intent_invalid');
         }
+        $this->configuredTrustRoots();
         $report = $this->diagnostic->inspectLocked($actor, $periodId, $now);
         $inventory = $report['readiness_inventory'];
         if (! $this->proof->authorize('water', $action === 'freeze' ? 'request' : $action, (int) $actor->id)

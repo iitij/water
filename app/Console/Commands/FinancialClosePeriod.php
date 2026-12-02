@@ -37,7 +37,7 @@ final class FinancialClosePeriod extends Command
         {--transition= : Expected close transition (freeze|prepare|approve) when generating intent}
         {--challenge= : One-use challenge hex issued by the verifier journal}
         {--challenge-db= : SQLite privilege challenge journal file path}
-        {--bundle= : JSON file containing signed envelopes, identities and base64 public_keys}';
+        {--bundle= : JSON file containing signed envelopes only; trust roots come from deployment config}';
 
     protected $description = 'Inspect close readiness or execute a certified period close transition on the isolated close worker';
 
@@ -171,23 +171,16 @@ final class FinancialClosePeriod extends Command
         }
         $raw = file_get_contents($bundlePath);
         $decoded = is_string($raw) ? json_decode($raw, true) : null;
-        if (! is_array($decoded) || ! is_array($decoded['envelopes'] ?? null)
-            || ! is_array($decoded['identities'] ?? null) || ! is_array($decoded['public_keys'] ?? null)) {
-            throw new DomainException('close_privilege_verification_required');
+        if (! is_array($decoded) || array_keys($decoded) !== ['envelopes']
+            || ! is_array($decoded['envelopes'])) {
+            throw new DomainException('close_privilege_bundle_invalid');
         }
-        $keys = [];
-        foreach ($decoded['public_keys'] as $role => $b64) {
-            $binary = is_string($b64) ? base64_decode($b64, true) : false;
-            if (! is_string($binary)) {
-                throw new DomainException('close_privilege_verification_required');
-            }
-            $keys[$role] = $binary;
-        }
+        $trust = $intent->configuredTrustRoots();
         $pdo = new PDO('sqlite:'.$challengeDb, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
         $journal = new FinancialPrivilegeChallengeJournal($pdo);
         return [new FinancialClosePrivilegeVerification(
             $intent, $journal, $deployment, $revision, $challenge,
-            $decoded['envelopes'], $decoded['identities'], $keys,
+            $decoded['envelopes'], $trust['identities'], $trust['public_keys'],
         ), $pdo];
     }
 }

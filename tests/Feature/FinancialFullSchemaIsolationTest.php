@@ -7152,6 +7152,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $prepareActor = \App\Models\User::query()->findOrFail($principals['bytes']->id);
                         $approveActor = \App\Models\User::query()->findOrFail($principals['approve']->id);
                         $revisionSha = (string) getenv('WATER_QA_REVISION');
+                        $closeTrustKeysPrior = config('financial_candidate.close_privilege_public_keys', []);
                         $realPairs = [];
                         $realKeys = [];
                         $realIdentities = [];
@@ -7160,6 +7161,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $realKeys[$role] = sodium_crypto_sign_publickey($realPairs[$role]);
                             $realIdentities[$role] = 'water_full_'.$role.'@%';
                         }
+                        config(['financial_candidate.close_privilege_public_keys' => $realKeys]);
+                        $expectedTrustKeys = $realKeys;
+                        ksort($expectedTrustKeys, SORT_STRING);
+                        $this->assertSame($expectedTrustKeys,
+                            \App\Services\FinancialPrivilegeEvidenceBundle::configuredPublicKeys(
+                                json_encode(array_map('base64_encode', $realKeys), JSON_THROW_ON_ERROR)));
+                        $this->assertSame([], \App\Services\FinancialPrivilegeEvidenceBundle::configuredPublicKeys('{}'));
                         $prepareBundle = function (\App\Models\User $commandActor, string $transition, array $cmd) use (
                             $use, $intentReal, $januaryPeriodId, $realCloseCutoff, $revisionSha, $closeJournal, $captureReal, $realPairs, $realIdentities, $realKeys, $bundlePath
                         ): array {
@@ -7178,11 +7186,9 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             $use('close');
                             app('auth')->forgetGuards();
                             $this->actingAs($commandActor, 'sanctum');
-                            $bundlePayload = [
-                                'envelopes' => $envelopes,
-                                'identities' => $realIdentities,
-                                'public_keys' => array_map('base64_encode', $realKeys),
-                            ];
+                            // Public keys and expected identities are pinned in deployment config;
+                            // the transport file carries signed observations only.
+                            $bundlePayload = ['envelopes' => $envelopes];
                             file_put_contents($bundlePath, json_encode($bundlePayload, JSON_THROW_ON_ERROR));
                             return [$context, new \App\Services\FinancialClosePrivilegeVerification(
                                 $intentReal, $closeJournal, 'full_schema_real_close', $revisionSha,
@@ -7214,6 +7220,25 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $realFreezeCmd = ['uuid' => $realFreezeUuid, 'version' => $startVersion,
                             'reason' => 'Certified real January close freeze'];
                         [$freezeCtx, $freezeVerify] = $prepareBundle($freezeActor, 'freeze', $realFreezeCmd);
+                        $freezeBundle = json_decode((string) file_get_contents($bundlePath), true, 512, JSON_THROW_ON_ERROR);
+                        $forgedKeys = $realKeys;
+                        $forgedPair = sodium_crypto_sign_keypair();
+                        $forgedKeys['runtime'] = sodium_crypto_sign_publickey($forgedPair);
+                        $forgedVerify = new \App\Services\FinancialClosePrivilegeVerification(
+                            $intentReal, $closeJournal, 'full_schema_real_close', $revisionSha,
+                            $freezeCtx['challenge'], $freezeBundle['envelopes'], $realIdentities, $forgedKeys);
+                        try {
+                            (new FinancialCloseCoordinator(new FinancialClosePolicy(), $readinessProof, $forgedVerify))
+                                ->execute('water', '2027-01', 'freeze', (int) $freezeActor->id, $realFreezeCmd, $realCloseCutoff);
+                            $this->fail('Caller-supplied close public key was accepted.');
+                        } catch (DomainException $error) {
+                            $this->assertSame('close_privilege_verification_rejected:close_privilege_intent_trust_root_mismatch',
+                                $error->getMessage());
+                        }
+                        $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId,
+                            'state' => 'OPEN', 'version' => $startVersion]);
+                        $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'active_freeze_uuid' => null]);
+
                         $frozenReal = (new FinancialCloseCoordinator(new FinancialClosePolicy(), $readinessProof, $freezeVerify))
                             ->execute('water', '2027-01', 'freeze', (int) $freezeActor->id, $realFreezeCmd, $realCloseCutoff);
                         $this->assertSame('FROZEN', $frozenReal['current_state']);
@@ -7239,7 +7264,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $realApproveCmd = ['uuid' => $realApproveUuid, 'version' => $startVersion + 2,
                             'attempt_uuid' => $realFreezeUuid, 'snapshot_hash' => $preparedHash];
                         [$approveCtx, $approveVerify] = $prepareBundle($approveActor, 'approve', $realApproveCmd);
-                        $this->artisan('financial:close', [
+                        $approveCommand = [
                             'action' => 'approve',
                             'month' => '2027-01',
                             '--actor' => (string) $approveActor->id,
@@ -7252,7 +7277,17 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             '--challenge' => $approveCtx['challenge'],
                             '--challenge-db' => $closeDbPath,
                             '--bundle' => $bundlePath,
-                        ])->assertExitCode(0);
+                        ];
+                        $trustedBundleBytes = file_get_contents($bundlePath);
+                        $untrustedBundle = json_decode((string) $trustedBundleBytes, true, 512, JSON_THROW_ON_ERROR);
+                        $untrustedBundle['public_keys'] = array_map('base64_encode', $realKeys);
+                        $untrustedBundle['identities'] = $realIdentities;
+                        file_put_contents($bundlePath, json_encode($untrustedBundle, JSON_THROW_ON_ERROR));
+                        $this->artisan('financial:close', $approveCommand)->assertExitCode(1);
+                        $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId,
+                            'state' => 'FROZEN', 'version' => $startVersion + 2]);
+                        file_put_contents($bundlePath, (string) $trustedBundleBytes);
+                        $this->artisan('financial:close', $approveCommand)->assertExitCode(0);
 
                         $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId, 'state' => 'CLOSED', 'version' => $startVersion + 3]);
                         $this->assertDatabaseCount('financial_period_closures', 3);
@@ -7291,6 +7326,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         unset($closeJournal, $closeStore);
                         @unlink($closeDbPath);
                         @unlink($bundlePath);
+                        config(['financial_candidate.close_privilege_public_keys' => $closeTrustKeysPrior]);
                         config($switchPrior);
                         $use('runtime');
                         app('auth')->forgetGuards();

@@ -20,6 +20,8 @@ return [
     // Deployment-controlled; never sufficient to establish current trust or authorize a posting.
     'refund_source_archived_public_keys' => \App\Services\RefundSourceSignatureVerifier::configuredArchivedKeys(
         env('WATER_REFUND_SOURCE_ARCHIVED_PUBLIC_KEYS_JSON', '{}')),
+    'close_privilege_public_keys' => \App\Services\FinancialPrivilegeEvidenceBundle::configuredPublicKeys(
+        env('WATER_CLOSE_PRIVILEGE_PUBLIC_KEYS_JSON', '{}')),
     'active_held_release' => env('WATER_CANDIDATE_ACTIVE_HELD_RELEASE', false),
     'invoices' => env('WATER_CANDIDATE_INVOICES', false),
     // Fixed HTTPS endpoint on separately deployed source verifier; never a caller-supplied URL.
