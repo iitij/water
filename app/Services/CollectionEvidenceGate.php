@@ -15,17 +15,31 @@ use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
  */
 final class CollectionEvidenceGate
 {
+    /**
+     * The legacy unbound path exists only for isolated tests and local
+     * development. A missing financial scope must never silently turn a
+     * staging/production evidence write into an ordinary database transaction.
+     */
+    public static function legacyFallbackAllowed(string $environment, bool $candidate, bool $scopeExists): bool
+    {
+        return ! $candidate && ! $scopeExists && in_array($environment, ['testing', 'local'], true);
+    }
+
     public function run(User $actor, callable $authorize, callable $work,?int $verifier=null): array
     {
         $candidate = $verifier!==null || config('database.financial_http_write_worker') === true
             || config('financial_candidate.collection_evidence') === true;
-        if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
+        $scopeExists = DB::table('financial_scopes')->where('scope_key', 'water')->exists();
+        if (self::legacyFallbackAllowed(app()->environment(), $candidate, $scopeExists)) {
             return DB::transaction(function () use ($actor, $work): array {
                 if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
                     throw new ConflictHttpException('financial_scope_configured_retry');
                 }
                 return $work($actor);
             }, 3);
+        }
+        if (! $scopeExists) {
+            throw new ConflictHttpException('financial_scope_not_configured');
         }
         abort_unless(app()->environment(['testing', 'staging']), 503);
         $now = now()->toDateTimeImmutable();
