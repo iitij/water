@@ -8,6 +8,7 @@ on:
       - 'app/Services/CollectionEvidenceGate.php'
       - 'app/Services/FinancialCandidateEntryPolicy.php'
       - 'app/Services/Prospective*Entry.php'
+      - 'app/Http/Controllers/Api/PaymentController.php'
       - 'app/Models/Tariff.php'
       - 'app/Http/Middleware/Financial*'
       - 'bootstrap/app.php'
@@ -99,6 +100,7 @@ jobs:
           php -l app/Services/ProspectiveRefundEntry.php
           php -l app/Services/ProspectiveSubscriberTransferEntry.php
           php -l app/Services/ProspectiveHandoverEntry.php
+          php -l app/Http/Controllers/Api/PaymentController.php
           php -l tests/Feature/FinancialFullSchemaIsolationTest.php
           php -l tests/Unit/FinancialCloseReadinessProofSourceTest.php
           php -l tests/Unit/CollectionEvidenceGatePolicyTest.php
