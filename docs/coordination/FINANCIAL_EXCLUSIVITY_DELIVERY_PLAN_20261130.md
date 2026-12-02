@@ -571,3 +571,8 @@ Expose the six explicit review actions in a dedicated Filament page admitted by 
 ## Signed review rejection coverage for all remaining operations (2026-12-02)
 
 Extend the real full-schema review endpoint fixture to reject authenticated requests for fully handed-over custody, settled held lot and fully recovered shortage (proposal and approval), plus signed self-approval of the transit proposal. Compare review documents, ledger, treasury, registry and close state before/after. No synthetic outstanding balances are introduced into the existing cutoff fixture. Positive signed transport for the remaining four actions and live browser/host remain outstanding; the positive underlying writer scenarios are separate. CI pending; no production changes.
+
+
+## Positive signed review transport integration (2026-12-02)
+
+Use existing integrated custody, held-liability and partially recovered shortage fixtures to exercise positive signed requests through the fixed review HTTP boundary and real document writers on SQLite/MySQL. Preserve existing replay, source, independence, reconciliation and no-posting assertions. Explicitly substitute only the DB-grant boundary in these disposable migration-account fixtures, checking the same PDO, gate and transaction; this is not evidence of positive acceptance under the restricted MySQL account. The separate full-schema fixture exercises actual restricted credentials for transit and settled-source rejection. Remaining positive restricted-account acceptance and live browser/host verification are not claimed. CI pending.

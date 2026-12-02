@@ -56,6 +56,58 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         ]);
     }
 
+    /** Transport integration on disposable schema fixtures. Only the grant
+     * boundary is substituted: actual grant isolation is tested separately
+     * on the dedicated MySQL review worker. Never use this binding in staging. */
+    private function signedReviewDocument(User $actor, string $action, int $id, array $data): array
+    {
+        $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$data);
+        $pair=sodium_crypto_sign_keypair();
+        $settings=['database.financial_review_worker'=>true,'database.financial_close_worker'=>false,
+            'database.financial_refund_verifier_worker'=>false,'database.financial_bank_import_worker'=>false,
+            'database.financial_front_read_worker'=>false,'database.financial_http_write_worker'=>false,
+            'database.financial_admin_bridge_worker'=>true,
+            'financial_candidate.admin_action_secret_key'=>base64_encode(sodium_crypto_sign_secretkey($pair)),
+            'financial_candidate.admin_action_public_key'=>base64_encode(sodium_crypto_sign_publickey($pair)),
+            'financial_candidate.admin_action_audience'=>'qa-review-transport'];
+        $old=[];
+        foreach ($settings as $key=>$value) $old[$key]=config($key);
+        $boundary=\App\Services\FinancialReviewExecutionBoundary::class;
+        $original=app($boundary);
+        try {
+            config($settings);
+            $proof=\App\Services\FinancialAdminActionProof::sign($actor,$intent);
+            config(['database.financial_admin_bridge_worker'=>false,'financial_candidate.admin_action_secret_key'=>null]);
+            app()->instance($boundary,new class {
+                public function enter(): int
+                {
+                    if (DB::transactionLevel()!==0) throw new \LogicException('Unexpected transaction.');
+                    return spl_object_id(DB::connection()->getPdo());
+                }
+                public function assertLocked(int $connection): void
+                {
+                    if (DB::transactionLevel()!==1 || spl_object_id(DB::connection()->getPdo())!==$connection)
+                        throw new \LogicException('Review connection or transaction changed.');
+                    FinancialWriteGate::currentContext();
+                }
+            });
+            $request=\Illuminate\Http\Request::create('/'.$intent['path'],'POST',[],[],[],
+                ['CONTENT_TYPE'=>'application/json','HTTP_X_WATER_ADMIN_ACTION'=>$proof],
+                json_encode($intent['body'],JSON_THROW_ON_ERROR));
+            $response=app(\App\Http\Middleware\FinancialHttpProcessBoundary::class)->handle($request,
+                fn()=>throw new \LogicException('Review dispatched general routing.'));
+            $this->assertSame(200,$response->getStatusCode(),$response->getContent());
+            $result=$response->getData(true);
+            $this->assertFalse($result['closure_authorized']);
+            return $result;
+        } finally {
+            app()->instance($boundary,$original);
+            config($old);
+            app('auth')->forgetGuards();
+            \Laravel\Sanctum\Sanctum::actingAs($actor);
+        }
+    }
+
     private function nowAt(): DateTimeImmutable
     {
         return new DateTimeImmutable('2026-11-25T08:30:00.123456Z');
@@ -10310,8 +10362,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
             999999999, '2026-12-03', 'QA-CUSTODY-TERMS', $custodyHash));
         $this->rejects('carry_custody_variance_requires_proof', fn () => $transitTerms->proposeCustody($receiver,
             (int) $shortSession->id, '2026-12-03', 'QA-CUSTODY-TERMS', $custodyHash));
-        $custodyIssued = $transitTerms->proposeCustody($receiver, (int) $session->id, '2026-12-03',
-            'QA-CUSTODY-TERMS', $custodyHash);
+        $custodyIssued = $this->signedReviewDocument($receiver,'carry_custody_propose',(int)$session->id,[
+            'due_on'=>'2026-12-03','reference'=>'QA-CUSTODY-TERMS','document_hash'=>$custodyHash]);
         $this->assertTrue($custodyIssued['created']);
         $this->assertFalse($custodyIssued['closure_authorized']);
         $this->assertFalse($transitTerms->proposeCustody($receiver, (int) $session->id, '2026-12-03',
@@ -10322,7 +10374,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($collector,
             $custodyIssued['proposal_id'], $custodyIssued['proposal_hash']));
         \Laravel\Sanctum\Sanctum::actingAs($reviewer);
-        $custodyApproved = $transitTerms->approve($reviewer, $custodyIssued['proposal_id'], $custodyIssued['proposal_hash']);
+        $custodyApproved = $this->signedReviewDocument($reviewer,'carry_approve',$custodyIssued['proposal_id'],
+            ['proposal_hash'=>$custodyIssued['proposal_hash']]);
         $this->assertTrue($custodyApproved['created']);
         $this->assertFalse($custodyApproved['closure_authorized']);
         $this->assertFalse($transitTerms->approve($reviewer, $custodyIssued['proposal_id'], $custodyIssued['proposal_hash'])['created']);
@@ -10335,8 +10388,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
             'liability:lot-'.$lot, (int) $sender->id, '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash));
         $this->rejects('carry_terms_responsible_user_required', fn () => $transitTerms->proposeLiability($receiver,
             $liabilityKey, 0, '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash));
-        $liabilityIssued = $transitTerms->proposeLiability($receiver, $liabilityKey, (int) $sender->id,
-            '2026-12-03', 'QA-LIABILITY-TERMS', $liabilityHash);
+        $liabilityIssued = $this->signedReviewDocument($receiver,'carry_liability_propose',(int)$sender->id,[
+            'source_key'=>$liabilityKey,'due_on'=>'2026-12-03','reference'=>'QA-LIABILITY-TERMS','document_hash'=>$liabilityHash]);
         $this->assertTrue($liabilityIssued['created']);
         $this->assertFalse($liabilityIssued['closure_authorized']);
         $this->assertFalse($transitTerms->proposeLiability($receiver, $liabilityKey, (int) $sender->id,
@@ -10347,7 +10400,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->rejects('carry_terms_review_independence', fn () => $transitTerms->approve($sender,
             $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash']));
         \Laravel\Sanctum\Sanctum::actingAs($reviewer);
-        $liabilityApproved = $transitTerms->approve($reviewer, $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash']);
+        $liabilityApproved = $this->signedReviewDocument($reviewer,'carry_approve',$liabilityIssued['proposal_id'],
+            ['proposal_hash'=>$liabilityIssued['proposal_hash']]);
         $this->assertTrue($liabilityApproved['created']);
         $this->assertFalse($liabilityApproved['closure_authorized']);
         $this->assertFalse($transitTerms->approve($reviewer, $liabilityIssued['proposal_id'], $liabilityIssued['proposal_hash'])['created']);
@@ -15705,7 +15759,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         \Laravel\Sanctum\Sanctum::actingAs($proposer);
         $this->rejects('recoverable_document_input', fn () => $writer->propose($proposer, $sessionId,
             '2026-02-30', 'QA-DEBT-DOCUMENT', $hash));
-        $proposal = $propose($proposer);
+        $proposal = $this->signedReviewDocument($proposer,'recoverable_propose',$sessionId,[
+            'due_on'=>'2026-12-03','reference'=>'QA-DEBT-DOCUMENT','document_hash'=>$hash]);
         $this->assertTrue($proposal['created']);
         $this->assertSame(80, $proposal['amount_minor']);
         $this->assertFalse($proposal['closure_authorized']);
@@ -15717,7 +15772,8 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->rejects('recoverable_collector_independence', fn () => $writer->approve($collector, $sessionId, $proposal['proposal_hash']));
         \Laravel\Sanctum\Sanctum::actingAs($reviewer);
         $this->rejects('recoverable_proposal_missing_or_changed', fn () => $writer->approve($reviewer, $sessionId, str_repeat('f', 64)));
-        $approved = $writer->approve($reviewer, $sessionId, $proposal['proposal_hash']);
+        $approved = $this->signedReviewDocument($reviewer,'recoverable_approve',$sessionId,
+            ['proposal_hash'=>$proposal['proposal_hash']]);
         $this->assertTrue($approved['created']);
         $this->assertSame(80, $approved['candidate']['closing_minor']);
         $this->assertSame(80, $approved['candidate']['recognized_minor']);
