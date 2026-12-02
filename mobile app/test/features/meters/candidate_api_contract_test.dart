@@ -207,8 +207,14 @@ void main() {
       invoicesDs.update(71, <String, dynamic>{'total_amount': 1}),
       throwsA(isA<UnexpectedFailure>()),
     );
-    await expectLater(invoicesDs.recalculate(71), throwsA(isA<UnexpectedFailure>()));
-    await expectLater(invoicesDs.bulkRecalculate([71]), throwsA(isA<UnexpectedFailure>()));
+    await expectLater(
+      invoicesDs.recalculate(71),
+      throwsA(isA<UnexpectedFailure>()),
+    );
+    await expectLater(
+      invoicesDs.bulkRecalculate([71]),
+      throwsA(isA<UnexpectedFailure>()),
+    );
     expect(sentBodies.containsKey('invoices/generate-meter'), isFalse);
     expect(sentBodies.containsKey('invoices'), isFalse);
     expect(sentBodies.containsKey('invoices/71'), isFalse);
