@@ -755,3 +755,38 @@ No Actions run or commit status was visible for `b0742b8` when this checkpoint w
 4. Independent permanent close: the candidate's signed challenge mechanics and fail-closed gates are test evidence, not proof of an independently owned staging verifier/journal, distinct OS/service identities, durable challenge storage, or real two-person close. No real close is authorized.
 
 No Namecheap staging command, migration, data write, backup schedule change, production configuration change, or deployment was performed. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances. Production remains unchanged.
+
+
+## Current execution checkpoint — 2026-12-03
+
+The live PR metadata was re-read before continuing:
+- PR #202 remains open, draft and unmerged; branch `release/resume-175-final-accounting-integration`, base `main` at `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+- Current code/test head after the targeted fixture correction: `9149aa0e992cda0d8759ffc86e4740c2cf4a8655`.
+- Accepted #201 is `e150d285512cbf94854a80b6ad466fee1bd6959c`. Comparison confirms #201 → current head is 1,122 commits ahead, zero behind, merge base exactly #201. The approved #175 → #201 segment remains exactly 40 commits. No excluded #176–#190, #192–#194, or foundation branch was introduced.
+- GitHub currently reports the PR as not mergeable; do not merge. The branch remains the only active candidate.
+
+### Current-head CI observation before the latest test-only correction
+
+On prior head `b87ba421a42f76d2e165fc0303cdddb8cb260406`:
+- Review worker isolation [46971623709](https://github.com/iitij/water/actions/runs/46971623709) — success.
+- Isolated MySQL backup/restore [46971623715](https://github.com/iitij/water/actions/runs/46971623715) — success.
+- Financial full-schema worker isolation [46971623763](https://github.com/iitij/water/actions/runs/46971623763) — still in progress at last observation. Close-gate, collection fallback, automatic-only invoice, refund signature tests, schema migration and restricted grant provisioning steps passed; the real-schema/close-worker step was still running, and the closed-fixture/reading-attachment restore step had not started.
+- Final accounting integration [46971623823](https://github.com/iitij/water/actions/runs/46971623823) — failed on both SQLite and MySQL in `CashSessionApiTest::test_late_receipt_review_requires_independent_verified_handover_and_posts_once`: 15 tests, 205 assertions, one failure per engine. The failing request returned 422 with the validation that the cash receipt date must not precede the approved original till close or treasury opening.
+
+### Root cause and narrow correction
+
+The failing test used Laravel `today()` (default UTC) for payment date, treasury opening date, and receipt date. The production service correctly compares the close timestamp after conversion to the business timezone `Asia/Aden`. The CI run occurred at 21:12 UTC, already after midnight in Aden; the test therefore supplied the previous Aden business date and violated the intended cutoff. This is a test-fixture timezone mismatch, not a reason to weaken the financial date guard.
+
+Commit `9149aa0e992cda0d8759ffc86e4740c2cf4a8655` changes only the four date expressions inside that one test to use `today('Asia/Aden')`, including the negative prior-day case. No application service, database migration, production setting, or user data was changed.
+
+No workflow run or commit status was attached to `9149aa0` at the last check. The correction is not yet validated. The next required run is the affected accounting integration workflow on this head; do not rerun the already-green review-isolation or restore workflows solely to refresh badges. The full-schema workflow on `b87ba42` is separate and must be observed to completion before its result is recorded.
+
+### Release gates remain NOT APPROVED
+
+1. Shortage/commitments: synthetic source and carry scenarios exist, but actual dated source documents, approvals, recoverability/loss decisions, owner/due-date evidence and adjacent-period roll-forward have not been demonstrated on staging. Do not invent balances or liabilities.
+2. Writer exclusivity: the actual API/Filament paths have targeted guards, but exhaustive Flutter, remaining Filament, CLI, queue, scheduled task and raw-SQL inventory plus effective runtime/review/close grants are not independently certified. The strict flags `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, and `closure_authorized` remain false. Flutter invoice affordances and retained legacy endpoints remain explicit audit items.
+3. Integrated cycle: the current-head SQLite/MySQL run failed only at the Aden-date fixture described above; rerun that affected workflow on `9149aa0` and record its actual result.
+4. Independent close: synthetic signed three-role CI flow is not proof of a separately owned staging verifier/journal, distinct OS/service identities, trusted external public keys, durable one-use challenge storage, or a real two-person close. The real close must remain fail-closed.
+5. Hosting: no full Water staging deployment/verification has been established. Namecheap cPanel SSH authorization, staging routing/credentials/TLS, actual migration-impact inspection, scheduled backup/retention and full restore of MySQL rows/routines/triggers plus reading attachments remain open. G2–G6 and production handover remain open.
+
+No staging or production workflow was dispatched, no migration or database write was performed, and no production setting changed. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances.
