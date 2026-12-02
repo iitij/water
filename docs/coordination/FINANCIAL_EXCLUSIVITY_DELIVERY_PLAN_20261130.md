@@ -650,3 +650,18 @@ The current diagnostic still reports strict flags false and known held-release/r
 At code head `c48e0e60b3ce25e29cff1dcfb91a291337fefed2`, PR #202 is open/draft/unmerged. #175-to-#201 remains exactly 40 commits; #201 to candidate is 1,081 ahead, zero behind, merge base #201. Base `main` is `0681c12f47d6b542c35d6d487a2bb810762bfb16`. No Actions workflow run or commit status exists for `ffc6b46` or `c48e0e6`; only unrelated `reject-removed-feature` check 46933940184 succeeded. Prior green workflows 46922709853, 46922710078, 46922710075 and 46922709890 are on `70b84f1` and do not validate this change. Run the affected full-schema workflow on the new code before acceptance; do not refresh unrelated suites.
 
 Namecheap audit remains undispatched pending the documented cPanel SSH authorization and `NAMECHEAP_SSH_PRIVATE_KEY` secret. No full application staging workflow is present; the PDF browser trial is not staging. Production remains unchanged and close approval is not authorized.
+
+## Two-phase close proof sequencing (2026-12-02)
+
+A code review found a circular dependency: the close-intent endpoint required `runtime_privileges_verified` before issuing the challenge that gathers signed observations from runtime, review and close workers. The final transition also needs a distinct period-readiness decision.
+
+The candidate now separates:
+1. **Before challenge:** certify the observed writer inventory, raw-SQL boundary, entrypoint coverage, zero direct financial DML, no unclassified rights and acceptance of every known operational gap.
+2. **After challenge consumption:** derive runtime privilege verification only from the coordinator's successful one-use three-role signature verification.
+3. **Before each non-abort transition:** after the action-specific period evidence and immutable snapshot/carry checks pass under the locked transaction, apply the final close gate. Abort recovery and read-only approval replay remain separate.
+
+Commits: `15384a5`, `e8bbc41`, `a6d465a`. Five unit tests were added for pre-challenge/final gate separation and fail-closed behavior.
+
+The current diagnostic has not produced the required raw-SQL/entrypoint/complete-writer certification, and the held-cash release and signed-refund restricted-execution gaps remain unaccepted. The pre-challenge gate therefore still rejects the real candidate. This is not a close approval.
+
+No Actions workflow run or commit status was found for head `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`; the new unit tests and affected full-schema workflow are pending. Previous green runs on ancestor `70b84f1` remain historical evidence only. No staging or production operation was dispatched; no database or application data was changed.
