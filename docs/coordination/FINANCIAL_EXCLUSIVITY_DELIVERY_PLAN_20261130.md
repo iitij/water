@@ -675,3 +675,11 @@ Closed a legacy bypass: an absent `financial_scopes.water` row plus disabled can
 Added `CollectionEvidenceGatePolicyTest` (2 tests) and wired it plus `FinancialCloseReadinessProofSourceTest` (5 tests) into `financial-full-schema-isolation.yml`, including PHP lint. The workflow is configured to run them, but no run/status is available on current head `a57afbdd09b7cd99f8736d254cb1da3fa70ae004`.
 
 Current candidate blockers remain: raw SQL and entrypoint exclusivity have not been independently certified; held-cash release and signed-refund restricted execution remain unaccepted; actual shortage/carry source documents and adjacent-period proof on staging are absent; current-head SQLite/MySQL integration and MySQL restore have not been rerun for the affected changes; independent verifier/journal ownership and full staging restore remain unproven. Production is unchanged.
+
+## Actual collection API surface and production boundary (2026-12-02)
+
+Route inspection confirmed the active API entrypoints: `POST /api/noncash-claims`, `POST /api/noncash-claims/{id}/reject`, `POST /api/late-receipt-reviews`, `POST /api/late-receipt-reviews/{id}/decide`, plus the claim clear and late-review cash/bank clear endpoints. Submit/reject operations delegate to the evidence-gated services; clear and settlement decisions delegate to `ProspectiveSettlementEntry` and the dedicated gated posting writers. The late-review decision controller routes through `ProspectiveSettlementEntry::decide`, so HTTP does not bypass the shared boundary.
+
+Production is still intentionally not enabled: `CollectionEvidenceGate` allows the period-gated candidate only in testing/staging, `ProspectiveSettlementEntry::enabled` is testing/staging-only, and `FinancialReviewDocuments::canAccess` is also testing/staging-only. These controls must not be relaxed until a complete Namecheap staging deployment proves separate runtime/review/close identities, restricted posting routines, TLS/authority transport and backup/restore. No production route, flag, database or data was changed.
+
+The route/service review is targeted, not a certification of every Filament, CLI, queue and raw-SQL writer. The diagnostic's complete-writer and entrypoint flags remain false; do not treat this route sample as full writer coverage.
