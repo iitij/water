@@ -159,6 +159,27 @@ final class FinancialClosePeriod extends Command
     }
 
     /** @return array{0: FinancialClosePrivilegeVerification, 1: PDO} */
+    private function protectedEvidenceFile(string $path): string
+    {
+        if (is_link($path) || ! is_file($path)) {
+            throw new DomainException('close_privilege_evidence_file_unprotected');
+        }
+        $realPath = realpath($path);
+        $applicationRoot = realpath(base_path());
+        if (! is_string($realPath) || ! is_string($applicationRoot)) {
+            throw new DomainException('close_privilege_evidence_file_unprotected');
+        }
+        $rootPrefix = rtrim($applicationRoot, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
+        if ($realPath === $applicationRoot || str_starts_with($realPath, $rootPrefix)) {
+            throw new DomainException('close_privilege_evidence_file_unprotected');
+        }
+        $permissions = fileperms($realPath);
+        if (! is_int($permissions) || ($permissions & 0777) !== 0600) {
+            throw new DomainException('close_privilege_evidence_file_unprotected');
+        }
+        return $realPath;
+    }
+
     private function buildVerification(FinancialClosePrivilegeIntent $intent): array
     {
         $deployment = (string) ($this->option('deployment') ?? '');
@@ -166,8 +187,19 @@ final class FinancialClosePeriod extends Command
         $challenge = strtolower(trim((string) ($this->option('challenge') ?? '')));
         $challengeDb = (string) ($this->option('challenge-db') ?? '');
         $bundlePath = (string) ($this->option('bundle') ?? '');
-        if ($challengeDb === '' || ! is_file($challengeDb) || $bundlePath === '' || ! is_file($bundlePath)) {
+        if ($challengeDb === '' || $bundlePath === '') {
             throw new DomainException('close_privilege_verification_required');
+        }
+        // The verifier journal and signed bundle are provisioned files, not
+        // application artifacts. Never accept a journal or proof stored under
+        // the application tree, a symlink, or a group/world-readable file.
+        $challengeDb = $this->protectedEvidenceFile($challengeDb);
+        $bundlePath = $this->protectedEvidenceFile($bundlePath);
+        $challengeStat = stat($challengeDb);
+        $bundleStat = stat($bundlePath);
+        if (! is_array($challengeStat) || ! is_array($bundleStat)
+            || ($challengeStat['dev'] === $bundleStat['dev'] && $challengeStat['ino'] === $bundleStat['ino'])) {
+            throw new DomainException('close_privilege_evidence_file_unprotected');
         }
         $raw = file_get_contents($bundlePath);
         $decoded = is_string($raw) ? json_decode($raw, true) : null;

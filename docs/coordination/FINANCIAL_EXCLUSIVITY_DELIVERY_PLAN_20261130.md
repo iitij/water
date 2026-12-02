@@ -586,3 +586,26 @@ The b9d1c60 integration failed on both engines with HTTP 409. The test enabled t
 ## Certified close cutoff observation correction (2026-12-02)
 
 At c0d5922 integration and review isolation passed, but full-schema MySQL failed at 3645 assertions with close_privilege_intent_state_unverified, including cash_period_balances_unmatched, cutoff_account_movements_unmatched, and missing candidate manifest (46789310404). The test performs a late January signed refund batch of 10 minor and a new-account loss adjustment of 5 minor after its earlier final counts; the latest observations still have nonzero variance. Record and independently review new synthetic final-day equal physical observations (128.15 and 9.75) after all postings, using the existing real permit flow. Keep periodEndObservation, signed challenge, and close readiness requirements unchanged. Add precise cash/movement/recoverable issues to failure diagnostics; remaining blockers are not yet proven resolved. No production data or permissions changed. CI pending.
+
+## Current candidate checkpoint — verifier file boundary and current CI (2026-12-02)
+
+The requested path `docs/coordination/accounting/PERMANENT_CLOSE_LOCKED_BALANCES_20261126.md` was not present in the candidate tree. This checkpoint creates that permanent index; this delivery plan remains the detailed implementation history.
+
+The approved ancestry is still intact: #175 `9c7b5eca59559d12439ec164dc64f78df278344a` to accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` is exactly 40 commits. The current #202 branch head observed before this checkpoint was `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`, 1,074 commits ahead of #201 with no divergence. PR #202 remains open and draft.
+
+At `e538f4a95e98c8994f0c547ae3c380fe07e01630`, the following runs completed successfully:
+- Full-schema MySQL, including restricted runtime/review/close accounts, signed three-role close CLI flow, closed-fixture restore and reading attachment hash checks: [46904000394](https://github.com/iitij/water/actions/runs/46904000394).
+- Review/close worker grant isolation: [46904000129](https://github.com/iitij/water/actions/runs/46904000129).
+- Integrated accounting on SQLite and MySQL: [46904001092](https://github.com/iitij/water/actions/runs/46904001092).
+- Isolated MySQL restore and populated legacy meter-impact fixture: [46904000060](https://github.com/iitij/water/actions/runs/46904000060).
+
+Those runs are attached to `e538f4a`, not the later head. The branch advanced 10 commits from `e538f4a` to `70b84f1`; the exact current head had no workflow runs and no combined status checks when inspected. Do not treat the earlier green runs as current-head acceptance.
+
+The current candidate adds a fail-closed boundary to `financial:close`: the verifier journal and signed envelope file must be regular, owner-only (0600), non-symlink files outside the application tree, and must not be the same inode. The MySQL full-schema test now proves that app-local journal/bundle files and a 0644 bundle cannot consume the approval challenge or create a close command. This is file-handling hardening only; CI is pending and it does not prove a separate verifier host or OS identity.
+
+Still not certified:
+- Actual Namecheap staging process/credential routing, independent verifier service/journal ownership, browser/session transport, and deployment public-key provisioning.
+- Strict raw-SQL and all-entrypoint exclusivity. `FinancialWriterCoverageDiagnostic` intentionally reports `raw_sql_exclusivity_verified=false`, `exclusive_entrypoints_verified=false`, `complete_writer_coverage_verified=false`, and `closure_authorized=false` until actual proof exists.
+- The known held-cash release and signed-refund restricted execution gaps remain target-unverified.
+- No real staging migration state, live financial balances, backup schedule, or production restore has been inspected. The populated migration and restore evidence above is disposable CI only.
+- No production data, settings, or deployment were changed.

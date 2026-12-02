@@ -7292,6 +7292,41 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId,
                             'state' => 'FROZEN', 'version' => $startVersion + 2]);
                         file_put_contents($bundlePath, (string) $trustedBundleBytes);
+
+                        // A valid signature bundle must not be accepted from
+                        // the application tree or a group/world-readable file.
+                        $commandsBeforeUnprotectedFiles = DB::table('financial_close_commands')->count();
+                        $localEvidenceDirectory = storage_path('framework/testing');
+                        if (! is_dir($localEvidenceDirectory)) mkdir($localEvidenceDirectory, 0700, true);
+
+                        $localBundlePath = tempnam($localEvidenceDirectory, 'water_close_local_bundle_');
+                        $this->assertNotFalse($localBundlePath);
+                        file_put_contents($localBundlePath, (string) $trustedBundleBytes);
+                        chmod($localBundlePath, 0600);
+                        $this->artisan('financial:close', array_replace($approveCommand,
+                            ['--bundle' => $localBundlePath]))->assertExitCode(1);
+                        @unlink($localBundlePath);
+
+                        $localJournalPath = tempnam($localEvidenceDirectory, 'water_close_local_journal_');
+                        $this->assertNotFalse($localJournalPath);
+                        chmod($localJournalPath, 0600);
+                        $this->artisan('financial:close', array_replace($approveCommand,
+                            ['--challenge-db' => $localJournalPath]))->assertExitCode(1);
+                        @unlink($localJournalPath);
+
+                        $sharedBundlePath = tempnam(sys_get_temp_dir(), 'water_close_shared_bundle_');
+                        $this->assertNotFalse($sharedBundlePath);
+                        file_put_contents($sharedBundlePath, (string) $trustedBundleBytes);
+                        chmod($sharedBundlePath, 0644);
+                        $this->artisan('financial:close', array_replace($approveCommand,
+                            ['--bundle' => $sharedBundlePath]))->assertExitCode(1);
+                        chmod($sharedBundlePath, 0600);
+                        @unlink($sharedBundlePath);
+
+                        $this->assertSame($commandsBeforeUnprotectedFiles,
+                            DB::table('financial_close_commands')->count());
+                        $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId,
+                            'state' => 'FROZEN', 'version' => $startVersion + 2]);
                         $this->artisan('financial:close', $approveCommand)->assertExitCode(0);
 
                         $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId, 'state' => 'CLOSED', 'version' => $startVersion + 3]);
