@@ -132,6 +132,16 @@ class CashSessionApiTest extends TestCase
         $this->actingAs($this->admin, 'sanctum')
             ->postJson("/api/cash-sessions/{$sessionId}/approve", [
                 'approve' => true,
+                'notes' => 'لا يُقبل الاعتماد الذاتي للصندوق.',
+            ])
+            ->assertForbidden();
+
+        $supervisor = User::factory()->create(['role' => 'admin']);
+        $supervisor->assignRole('super_admin');
+
+        $this->actingAs($supervisor, 'sanctum')
+            ->postJson("/api/cash-sessions/{$sessionId}/approve", [
+                'approve' => true,
                 'notes' => 'فرق مبرر ومُعتمد.',
             ])
             ->assertOk()

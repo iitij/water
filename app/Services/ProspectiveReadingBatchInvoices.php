@@ -7,7 +7,6 @@ namespace App\Services;
 use App\Models\Invoice;
 use App\Models\Reading;
 use App\Models\User;
-use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
 use Ramsey\Uuid\Uuid;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
@@ -17,8 +16,8 @@ final class ProspectiveReadingBatchInvoices
 {
     public function issue(User $actor, array $ids, ?string $notes, ?string $batchUuid, array $permits = []): array
     {
-        if (! $actor->hasRole('super_admin')) Gate::forUser($actor)->authorize('create', Invoice::class);
         $entry = app(ProspectiveInvoiceEntry::class);
+        $entry->authorizeActor($actor, 'create', 'create_invoice', Invoice::class);
         $enabled = $entry->enabled();
         if ($enabled) {
             Validator::make(['operation_uuid' => $batchUuid], ['operation_uuid' => ['required', 'uuid']])->validate();

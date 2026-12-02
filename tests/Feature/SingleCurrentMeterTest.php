@@ -220,6 +220,7 @@ class SingleCurrentMeterTest extends TestCase
 
     public function test_filament_manual_consumption_invoice_uses_only_meter(): void
     {
+        $this->actingAs(User::factory()->create(['role' => 'admin']), 'web');
         $subscriber = $this->subscriber();
         $current = Meter::create([
             'subscriber_id' => $subscriber->id,
@@ -243,6 +244,7 @@ class SingleCurrentMeterTest extends TestCase
 
     public function test_filament_manual_consumption_without_current_meter_fails(): void
     {
+        $this->actingAs(User::factory()->create(['role' => 'admin']), 'web');
         $subscriber = $this->subscriber();
         $reflection = new \ReflectionClass(\App\Filament\Resources\InvoiceResource\Pages\CreateInvoice::class);
         $page = $reflection->newInstanceWithoutConstructor();

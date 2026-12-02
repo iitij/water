@@ -9,6 +9,7 @@ use App\Models\Meter;
 use App\Models\Subscriber;
 use App\Models\User;
 use DomainException;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Validator;
@@ -28,9 +29,30 @@ final class ProspectiveInvoiceEntry
         return true;
     }
 
+    public function authorizeActor(?User $actor, string $ability, string $snakePermission, mixed $subject): void
+    {
+        if (! $actor || $actor->isCurrentlyDisabled()) {
+            throw new AuthorizationException('ليست لديك صلاحية لتنفيذ هذا الإجراء.');
+        }
+        if ($this->isAdminUser($actor) || $actor->can($snakePermission)) {
+            return;
+        }
+        Gate::forUser($actor)->authorize($ability, $subject);
+    }
+
+    private function isAdminUser(User $actor): bool
+    {
+        if ($actor->hasAnyRole(['super_admin', 'admin'])) {
+            return true;
+        }
+
+        return $actor->roles()->doesntExist()
+            && in_array($actor->role ?? null, ['super_admin', 'admin'], true);
+    }
+
     public function issue(User $actor, Subscriber $subscriber, ?Meter $meter, ?string $notes, ?string $uuid, ?array $selectedReadingIds = null, ?string $permit = null): Invoice
     {
-        if (! $actor->hasRole('super_admin')) Gate::forUser($actor)->authorize('create', Invoice::class);
+        $this->authorizeActor($actor, 'create', 'create_invoice', Invoice::class);
         try {
             $meter = app(CurrentMeterBillingGuard::class)->resolve($subscriber, $meter);
             if ($this->enabled()) {
@@ -47,7 +69,7 @@ final class ProspectiveInvoiceEntry
 
     public function cancel(User $actor, Invoice $invoice, string $reason, ?string $uuid, string $source, ?string $permit=null): Invoice
     {
-        if (! $actor->hasRole('super_admin')) Gate::forUser($actor)->authorize('delete', $invoice);
+        $this->authorizeActor($actor, 'delete', 'delete_invoice', $invoice);
         Validator::make(['reason' => $reason], ['reason' => ['required', 'string', 'min:10', 'max:1000']])->validate();
         try {
             if ($this->enabled()) {
