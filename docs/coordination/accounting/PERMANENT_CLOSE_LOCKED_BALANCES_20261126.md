@@ -256,3 +256,33 @@ The corrected integration run [46975757720](https://github.com/iitij/water/actio
 5. G2–G6, final operations/security review and production handover remain open.
 
 No staging or production workflow was dispatched. No migration, database write, data repair, deletion, reset, or historical/opening-balance reconstruction was performed. Subscriber and reading records remain untouched.
+
+
+## Execution checkpoint — 2026-12-03 02:33 Asia/Aden
+
+### Live candidate and authorized ancestry
+- Re-read the delivery objective and this permanent-close record from the active PR branch before continuing.
+- PR #202 remains OPEN, DRAFT and UNMERGED on `release/resume-175-final-accounting-integration`, base `main` at `0681c12f47d6b542c35d6d487a2bb810762bfb16`. Live head: `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`.
+- Accepted #201 is `e150d285512cbf94854a80b6ad466fee1bd6959c`. GitHub compare confirms #201 → head: 1,168 ahead, 0 behind; merge base exactly #201. #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → head: 1,208 ahead, 0 behind. The approved #175 → #201 segment remains 40 commits. No excluded #176–#190, #192–#194, or foundation branch is in the selected ancestry. Do not merge this draft.
+
+### Current-head CI — all five observed successful
+The workflows below are attached to the exact live head `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`; all are completed with conclusion SUCCESS, and their jobs are completed successfully:
+- Final accounting integration [46983595564](https://github.com/iitij/water/actions/runs/46983595564): SQLite job success and MySQL job success.
+- Financial full-schema worker isolation [46983595453](https://github.com/iitij/water/actions/runs/46983595453): full-schema MySQL job success.
+- Financial review worker isolation [46983595471](https://github.com/iitij/water/actions/runs/46983595471): restricted MySQL job success.
+- Isolated MySQL backup/restore [46983595521](https://github.com/iitij/water/actions/runs/46983595521): restore job success.
+- Flutter invoice write boundary [46983595446](https://github.com/iitij/water/actions/runs/46983595446): contract job success.
+
+These are meaningful current-head CI passes, including the SQLite/MySQL integrated accounting suite and schema/close-worker isolation. They do NOT constitute staging or production evidence, do not certify every write entrypoint or effective privilege, and do not authorize final close.
+
+### Release gates — still NOT APPROVED
+1. **Shortage and commitments:** current CI exercises synthetic scenarios and code paths, but dated original source documents, independent approvals, actual recoverability/loss decisions, owner/due-date evidence, and adjacent-period roll-forward have not been demonstrated against real staging operations. Do not infer opening balances or create unsupported liabilities.
+2. **Posting-path exhaustiveness:** targeted Laravel API/Filament and Flutter invoice write-boundary tests pass, and the Flutter screen surfaces have been modified, but exhaustive independent certification across every Flutter affordance, remaining Filament actions, API, CLI, queue, scheduler, imports and raw SQL plus effective runtime/review/close grants remains open. The strict flags `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, and `closure_authorized` remain false. Held-cash release and signed-refund restricted execution still require target-restricted proof.
+3. **Integrated accounting cycle:** the current-head SQLite and MySQL workflow passed. Preserve this as CI acceptance; rerun only if a relevant regression is introduced.
+4. **Independent permanent close:** CI validates the synthetic three-role flow and worker isolation, not an independently owned staging verifier and append-only challenge journal with separate OS/service identities, externally trusted public keys, durable one-use challenge storage, real effective grants, and an actual two-person close. Keep the coordinator fail-closed.
+5. **Hosting and G2–G6:** full Water staging deployment/acceptance, cPanel SSH authorization, staging routing/TLS and secret provisioning, migration-impact inspection on a protected staging copy, scheduled backup/retention and complete MySQL plus reading-attachment restore remain unverified. G2–G6, operational/security acceptance and production handover remain open.
+
+### Safety and next action
+No staging or production command, migration, database write, deployment, or configuration change was performed in this run. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances. Production remains unchanged.
+
+Next: preserve the green current-head CI as accepted evidence; continue the source-level writer/privilege inventory and prepare the protected staging proof package. Do not rerun the five green workflows without a relevant code/workflow regression. Keep PR #202 draft and unmerged until all release gates have independent evidence.
