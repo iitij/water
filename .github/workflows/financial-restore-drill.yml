@@ -104,7 +104,7 @@ jobs:
           trap 'rm -f "$backup"' EXIT
           dump_from "$SOURCE" > "$backup"
           mysql_on "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
-          mysql_on "$TARGET" < "$backup"
+          mysql_on "$TARGET" --comments < "$backup"
           dump_from "$TARGET" > "$RUNNER_TEMP/water-restored.sql"
           columns="SELECT TABLE_NAME,COLUMN_NAME,CHARACTER_SET_NAME,COLLATION_NAME FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION"
           mysql_on "$SOURCE" -e "$columns" > "$RUNNER_TEMP/source-columns"
