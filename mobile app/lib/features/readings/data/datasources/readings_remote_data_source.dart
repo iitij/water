@@ -1,8 +1,8 @@
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import '../../../../core/error/failures.dart';
 
+import '../../../../core/error/failures.dart';
 import '../../../../core/network/api_endpoints.dart';
 import '../../../../core/network/paginated_collection.dart';
 import '../models/reading.dart';
@@ -106,7 +106,9 @@ class ReadingsRemoteDataSource {
     List<int> readingIds, {
     String? operationUuid,
   }) async {
-    throw const UnexpectedFailure('إصدار الفواتير جماعياً يدوياً غير متاح؛ تصدر الفواتير من القراءات.');
+    throw const UnexpectedFailure(
+      'إصدار الفواتير جماعياً يدوياً غير متاح؛ تصدر الفواتير من القراءات.',
+    );
   }
 
   Future<Map<String, dynamic>> bulkDelete(List<int> readingIds) async {
