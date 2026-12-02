@@ -92,7 +92,6 @@ class InvoicesRemoteDataSource {
   }
 
   /// Manual issuance is disabled; invoices are created automatically from readings.
-  @Deprecated('Manual invoice issuance is disabled.')
   Future<InvoiceModel> create(Map<String, dynamic> payload) async {
     throw const UnexpectedFailure(
       'إصدار الفواتير اليدوي غير متاح؛ تصدر الفاتورة تلقائياً من القراءة.',
@@ -100,7 +99,6 @@ class InvoicesRemoteDataSource {
   }
 
   /// Manual meter invoice generation is disabled.
-  @Deprecated('Invoices are issued automatically from readings.')
   Future<InvoiceModel> generateMeter(
     GenerateMeterInvoiceRequest request,
   ) async {
@@ -111,7 +109,6 @@ class InvoicesRemoteDataSource {
 
 
   /// Manual invoice edits are disabled; financial documents remain immutable.
-  @Deprecated('Invoice edits are disabled.')
   Future<InvoiceModel> update(
     int id,
     Map<String, dynamic> payload,
@@ -177,7 +174,6 @@ class InvoicesRemoteDataSource {
   }
 
   /// Manual recalculation is disabled; issue from the source reading instead.
-  @Deprecated('Invoice recalculation is disabled.')
   Future<InvoiceModel> recalculate(int id) async {
     throw const UnexpectedFailure(
       'إعادة احتساب الفاتورة يدوياً غير متاحة؛ يجب الحفاظ على دليل الإصدار الأصلي.',
@@ -185,7 +181,6 @@ class InvoicesRemoteDataSource {
   }
 
   /// Bulk invoice recalculation is disabled.
-  @Deprecated('Bulk invoice recalculation is disabled.')
   Future<BulkActionResult> bulkRecalculate(List<int> ids) async {
     throw const UnexpectedFailure('إعادة احتساب الفواتير يدوياً غير متاحة.');
   }
