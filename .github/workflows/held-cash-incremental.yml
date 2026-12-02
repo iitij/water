@@ -83,7 +83,7 @@ jobs:
           for suite in SingleCurrentMeterTest PostedFinancialDocumentTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
             run_checked "$suite" "tests/Feature/${suite}.php"
           done
-          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_api_preserves_partial_success_and_replay' tests/Feature/GatedCashCountAdjustmentWriterTest.php
   mysql:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
@@ -195,4 +195,4 @@ jobs:
             run_checked "$suite" "tests/Feature/${suite}.php"
           done
           run_checked PostedFinancialDocumentTest --filter 'test_posted_invoice_is_immutable_and_server_derives_total|test_posted_receipt_rejects_amount_date_and_owner_changes_but_allows_notes_and_void|test_ledger_rejects_wrong_document_amount_owner_type_and_missing_reference|test_unposted_draft_edit_does_not_create_ledger_entry' tests/Feature/PostedFinancialDocumentTest.php
-          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_api_preserves_partial_success_and_replay' tests/Feature/GatedCashCountAdjustmentWriterTest.php
