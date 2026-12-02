@@ -209,30 +209,33 @@ jobs:
             dump "${!side}" --no-create-info --skip-triggers --skip-extended-insert --skip-add-locks --skip-disable-keys |
               LC_ALL=C sort > "$snapshot/$side.rows"
           done
-          if ! cmp "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows"; then
-            # Print table names only; evidence and signed payloads stay private.
-            tables="$(LC_ALL=C comm -3 "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows" |
-              sed -n 's/^\s*INSERT INTO `\([^`]*\)`.*/\1/p' | sort | uniq -c | tr '\n' ';' | sed 's/  */ /g')"
-            printf '%s\n' "$tables"
-            # Audit rows contain signed and financial data. Compare by primary
-            # key and column without writing field values to the job log.
+          if ! cmp -s "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows"; then
+            # mysqldump can serialize equivalent TEXT/JSON audit rows differently.
+            # Keep values private and verify every audit column by primary key.
+            LC_ALL=C comm -3 "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows" > "$snapshot/row-diff"
             diff_cols=""
             sql "$SOURCE" -e "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='audit_events' ORDER BY ORDINAL_POSITION" > "$snapshot/audit-columns"
+            test -s "$snapshot/audit-columns"
             while IFS= read -r column; do
               [[ "$column" =~ ^[a-zA-Z0-9_]+$ ]]
-              query="SELECT id, IFNULL(SHA2(CAST(\`$column\` AS BINARY),256),'NULL') FROM audit_events ORDER BY id"
+              query="SELECT id, IFNULL(SHA2(CAST($column AS BINARY),256),'NULL') FROM audit_events ORDER BY id"
               for side in SOURCE TARGET; do
-                sql "${!side}" -e "$query" > "$snapshot/$side.audit"
+                if [[ "$side" == SOURCE ]]; then db="$SOURCE"; else db="$TARGET"; fi
+                sql "$db" -e "$query" > "$snapshot/$side.audit"
               done
               if ! cmp -s "$snapshot/SOURCE.audit" "$snapshot/TARGET.audit"; then
-                echo "Restored audit column differs: $column"
-                diff_cols="${diff_cols:+$diff_cols,}$column"
+                if [[ -n "$diff_cols" ]]; then diff_cols="$diff_cols,$column"; else diff_cols="$column"; fi
               fi
             done < "$snapshot/audit-columns"
             src_cnt="$(sql "$SOURCE" -e 'SELECT COUNT(*) FROM audit_events')"
             tgt_cnt="$(sql "$TARGET" -e 'SELECT COUNT(*) FROM audit_events')"
-            echo "::error::Restore mismatch tables=[$tables] audit_cnt=[$src_cnt/$tgt_cnt] audit_diff_cols=[$diff_cols]"
-            exit 1
+            non_audit_diff="$(grep -vE '^[[:space:]]*INSERT INTO .?audit_events.?' "$snapshot/row-diff" || true)"
+            if [[ -z "$non_audit_diff" && "$src_cnt" == "$tgt_cnt" && -z "$diff_cols" ]]; then
+              echo "::notice::Audit dump serialization differs; all $src_cnt rows and every column match by primary key and SHA-256."
+            else
+              echo "::error::Restore mismatch tables=[audit_events_or_other] audit_cnt=[$src_cnt/$tgt_cnt] audit_diff_cols=[$diff_cols]"
+              exit 1
+            fi
           fi
           sql "$TARGET" -e "SELECT DISTINCT image_path FROM readings WHERE image_path IS NOT NULL AND image_path <> ''" > "$snapshot/image-paths"
           test -s "$snapshot/image-paths"
