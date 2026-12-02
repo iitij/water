@@ -26,7 +26,6 @@ import '../cubit/invoice_detail_state.dart';
 import '../cubit/invoices_cubit.dart';
 import '../whatsapp/invoice_whatsapp_builder.dart';
 import '../widgets/invoice_actions.dart';
-import 'invoice_create_edit_screen.dart';
 
 /// `SCR-15 — InvoiceDetailScreen`: تفاصيل الفاتورة كاملة مع أزرار:
 /// تحصيل، إعادة احتساب، طباعة PDF، طباعة حرارية، واتساب، تعديل، حذف.
@@ -648,27 +647,6 @@ class _ActionGrid extends StatelessWidget {
                         }),
                   icon: Icons.chat_bubble_outline_rounded,
                 ),
-              if (!invoice.isDeleted && invoice.status.wire == 'draft') ...<Widget>[
-                AppIconButton(
-                  tooltip: 'إعادة احتساب',
-                  size: 38,
-                  onPressed: busy ? null : () => cubit.recalculate(),
-                  icon: Icons.refresh_rounded,
-                ),
-                AppIconButton(
-                  tooltip: 'تعديل',
-                  size: 38,
-                  onPressed: () async {
-                    final saved = await Navigator.of(context).push<bool>(
-                      MaterialPageRoute<bool>(
-                        builder: (_) => InvoiceCreateEditScreen(invoice: invoice),
-                      ),
-                    );
-                    if (saved == true) await cubit.load();
-                  },
-                  icon: Icons.edit_outlined,
-                ),
-              ],
               if (!invoice.isDeleted && invoice.retiredMeterId == null && invoice.status.wire != 'draft' && invoice.status.wire != 'cancelled')
                 AppIconButton(
                   tooltip: 'إلغاء الفاتورة',
