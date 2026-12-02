@@ -29,6 +29,8 @@ jobs:
           php-version: '8.4'
           extensions: sodium, mbstring, pdo_sqlite, sqlite3, dom, curl, fileinfo, gd, intl, zip, bcmath
           coverage: none
+      - name: Lint Namecheap administrator bootstrap helper
+        run: php -l scripts/hosting/bootstrap_admin.php
       - name: Verify source and install locked dependencies
         run: |
           set -euo pipefail
@@ -126,6 +128,8 @@ jobs:
           php-version: '8.4'
           extensions: sodium, pcntl, posix, mbstring, pdo_mysql, pdo_sqlite, sqlite3, dom, curl, fileinfo, gd, intl, zip, bcmath
           coverage: none
+      - name: Lint Namecheap administrator bootstrap helper
+        run: php -l scripts/hosting/bootstrap_admin.php
       - name: Verify source and install locked dependencies
         run: |
           set -euo pipefail
