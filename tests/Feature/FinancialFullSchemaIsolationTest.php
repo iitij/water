@@ -7323,6 +7323,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         chmod($sharedBundlePath, 0600);
                         @unlink($sharedBundlePath);
 
+                        $symlinkBundlePath = tempnam(sys_get_temp_dir(), 'water_close_symlink_bundle_');
+                        $this->assertNotFalse($symlinkBundlePath);
+                        @unlink($symlinkBundlePath);
+                        symlink($bundlePath, $symlinkBundlePath);
+                        $this->artisan('financial:close', array_replace($approveCommand,
+                            ['--bundle' => $symlinkBundlePath]))->assertExitCode(1);
+                        @unlink($symlinkBundlePath);
+
+                        $sameFilePath = tempnam(sys_get_temp_dir(), 'water_close_same_file_');
+                        $this->assertNotFalse($sameFilePath);
+                        @unlink($sameFilePath);
+                        link($bundlePath, $sameFilePath);
+                        $this->artisan('financial:close', array_replace($approveCommand,
+                            ['--challenge-db' => $sameFilePath]))->assertExitCode(1);
+                        @unlink($sameFilePath);
+
                         $this->assertSame($commandsBeforeUnprotectedFiles,
                             DB::table('financial_close_commands')->count());
                         $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId,
