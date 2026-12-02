@@ -53,3 +53,26 @@ All four runs and all listed jobs/steps concluded successfully. The candidate th
 The repository's Namecheap remote/database/backup workflows are manually dispatched from `main`; the remote workflow includes both read-only audits and mutating operations. The PDF stage workflow is only a synthetic PDF-browser trial, not a full Water staging deployment. No full application staging run appears in the recent Actions history. No hosting workflow was dispatched in this run, and no production configuration was changed.
 
 The current close file checks do not prove the verifier's OS identity, external journal ownership, or remote durability. The independent verifier and real staging gates remain unresolved.
+
+
+## Strict close authorization gate correction (2026-12-02)
+
+The code checkpoint is `c48e0e60b3ce25e29cff1dcfb91a291337fefed2` (implementation `ffc6b46b19498d4ee96e69bb4c2c7be47c401ee0`, QA harness isolation `c48e0e60b3ce25e29cff1dcfb91a291337fefed2`). It closes a fail-open gap: the readiness adapter previously ignored the diagnostic-only `complete_writer_coverage_unverified` blocker while the diagnostic deliberately returned all strict certification flags as false. Signed role observations alone could therefore reach the close coordinator without a proven complete writer boundary.
+
+The new `FinancialCloseReadinessProofSource::assertWriterCoverageCertified` requires, before freeze/prepare/approve:
+- `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `runtime_privileges_verified`, `complete_writer_coverage_verified`, and `closure_authorized` all explicitly true;
+- observed operation write surface, no unclassified writes and zero direct financial DML;
+- every writer-family and direct-writer entrypoint explicitly verified; and
+- every known operational gap explicitly accepted.
+
+`FinancialClosePrivilegeIntent` applies this gate before constructing an intent/challenge, and the readiness proof recomputes it again under the locked transaction before a non-abort transition. Emergency abort and read-only approval replay remain separate. The current diagnostic still reports these flags false, so the real staging close now fails closed rather than appearing certified.
+
+The full-schema QA fixture first proves that the default configuration rejects intent before challenge issuance. It then sets `allow_synthetic_close_certification` only in the disposable `testing` process to retain its signed lifecycle-mechanics scenario, and restores the prior value in `finally`. This is synthetic CI plumbing, not staging or production evidence; the override is ignored outside `testing`.
+
+## Current head and CI status (2026-12-02)
+
+PR #202 remains open, draft and unmerged on `release/resume-175-final-accounting-integration`; base `main` remains `0681c12f47d6b542c35d6d487a2bb810762bfb16`. The fixed #175-to-accepted-#201 ancestry remains 40 commits, and #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` to code head `c48e0e6` is 1,081 commits ahead with zero behind and the merge base exactly #201. Excluded PR ranges and the foundation branch were not used.
+
+No Actions workflow run is attached to `ffc6b46` or `c48e0e6`; the current head has zero workflow runs and zero commit statuses. The only check run observed on the head is the unrelated `reject-removed-feature` check, successful at [46933940184](https://github.com/iitij/water/actions/runs/46933940184). It is not close acceptance. The last relevant green full-schema/review/integration/restore workflows remain attached to ancestor `70b84f1` only (46922709853, 46922710078, 46922710075, 46922709890); they do not validate this gate correction. The affected full-schema workflow must execute on the new code before any acceptance claim.
+
+No Namecheap workflow was dispatched. The deployment guide requires a separately authorized cPanel-to-Actions SSH key and `NAMECHEAP_SSH_PRIVATE_KEY` secret before its read-only audit can run. The repository still has no full Water staging deployment workflow; the stage-browser workflow is only a synthetic PDF trial. No production data, settings, migrations, or deployment were changed. Permanent close and production delivery remain NOT APPROVED.
