@@ -393,13 +393,13 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
         $meter = $this->meter();
         $reading = $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-12', 10);
 
-        app()->detectEnvironment(fn ($app) => 'staging');
+        app()->detectEnvironment(fn () => 'staging');
         try {
             $this->postJson('/api/readings/bulk-invoice', [
                 'ids' => [$reading->id],
             ])->assertForbidden();
         } finally {
-            app()->detectEnvironment(fn ($app) => 'testing');
+            app()->detectEnvironment(fn () => 'testing');
         }
 
         $this->assertDatabaseCount('invoices', 0);
