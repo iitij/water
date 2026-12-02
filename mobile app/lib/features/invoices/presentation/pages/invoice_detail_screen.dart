@@ -27,8 +27,8 @@ import '../cubit/invoices_cubit.dart';
 import '../whatsapp/invoice_whatsapp_builder.dart';
 import '../widgets/invoice_actions.dart';
 
-/// `SCR-15 — InvoiceDetailScreen`: تفاصيل الفاتورة كاملة مع أزرار:
-/// تحصيل، إعادة احتساب، طباعة PDF، طباعة حرارية، واتساب، تعديل، حذف.
+/// `SCR-15 — InvoiceDetailScreen`: تفاصيل الفاتورة مع التحصيل والطباعة
+/// الحرارية وPDF وواتساب وإجراءات الإلغاء/الأرشفة المسموح بها.
 class InvoiceDetailScreen extends StatelessWidget {
   const InvoiceDetailScreen({super.key, required this.invoiceId, this.preset});
 
