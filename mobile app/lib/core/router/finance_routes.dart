@@ -3,7 +3,6 @@ import 'package:go_router/go_router.dart';
 
 import '../../features/invoices/data/models/invoice_model.dart';
 import '../../features/invoices/data/models/invoice_query.dart';
-import '../../features/invoices/domain/repositories/invoices_repository.dart';
 import '../../features/invoices/presentation/pages/invoice_detail_screen.dart';
 import '../../features/invoices/presentation/pages/invoice_issue_screen.dart';
 import '../../features/invoices/presentation/pages/invoices_list_screen.dart';
@@ -28,100 +27,98 @@ import 'finance_route_names.dart';
 /// كل مسار مغلّف بـ [PermissionRouteShell] بمفتاح صلاحية من `FinanceAbilities`،
 /// لأن دور `collector` في Laravel يملك `invoices.view` + `payments.collect` فقط.
 List<RouteBase> buildFinanceRoutes() => <RouteBase>[
+  GoRoute(
+    path: FinanceRouteNames.invoiceIssue,
+    name: 'invoice-issue',
+    builder: (context, state) => const PermissionRouteShell(
+      ability: FinanceAbilities.viewInvoices,
+      child: InvoiceIssueScreen(),
+    ),
+  ),
+  GoRoute(
+    path: FinanceRouteNames.quickCollector,
+    name: 'quick-collector',
+    builder: (context, state) => const PermissionRouteShell(
+      ability: FinanceAbilities.viewInvoices,
+      title: 'هذه الشاشة للمحصلين فقط (invoices.view)',
+      child: QuickCollectorScreen(),
+    ),
+  ),
+  GoRoute(
+    path: FinanceRouteNames.invoices,
+    name: 'invoices',
+    builder: (context, state) => PermissionRouteShell(
+      ability: FinanceAbilities.viewInvoices,
+      child: InvoicesListScreen.create(initialQuery: _invoiceQueryOf(state)),
+    ),
+    routes: <RouteBase>[
       GoRoute(
-        path: FinanceRouteNames.invoiceIssue,
-        name: 'invoice-issue',
-        builder: (context, state) => const PermissionRouteShell(
-          ability: FinanceAbilities.viewInvoices,
-          child: InvoiceIssueScreen(),
-        ),
+        path: ':id',
+        name: 'invoice-detail',
+        builder: (context, state) {
+          final id = int.tryParse(state.pathParameters['id'] ?? '') ?? 0;
+          final extra = state.extra;
+          return PermissionRouteShell(
+            ability: FinanceAbilities.viewInvoices,
+            child: InvoiceDetailScreen.create(
+              invoiceId: id,
+              preset: extra is InvoiceModel ? extra : null,
+            ),
+          );
+        },
+      ),
+    ],
+  ),
+  GoRoute(
+    path: FinanceRouteNames.payments,
+    name: 'payments',
+    builder: (context, state) => PermissionRouteShell(
+      ability: FinanceAbilities.viewPayments,
+      child: PaymentsListScreen.create(initialQuery: _paymentQueryOf(state)),
+    ),
+    routes: <RouteBase>[
+      GoRoute(
+        path: 'create',
+        name: 'payment-create',
+        builder: (context, state) {
+          final extra = state.extra;
+          return PermissionRouteShell(
+            ability: FinanceAbilities.collectPayment,
+            child: PaymentFormScreen(
+              invoice: extra is InvoiceModel ? extra : null,
+            ),
+          );
+        },
       ),
       GoRoute(
-        path: FinanceRouteNames.quickCollector,
-        name: 'quick-collector',
-        builder: (context, state) => const PermissionRouteShell(
-          ability: FinanceAbilities.viewInvoices,
-          title: 'هذه الشاشة للمحصلين فقط (invoices.view)',
-          child: QuickCollectorScreen(),
-        ),
+        path: ':id/edit',
+        name: 'payment-edit',
+        builder: (context, state) {
+          final id = int.tryParse(state.pathParameters['id'] ?? '') ?? 0;
+          final extra = state.extra;
+          if (extra is PaymentModel) {
+            return PermissionRouteShell(
+              ability: FinanceAbilities.editPayment,
+              child: PaymentFormScreen(payment: extra),
+            );
+          }
+          return PermissionRouteShell(
+            ability: FinanceAbilities.editPayment,
+            child: _PaymentEditLoader(paymentId: id),
+          );
+        },
       ),
-      GoRoute(
-        path: FinanceRouteNames.invoices,
-        name: 'invoices',
-        builder: (context, state) => PermissionRouteShell(
-          ability: FinanceAbilities.viewInvoices,
-          child: InvoicesListScreen.create(initialQuery: _invoiceQueryOf(state)),
-        ),
-        routes: <RouteBase>[
-          GoRoute(
-            path: ':id',
-            name: 'invoice-detail',
-            builder: (context, state) {
-              final id = int.tryParse(state.pathParameters['id'] ?? '') ?? 0;
-              final extra = state.extra;
-              return PermissionRouteShell(
-                ability: FinanceAbilities.viewInvoices,
-                child: InvoiceDetailScreen.create(
-                  invoiceId: id,
-                  preset: extra is InvoiceModel ? extra : null,
-                ),
-              );
-            },
-          ),
-        ],
-      ),
-      GoRoute(
-        path: FinanceRouteNames.payments,
-        name: 'payments',
-        builder: (context, state) => PermissionRouteShell(
-          ability: FinanceAbilities.viewPayments,
-          child: PaymentsListScreen.create(
-            initialQuery: _paymentQueryOf(state),
-          ),
-        ),
-        routes: <RouteBase>[
-          GoRoute(
-            path: 'create',
-            name: 'payment-create',
-            builder: (context, state) {
-              final extra = state.extra;
-              return PermissionRouteShell(
-                ability: FinanceAbilities.collectPayment,
-                child: PaymentFormScreen(
-                  invoice: extra is InvoiceModel ? extra : null,
-                ),
-              );
-            },
-          ),
-          GoRoute(
-            path: ':id/edit',
-            name: 'payment-edit',
-            builder: (context, state) {
-              final id = int.tryParse(state.pathParameters['id'] ?? '') ?? 0;
-              final extra = state.extra;
-              if (extra is PaymentModel) {
-                return PermissionRouteShell(
-                  ability: FinanceAbilities.editPayment,
-                  child: PaymentFormScreen(payment: extra),
-                );
-              }
-              return PermissionRouteShell(
-                ability: FinanceAbilities.editPayment,
-                child: _PaymentEditLoader(paymentId: id),
-              );
-            },
-          ),
-        ],
-      ),
-      GoRoute(
-        path: FinanceRouteNames.tariffs,
-        name: 'tariffs',
-        builder: (context, state) => const PermissionRouteShell(
-          ability: FinanceAbilities.viewTariffs,
-          child: TariffsScreen(),
-        ),
-      ),
-    ];
+    ],
+  ),
+  GoRoute(
+    path: FinanceRouteNames.tariffs,
+    name: 'tariffs',
+    builder: (context, state) => const PermissionRouteShell(
+      ability: FinanceAbilities.viewTariffs,
+      child: TariffsScreen(),
+    ),
+  ),
+];
 
 /// بارامترات URL مطابقة لفلاتر Filament الأربعة في `InvoiceTable`.
 InvoiceQuery _invoiceQueryOf(GoRouterState state) {
@@ -171,7 +168,9 @@ class _PaymentEditLoader extends StatelessWidget {
           );
         }
         if (!snapshot.hasData) {
-          return const Scaffold(body: Center(child: CircularProgressIndicator()));
+          return const Scaffold(
+            body: Center(child: CircularProgressIndicator()),
+          );
         }
         return PaymentFormScreen(payment: snapshot.data);
       },
