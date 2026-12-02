@@ -387,4 +387,21 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
         $this->assertFalse(InvoiceResource::canEdit($invoice));
         $this->assertSame(['index'], array_keys(InvoiceResource::getPages()));
     }
+
+    public function test_bulk_invoice_endpoint_is_unavailable_outside_the_test_environment(): void
+    {
+        $meter = $this->meter();
+        $reading = $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-12', 10);
+
+        app()->detectEnvironment(fn ($app) => 'staging');
+        try {
+            $this->postJson('/api/readings/bulk-invoice', [
+                'ids' => [$reading->id],
+            ])->assertForbidden();
+        } finally {
+            app()->detectEnvironment(fn ($app) => 'testing');
+        }
+
+        $this->assertDatabaseCount('invoices', 0);
+    }
 }
