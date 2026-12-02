@@ -4,11 +4,9 @@ import 'package:go_router/go_router.dart';
 import '../../features/invoices/data/models/invoice_model.dart';
 import '../../features/invoices/data/models/invoice_query.dart';
 import '../../features/invoices/domain/repositories/invoices_repository.dart';
-import '../../features/invoices/presentation/pages/invoice_create_edit_screen.dart';
 import '../../features/invoices/presentation/pages/invoice_detail_screen.dart';
 import '../../features/invoices/presentation/pages/invoice_issue_screen.dart';
 import '../../features/invoices/presentation/pages/invoices_list_screen.dart';
-import '../../features/invoices/presentation/sheets/generate_invoice_sheets.dart';
 import '../../features/payments/data/models/payment_model.dart';
 import '../../features/payments/domain/repositories/payments_repository.dart';
 import '../../features/payments/presentation/pages/payment_form_screen.dart';
@@ -34,7 +32,7 @@ List<RouteBase> buildFinanceRoutes() => <RouteBase>[
         path: FinanceRouteNames.invoiceIssue,
         name: 'invoice-issue',
         builder: (context, state) => const PermissionRouteShell(
-          ability: FinanceAbilities.createInvoice,
+          ability: FinanceAbilities.viewInvoices,
           child: InvoiceIssueScreen(),
         ),
       ),
@@ -56,25 +54,6 @@ List<RouteBase> buildFinanceRoutes() => <RouteBase>[
         ),
         routes: <RouteBase>[
           GoRoute(
-            path: 'create',
-            name: 'invoice-create',
-            builder: (context, state) => const PermissionRouteShell(
-              ability: FinanceAbilities.createInvoice,
-              child: InvoiceCreateEditScreen(),
-            ),
-          ),
-          GoRoute(
-            path: 'generate/:engine',
-            name: 'invoice-generate',
-            builder: (context, state) => PermissionRouteShell(
-              ability: FinanceAbilities.createInvoice,
-              child: _GenerateEngineRoute(
-                engine: state.pathParameters['engine'] ?? 'meter',
-                subscriberId: state.uri.queryParameters['subscriber_id'],
-              ),
-            ),
-          ),
-          GoRoute(
             path: ':id',
             name: 'invoice-detail',
             builder: (context, state) {
@@ -86,24 +65,6 @@ List<RouteBase> buildFinanceRoutes() => <RouteBase>[
                   invoiceId: id,
                   preset: extra is InvoiceModel ? extra : null,
                 ),
-              );
-            },
-          ),
-          GoRoute(
-            path: ':id/edit',
-            name: 'invoice-edit',
-            builder: (context, state) {
-              final id = int.tryParse(state.pathParameters['id'] ?? '') ?? 0;
-              final extra = state.extra;
-              if (extra is InvoiceModel) {
-                return PermissionRouteShell(
-                  ability: FinanceAbilities.editInvoice,
-                  child: InvoiceCreateEditScreen(invoice: extra),
-                );
-              }
-              return PermissionRouteShell(
-                ability: FinanceAbilities.editInvoice,
-                child: _InvoiceEditLoader(invoiceId: id),
               );
             },
           ),
@@ -191,92 +152,6 @@ PaymentQuery? _paymentQueryOf(GoRouterState state) {
     fromDate: DateTime.tryParse(params['from'] ?? ''),
     toDate: DateTime.tryParse(params['to'] ?? ''),
   );
-}
-
-/// `SCR-16` كمسار مستقل (للتابلت/الشاشات الكبيرة): يفتح الدرج تلقائياً بعد
-/// بناء الإطار، ويعيد المستخدم إلى المسار السابق عند إغلاقه.
-class _GenerateEngineRoute extends StatefulWidget {
-  const _GenerateEngineRoute({required this.engine, this.subscriberId});
-
-  final String engine;
-  final String? subscriberId;
-
-  @override
-  State<_GenerateEngineRoute> createState() => _GenerateEngineRouteState();
-}
-
-class _GenerateEngineRouteState extends State<_GenerateEngineRoute> {
-  bool _opened = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _open());
-  }
-
-  Future<void> _open() async {
-    if (_opened) return;
-    _opened = true;
-
-    if (widget.engine == 'manual') {
-      if (!mounted) return;
-      await Navigator.of(context).push<bool>(
-        MaterialPageRoute<bool>(builder: (_) => const InvoiceCreateEditScreen()),
-      );
-    } else {
-      await GenerateMeterInvoiceSheet.show(
-        context,
-        preselectedSubscriberId: widget.subscriberId,
-      );
-    }
-
-    if (!mounted) return;
-    if (GoRouter.of(context).canPop()) context.pop();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('إصدار فواتير')),
-      body: EmptyStateWidget(
-        title: 'جارٍ فتح نافذة الإصدار…',
-        message: 'يمكنك أيضاً اختيار محرّك الإصدار من زر «إصدار» في قائمة الفواتير.',
-        icon: Icons.bolt,
-        actionLabel: 'اختيار محرّك',
-        onAction: () async {
-          await showGenerateInvoicePicker(context);
-          if (!context.mounted) return;
-          if (GoRouter.of(context).canPop()) context.pop();
-        },
-      ),
-    );
-  }
-}
-
-/// يجلب الفاتورة من الـ API ثم يفتح نموذج التعديل (للدخول المباشر عبر رابط).
-class _InvoiceEditLoader extends StatelessWidget {
-  const _InvoiceEditLoader({required this.invoiceId});
-
-  final int invoiceId;
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<InvoiceModel>(
-      future: sl<InvoicesRepository>().byId(invoiceId),
-      builder: (context, snapshot) {
-        if (snapshot.hasError) {
-          return Scaffold(
-            appBar: AppBar(title: const Text('تعديل فاتورة')),
-            body: ErrorStateWidget(message: '${snapshot.error}'),
-          );
-        }
-        if (!snapshot.hasData) {
-          return const Scaffold(body: Center(child: CircularProgressIndicator()));
-        }
-        return InvoiceCreateEditScreen(invoice: snapshot.data);
-      },
-    );
-  }
 }
 
 class _PaymentEditLoader extends StatelessWidget {
