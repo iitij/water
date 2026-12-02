@@ -118,4 +118,34 @@ final class FinancialPrivilegeEvidenceBundleTest extends TestCase
         $this->assertFalse($verify($envelopes, null, null, array_replace($keys, ['review' => $keys['runtime']]))['bundle_verified']);
         $this->assertFalse($verify($envelopes, null, null, null, array_replace($identities, ['close' => 'other@%']))['bundle_verified']);
     }
+
+    public function test_configured_public_keys_parser_requires_canonical_distinct_three_role_map(): void
+    {
+        $this->assertSame([], FinancialPrivilegeEvidenceBundle::configuredPublicKeys('{}'));
+        $raw = [];
+        $encoded = [];
+        foreach (FinancialPrivilegeEvidenceBundle::ROLES as $role) {
+            $pair = sodium_crypto_sign_keypair();
+            $raw[$role] = sodium_crypto_sign_publickey($pair);
+            $encoded[$role] = base64_encode($raw[$role]);
+        }
+        $parsed = FinancialPrivilegeEvidenceBundle::configuredPublicKeys(json_encode($encoded, JSON_THROW_ON_ERROR));
+        $this->assertSame($raw, $parsed);
+
+        foreach ([
+            ['not-json', 'privilege_evidence_trust_roots_invalid'],
+            ['[]', 'privilege_evidence_trust_roots_invalid'],
+            [json_encode(['close' => $encoded['close']], JSON_THROW_ON_ERROR), 'privilege_evidence_trust_roles_invalid'],
+            [json_encode(array_replace($encoded, ['review' => $encoded['runtime']]), JSON_THROW_ON_ERROR), 'privilege_evidence_trust_roots_not_distinct'],
+            [json_encode(array_replace($encoded, ['runtime' => base64_encode('short')]), JSON_THROW_ON_ERROR), 'privilege_evidence_public_key_invalid'],
+            [json_encode(array_replace($encoded, ['runtime' => $encoded['runtime'].'=']), JSON_THROW_ON_ERROR), 'privilege_evidence_public_key_invalid'],
+        ] as [$json, $expected]) {
+            try {
+                FinancialPrivilegeEvidenceBundle::configuredPublicKeys($json);
+                $this->fail('Accepted invalid close trust root JSON: '.$expected);
+            } catch (\DomainException $error) {
+                $this->assertSame($expected, $error->getMessage());
+            }
+        }
+    }
 }

@@ -19,6 +19,8 @@ on:
       - 'tests/Unit/FinancialCloseWriterPrivilegesTest.php'
       - 'tests/Feature/FinancialCloseWriterLiveIsolationTest.php'
       - 'app/Services/FinancialReviewExecutionBoundary.php'
+      - 'app/Console/Commands/FinancialDatabasePreflight.php'
+      - 'config/financial_candidate.php'
       - 'app/Services/FinancialWriteGate.php'
       - 'app/Services/RuntimeDatabasePrivileges.php'
       - 'tests/Unit/RuntimeDatabasePrivilegesTest.php'

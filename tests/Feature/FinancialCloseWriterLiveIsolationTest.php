@@ -171,12 +171,20 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
         }
         $db = app('db');
         $default = $db->getDefaultConnection();
+        $closePairs = [];
+        $closePublicKeys = [];
+        foreach (['runtime', 'review', 'close'] as $role) {
+            $pair = sodium_crypto_sign_keypair();
+            $closePairs[$role] = $pair;
+            $closePublicKeys[$role] = sodium_crypto_sign_publickey($pair);
+        }
         $settings = ['database.financial_runtime_identity' => 'water_runtime@%',
             'database.financial_review_worker_identity' => 'water_review@%',
             'database.financial_close_worker_identity' => 'water_close@%',
             'database.financial_trigger_metadata_routine' => true,
             'database.financial_close_worker' => false,
-            'database.financial_review_worker' => false];
+            'database.financial_review_worker' => false,
+            'financial_candidate.close_privilege_public_keys' => []];
         $previous = [];
         foreach ($settings as $key => $value) $previous[$key] = config($key);
         config($settings);
@@ -189,6 +197,30 @@ final class FinancialCloseWriterLiveIsolationTest extends TestCase
         }
         $diagnostic = app(\App\Services\FinancialWriterCoverageDiagnostic::class);
         try {
+            // Preflight --close must fail closed when pinned trust roots are missing, incomplete, or duplicated.
+            $db->setDefaultConnection('diagnostic_close');
+            config(['database.financial_close_worker' => true, 'database.financial_review_worker' => false]);
+            $this->artisan('financial:database-preflight', ['--close' => true])
+                ->expectsOutputToContain('close_privilege_trust_roots_unconfigured')
+                ->assertExitCode(1);
+            config(['financial_candidate.close_privilege_public_keys' => ['close' => $closePublicKeys['close']]]);
+            $this->artisan('financial:database-preflight', ['--close' => true])
+                ->expectsOutputToContain('close_privilege_trust_roots_unconfigured')
+                ->assertExitCode(1);
+            config(['financial_candidate.close_privilege_public_keys' => array_replace($closePublicKeys, [
+                'review' => $closePublicKeys['runtime'],
+            ])]);
+            $this->artisan('financial:database-preflight', ['--close' => true])
+                ->expectsOutputToContain('close_privilege_trust_roots_not_distinct')
+                ->assertExitCode(1);
+            config(['financial_candidate.close_privilege_public_keys' => array_replace($closePublicKeys, [
+                'runtime' => 'short-key',
+            ])]);
+            $this->artisan('financial:database-preflight', ['--close' => true])
+                ->expectsOutputToContain('close_privilege_trust_roots_unconfigured')
+                ->assertExitCode(1);
+
+            config(['financial_candidate.close_privilege_public_keys' => $closePublicKeys]);
             foreach (['close', 'runtime', 'review'] as $role) {
                 config(['database.financial_close_worker' => $role === 'close',
                     'database.financial_review_worker' => $role === 'review']);

@@ -53,6 +53,15 @@ final class FinancialDatabasePreflight extends Command
                 $result = $report[$role];
                 foreach ($result['issues'] as $issue) $this->error($issue);
                 if (($result['accepted'] ?? false) !== true) return self::FAILURE;
+                if ($role === 'close') {
+                    try {
+                        app(\App\Services\FinancialClosePrivilegeIntent::class)->configuredTrustRoots();
+                    } catch (\DomainException $error) {
+                        $this->error($error->getMessage());
+                        return self::FAILURE;
+                    }
+                    $this->info('Pinned close privilege trust roots verified.');
+                }
                 $this->info(ucfirst($role).' worker grants accepted on the actual default connection.');
                 $this->line('Process routing, business authority and closure are not certified.');
                 return self::SUCCESS;
