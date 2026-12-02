@@ -1,10 +1,14 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:water_project/core/database/app_database.dart';
 import 'package:water_project/core/error/failures.dart';
+import 'package:water_project/core/router/finance_route_names.dart';
+import 'package:water_project/core/router/finance_routes.dart';
 import 'package:water_project/core/finance/finance_api_client.dart';
 import 'package:water_project/core/fouad/api_client.dart';
 import 'package:water_project/features/invoices/data/datasources/invoices_remote_datasource.dart';
+import 'package:water_project/features/invoices/presentation/pages/invoice_issue_screen.dart';
 import 'package:water_project/features/invoices/data/models/invoice_query.dart';
 import 'package:water_project/features/meters/data/models/meter.dart';
 import 'package:water_project/features/meters/data/repositories/meters_repository_impl.dart';
@@ -18,6 +22,37 @@ final RegExp _uuidPattern = RegExp(
 );
 
 void main() {
+  test('invoice router has no manual create, edit or generation routes', () {
+    final routes = buildFinanceRoutes().whereType<GoRoute>().toList();
+    final invoiceRoute = routes.singleWhere(
+      (route) => route.path == FinanceRouteNames.invoices,
+    );
+    final childPaths = invoiceRoute.routes
+        .whereType<GoRoute>()
+        .map((route) => route.path)
+        .toSet();
+
+    expect(childPaths, contains(':id'));
+    expect(childPaths, isNot(contains('create')));
+    expect(childPaths, isNot(contains('generate/:engine')));
+    expect(childPaths, isNot(contains(':id/edit')));
+    expect(
+      routes.any((route) => route.path == FinanceRouteNames.invoiceIssue),
+      isTrue,
+    );
+  });
+
+  testWidgets('legacy invoice issue route only explains automatic issuance', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: InvoiceIssueScreen()),
+    );
+
+    expect(find.text('الإصدار اليدوي غير متاح'), findsOneWidget);
+    expect(find.text('فاتورة يدوية'), findsNothing);
+  });
+
   test('meter create and flat replacement match candidate API rules', () async {
     final db = AppDatabase.inMemory();
     addTearDown(db.close);
