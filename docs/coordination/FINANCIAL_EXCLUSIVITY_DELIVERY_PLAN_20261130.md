@@ -846,3 +846,19 @@ The corrected integration run [46975757720](https://github.com/iitij/water/actio
 5. G2–G6, final operations/security review and production handover remain open.
 
 No staging or production workflow was dispatched. No migration, database write, data repair, deletion, reset, or historical/opening-balance reconstruction was performed. Subscriber and reading records remain untouched.
+
+
+## Execution checkpoint — 2026-12-03 02:33 Asia/Aden
+
+Candidate PR #202 remains draft/open/unmerged. Live code head before this documentation-only checkpoint: `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`. Accepted ancestry is intact: #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` → head 1,168 ahead / 0 behind, exact merge base #201; #175 → head 1,208 ahead / 0 behind. No excluded PR range or foundation branch used.
+
+Exact-head CI is green:
+- [Final accounting integration 46983595564](https://github.com/iitij/water/actions/runs/46983595564): SQLite and MySQL both success.
+- [Full-schema worker isolation 46983595453](https://github.com/iitij/water/actions/runs/46983595453): success.
+- [Review worker isolation 46983595471](https://github.com/iitij/water/actions/runs/46983595471): success.
+- [MySQL backup/restore 46983595521](https://github.com/iitij/water/actions/runs/46983595521): success.
+- [Flutter invoice write boundary 46983595446](https://github.com/iitij/water/actions/runs/46983595446): success.
+
+These CI results validate the tested candidate scenarios only. They do not certify production writer exclusivity, actual staging shortage/commitment evidence, independently owned close-verifier/journal identities, or operational hosting readiness. The four final accounting release gates remain open as recorded in `accounting/PERMANENT_CLOSE_LOCKED_BALANCES_20261126.md`. Strict writer/close certification flags remain false. Do not merge or deploy.
+
+No production/staging operation or data mutation was performed. No subscriber/reading data was changed. Next work should be source-level coverage/grant inventory and a protected staging evidence plan; retain green CI and rerun only affected checks after relevant changes.
