@@ -9,6 +9,11 @@ on:
       - 'app/Services/FinancialCandidateEntryPolicy.php'
       - 'app/Services/Prospective*Entry.php'
       - 'app/Http/Controllers/Api/PaymentController.php'
+      - 'app/Http/Controllers/Api/InvoiceController.php'
+      - 'app/Http/Controllers/Api/ReadingController.php'
+      - 'app/Filament/Resources/InvoiceResource.php'
+      - 'app/Filament/Resources/InvoiceResource/Pages/ListInvoices.php'
+      - 'tests/Feature/ReadingPeriodInvoiceConsistencyTest.php'
       - 'app/Models/Tariff.php'
       - 'app/Http/Middleware/Financial*'
       - 'bootstrap/app.php'
@@ -101,6 +106,11 @@ jobs:
           php -l app/Services/ProspectiveSubscriberTransferEntry.php
           php -l app/Services/ProspectiveHandoverEntry.php
           php -l app/Http/Controllers/Api/PaymentController.php
+          php -l app/Http/Controllers/Api/InvoiceController.php
+          php -l app/Http/Controllers/Api/ReadingController.php
+          php -l app/Filament/Resources/InvoiceResource.php
+          php -l app/Filament/Resources/InvoiceResource/Pages/ListInvoices.php
+          php -l tests/Feature/ReadingPeriodInvoiceConsistencyTest.php
           php -l tests/Feature/FinancialFullSchemaIsolationTest.php
           php -l tests/Unit/FinancialCloseReadinessProofSourceTest.php
           php -l tests/Unit/CollectionEvidenceGatePolicyTest.php
@@ -108,6 +118,8 @@ jobs:
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseReadinessProofSourceTest.php
       - name: Verify collection evidence legacy fallback is fail closed
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/CollectionEvidenceGatePolicyTest.php
+      - name: Verify invoice entry is automatic-only and historical mutation is rejected
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/ReadingPeriodInvoiceConsistencyTest.php
       - name: Verify signed refund trust and canonical binding
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RefundSourceSignatureVerifierTest.php
       - name: Migrate disposable real schema and install protection

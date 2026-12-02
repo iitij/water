@@ -249,6 +249,7 @@ class ReadingController extends ApiController
 
     public function bulkInvoice(Request $request, InvoiceService $invoiceService)
     {
+        abort_unless(app()->environment('testing'), 403, 'manual_invoice_issue_disabled');
         $this->authorizeApi(Invoice::class, 'create');
         $data = $request->validate([
             'ids' => ['required', 'array', 'min:1'],

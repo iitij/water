@@ -422,51 +422,6 @@ class InvoiceResource extends Resource
                             'snapshot' => app(\App\Services\PaymentAllocationReadService::class)->forInvoice($record),
                         ]);
                     })->modalSubmitAction(false)->modalCancelActionLabel('إغلاق'),
-                \Filament\Actions\Action::make('correct_historical')
-                    ->label('تصحيح فاتورة عداد مستبدل')
-                    ->color('warning')
-                    ->visible(fn (Invoice $record) => config('database.financial_admin_bridge_worker')!==true && $record->retired_meter_id && ! in_array($record->status, ['draft', 'cancelled'], true)
-                        && ! \App\Models\HistoricalInvoiceCorrection::where('replacement_invoice_id', $record->id)->exists()
-                        && auth()->user()?->can('delete', $record) && auth()->user()?->can('create', Invoice::class))
-                    ->fillForm(function (Invoice $record): array {
-                        $lines = \Illuminate\Support\Facades\DB::table('invoice_tariff_lines')
-                            ->where('invoice_id', $record->id)->get()->keyBy('reading_id');
-
-                        return ['readings' => $record->readings()->orderBy('period_start')->orderBy('id')->get()
-                            ->map(function ($reading) use ($lines): array {
-                                $line = $lines->get($reading->id);
-
-                                return [
-                                    'reading_id' => $reading->id,
-                                    'period' => $reading->period_start.' — '.$reading->period_end,
-                                    'original_units' => $line?->units ?? $reading->consumption_units,
-                                    'price_display' => $line?->unit_price ?? 'يُتحقق من التعرفة المعتمدة للفترة على الخادم',
-                                    'corrected_units' => $line?->units ?? $reading->consumption_units,
-                                ];
-                            })->all()];
-                    })
-                    ->form([
-                        Forms\Components\Repeater::make('readings')->label('تفاصيل القراءات التاريخية')
-                            ->schema([
-                                Forms\Components\Hidden::make('reading_id')->required(),
-                                Forms\Components\TextInput::make('period')->label('الفترة')->disabled()->dehydrated(false),
-                                Forms\Components\TextInput::make('original_units')->label('الوحدات الأصلية')->disabled()->dehydrated(false),
-                                Forms\Components\TextInput::make('price_display')->label('التعرفة التاريخية')->disabled()->dehydrated(false),
-                                Forms\Components\TextInput::make('corrected_units')->label('الوحدات المصححة')->numeric()
-                                    ->minValue(0)->maxValue(99999999.99)->step(0.01)->required(),
-                            ])->columns(2)->addable(false)->deletable(false)->reorderable(false)->minItems(1)
-                            ->helperText('صحح كل قراءة بصورة مستقلة. يحدد الخادم السعر من الدليل التاريخي، ولا يسمح بتعديل التعرفة هنا.'),
-                        Forms\Components\Textarea::make('reason')->label('سبب التصحيح')->required()->minLength(10)->maxLength(1000),
-                        Forms\Components\Textarea::make('evidence')->label('دليل القراءة والتعرفة التاريخية')->required()->minLength(10)->maxLength(2000),
-                    ])
-                    ->requiresConfirmation()
-                    ->action(function (Invoice $record, array $data): void {
-                        abort_if(config('database.financial_admin_bridge_worker')===true,403);
-                        app(\App\Services\HistoricalInvoiceCorrectionService::class)->correctReadings(
-                            $record, auth()->user(), $data['readings'], $data['reason'], $data['evidence']
-                        );
-                        \Filament\Notifications\Notification::make()->title('تم إصدار فاتورة تاريخية مصححة')->success()->send();
-                    }),
                 \Filament\Actions\Action::make('cancel_invoice')
                     ->label('إلغاء الفاتورة')
                     ->color('danger')
@@ -528,84 +483,7 @@ class InvoiceResource extends Resource
                     }),
 
             ])
-            ->headerActions([
-
-                \Filament\Actions\Action::make('generate_invoice')
-                    ->label('إصدار فاتورة عداد')
-                    ->icon('heroicon-o-calculator')
-                    ->color('primary')
-                    ->visible(fn () => config('database.financial_admin_bridge_worker')!==true && auth()->user()?->can('create', Invoice::class))
-                    ->form([
-                        \App\Filament\Actions\ProspectiveInvoiceAction::identity(),
-                        Forms\Components\Select::make('subscriber_id')
-                            ->label('المشترك')
-                            ->searchable()
-                            ->options(function () {
-                                $subscribers = \App\Models\Subscriber::with('currentMeter')->where('status', 'active')->get();
-                                $results = [];
-                                foreach ($subscribers as $subscriber) {
-                                    $results[(string)$subscriber->id] = $subscriber->name;
-                                }
-                                return $results;
-                            })
-                            ->required()
-                            ->reactive()
-                            ->afterStateUpdated(function (callable $set, callable $get, $state) {
-                                if (!$state) {
-                                    $set('meter_id', null);
-                                    return;
-                                }
-
-                                $subIdInt = $state;
-                                $subscriber = \App\Models\Subscriber::find($state);
-                                if ($subscriber && $subscriber->currentMeter) {
-                                    $set('meter_id', $subscriber->currentMeter->id);
-                                } else {
-                                    $set('meter_id', null);
-                                }
-
-
-                            }),
-
-                        Forms\Components\Select::make('meter_id')
-                            ->label('العداد')
-                            ->options(function (callable $get) {
-                                $subscriber = Subscriber::find($get('subscriber_id'));
-                                if (!$subscriber) return [];
-                                return $subscriber->currentMeter()->pluck('unique_code', 'id');
-                            })
-                            ->required()
-                            ->visible(fn(callable $get) => filled($get('subscriber_id')))
-                            ->searchable(),
-
-
-                        Forms\Components\Textarea::make('notes')
-                            ->label('ملاحظات')
-                            ->rows(2),
-                    ])
-                    ->action(function (array $data): void {
-                        try {
-                            $subIdInt = $data['subscriber_id'];
-                            $subscriber = Subscriber::findOrFail($subIdInt);
-                            $meter = \App\Models\Meter::where('subscriber_id', $subscriber->id)->findOrFail($data['meter_id']);
-                            $invoice = \App\Filament\Actions\ProspectiveInvoiceAction::issue($subscriber, $meter, $data);
-
-                            \Filament\Notifications\Notification::make()
-                                ->title('تم إنشاء الفاتورة')
-                                ->body("فاتورة رقم: {$invoice->bill_number} - الإجمالي: {$invoice->total_amount} ريال")
-                                ->success()
-                                ->send();
-                        } catch (\Illuminate\Validation\ValidationException $error) {
-                            throw $error;
-                        } catch (\Exception $e) {
-                            \Filament\Notifications\Notification::make()
-                                ->title('عفواً، لا يمكن إنشاء الفاتورة')
-                                ->body($e->getMessage())
-                                ->danger()
-                                ->send();
-                        }
-                    }),
-            ])
+            ->headerActions([])
             ->bulkActions([
                 \Filament\Actions\BulkActionGroup::make([
 
@@ -620,15 +498,18 @@ class InvoiceResource extends Resource
 
     public static function canCreate(): bool
     {
-        return config('database.financial_admin_bridge_worker')!==true && parent::canCreate();
+        return false;
+    }
+
+    public static function canEdit(\Illuminate\Database\Eloquent\Model $record): bool
+    {
+        return false;
     }
 
     public static function getPages(): array
     {
         return [
             'index' => Pages\ListInvoices::route('/'),
-            'create' => Pages\CreateInvoice::route('/create'),
-            'edit' => Pages\EditInvoice::route('/{record}/edit'),
         ];
     }
 }
