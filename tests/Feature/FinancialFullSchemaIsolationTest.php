@@ -3882,6 +3882,15 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             try {
                 $revision = (string) getenv('WATER_QA_REVISION');
                 $this->assertMatchesRegularExpression('/\A[0-9a-f]{40}\z/', $revision);
+                // Pin the disposable verifier roots before asking the intent
+                // service to construct its deployment-bound context.
+                $signerPairs = $keys = $identities = [];
+                foreach (['runtime', 'review', 'close'] as $role) {
+                    $signerPairs[$role] = sodium_crypto_sign_keypair();
+                    $identities[$role] = 'water_full_'.$role.'@%';
+                    $keys[$role] = sodium_crypto_sign_publickey($signerPairs[$role]);
+                }
+                config(['financial_candidate.close_privilege_public_keys' => $keys]);
                 $context = $intentService->context($closeActor, $periodId, 'freeze', $freeze,
                     $now, 'full_schema_qa', $revision);
                 $this->assertSame('water_test', $context['database']);
@@ -3920,12 +3929,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $hashIntent(array_replace($intent, ['candidate_snapshot_hash' => str_repeat('0', 64)])));
                 $context['challenge'] = $journal->issue($context, time());
                 $capture = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
-                $keys = $identities = $envelopes = [];
+                $envelopes = [];
                 foreach (['runtime', 'review', 'close'] as $role) {
                     $use($role);
-                    $pair = sodium_crypto_sign_keypair();
-                    $identities[$role] = 'water_full_'.$role.'@%';
-                    $keys[$role] = sodium_crypto_sign_publickey($pair);
+                    $pair = $signerPairs[$role];
                     $this->assertSame($expected, app(FinancialGuardInventory::class)->inspect());
                     $envelope = $capture->capture($context['deployment'], $revision,
                         $context['challenge'], sodium_crypto_sign_secretkey($pair), $context['close_intent_hash']);
@@ -4065,13 +4072,11 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 // A second independently signed challenge is used by the
                 // actual coordinator, not the synthetic financial proof.
                 $context['challenge'] = $journal->issue(array_diff_key($context, ['challenge' => true]), time());
-                $keys = $envelopes = [];
+                $envelopes = [];
                 foreach (['runtime', 'review', 'close'] as $role) {
                     $use($role);
-                    $pair = sodium_crypto_sign_keypair();
-                    $keys[$role] = sodium_crypto_sign_publickey($pair);
                     $envelopes[] = $capture->capture($context['deployment'], $revision,
-                        $context['challenge'], sodium_crypto_sign_secretkey($pair), $context['close_intent_hash']);
+                        $context['challenge'], sodium_crypto_sign_secretkey($signerPairs[$role]), $context['close_intent_hash']);
                 }
                 $use('close');
                 $verification = new \App\Services\FinancialClosePrivilegeVerification(
