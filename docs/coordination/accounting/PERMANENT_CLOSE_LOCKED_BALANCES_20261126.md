@@ -120,3 +120,32 @@ Actual API routes reviewed: `POST /payments`, `POST /subscribers/{id}/collect-pa
 Key commits: `83b7bcde0dcde4d76f6b3505569035d651d899f6` (shared policy), `d5fe16a2277d3b45ef55027233dc0c71065325fc` (evidence gate), `aac279b5fdae0691e5b8e35e7a0ea70d8d5780f6`, `97248410ce764c8bc3ffea07192e7588455d21ad`, `00f4d15f1a72be29e21c4ccee896640e233f03d1`, `5a7a5d83006d5e3bacde8d9747f324a27213d227`, `e1be7693cb1254a8c4c4d6f39565a7c1f23cfa19`, `025069e9a514b876e451e5991e6b5fc3c509c21b`, and `959f5bbca2483ef77cbac5d04f6bd1c14a053f34` (receipt void API). Workflow commit `ca532e17de0a43cb148f85f04911c45ce8aa57a6` adds the void controller to lint/path filters.
 
 The shared policy unit suite remains committed but unexecuted because no Actions run or commit status is available for the current code head. This is a targeted guard improvement, not proof of full writer coverage. The diagnostic still reports raw-SQL/entrypoint/complete-writer certification false, and held-cash release/signed-refund restricted execution unaccepted. No staging or production database, deployment, migration or user data was changed.
+
+## Automatic-only invoice mutation boundary (2026-12-02)
+
+A targeted API/Filament audit found manual invoice mutations still exposed despite the approved automatic-reading invoice path. Closed the server-side entrypoints on this candidate:
+
+- POST /api/invoices, PUT/PATCH /api/invoices/{id}, POST /api/invoices/generate-meter, POST /api/invoices/{id}/correct-historical, and the single/bulk manual recalculate endpoints now reject with HTTP 403.
+- ReadingController::bulkInvoice is restricted to APP_ENV=testing; staging and production reject it. The automatic reading-invoice service path was not changed.
+- Filament InvoiceResource is read-only for create/edit: only the index page remains, the create header action and manual generation action are removed, and the historical-correction action is removed. Cancellation remains a reversal workflow.
+
+Commits:
+- 05636234194f3e34c7c6a1adadb2c8defa24ed96 — API/Filament mutation guards, affected tests, and workflow path/lint/test wiring.
+- 32645430d03d1a42a8bd58ce05e8f2aeff5b3a3c — scope the synthetic predecessor-proof override to the single test assertion.
+- 8e2354a4bff44109e4568ac7fd9869f6c3b174a6 — verify bulk invoice issuance is unavailable outside testing.
+
+ReadingPeriodInvoiceConsistencyTest now expects manual edit/recalculation to be rejected and verifies that invoice/reading rows remain unchanged; it also covers manual create/generate, historical correction, Filament page exposure, and the staging bulk-invoice denial. The full-schema workflow path filters, lint list and targeted test step were extended for these files.
+
+CI status is still UNVERIFIED on current head. The last observed full-schema run, 46941927307, was on predecessor 9b42a1b22bf3a9c9c01bd9f380aa81e582795091 and failed after 2,137 assertions at FinancialFullSchemaIsolationTest.php:4195: it expected close_privilege_intent_prepared_snapshot_mismatch but the new writer gate correctly failed earlier with close_readiness_unverified:writer_exclusivity_unverified. The test-only synthetic certification override is now scoped around that one predecessor-continuity assertion and restored before the actual coordinator path. No Actions run/check status is available for 8e2354a4bff44109e4568ac7fd9869f6c3b174a6; none of these changed tests is reported as passed.
+
+This closes only the Laravel API and Filament manual invoice add/edit/correction paths. Flutter still contains manual issue/edit/recalculate affordances that must be removed or replaced; invoice draft delete endpoints/actions were not changed and remain a separate retention review item. The automatic-on-reading setting and actor eligibility still require confirmation on staging. Do not claim full invoice-entry exclusivity from this targeted closure.
+
+PR #202 remains open, draft and unmerged. The accepted ancestry is unchanged: merge base exactly #201 e150d285512cbf94854a80b6ad466fee1bd6959c, 1,113 commits ahead and zero behind; from #175 9c7b5eca59559d12439ec164dc64f78df278344a, 1,153 commits ahead and zero behind. No excluded PR range or foundation branch was used as a base. main remains 0681c12f47d6b542c35d6d487a2bb810762bfb16.
+
+The four release blockers remain:
+1. Shortage and commitments: synthetic evidence exists; actual source documents and adjacent-period evidence on staging are absent.
+2. Posting-path exhaustiveness: API invoice create/edit/correction is now blocked, but Flutter surfaces, other Filament actions, CLI/queue writers and raw SQL are not certified. raw_sql_exclusivity_verified, exclusive_entrypoints_verified, complete_writer_coverage_verified and closure_authorized remain false.
+3. Integrated cycle: prior SQLite/MySQL runs are ancestor evidence only; no affected current-head regression run is available.
+4. Independent close: test-only signed challenge flow exists, but separate target verifier/journal ownership and actual staging identity separation remain unproven. The close gate must remain fail-closed.
+
+No staging/production command, migration, database write, backup/restore drill or deployment was performed. No subscriber/reading data was repaired, deleted or reset. Production remains unchanged.
