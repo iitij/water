@@ -65,7 +65,7 @@ class MobileConnectivityFixesTest extends TestCase
     }
 
     // / إصدار فاتورة استهلاك عبر الـ API نفسه (كما يفعل التطبيق) ثم تحديثها.
-    private     private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber): Invoice
+    private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber): Invoice
     {
         if (! Tariff::where('is_active', true)->exists()) {
             Tariff::create(['name' => 'Synthetic baseline tariff', 'unit_price' => 600, 'is_active' => true]);
