@@ -94,20 +94,31 @@ class InvoicesRemoteDataSource {
   /// Manual issuance is disabled; invoices are created automatically from readings.
   @Deprecated('Manual invoice issuance is disabled.')
   Future<InvoiceModel> create(Map<String, dynamic> payload) async {
-    throw const UnexpectedFailure('إصدار الفواتير اليدوي غير متاح؛ تصدر الفاتورة تلقائياً من القراءة.');
+    throw const UnexpectedFailure(
+      'إصدار الفواتير اليدوي غير متاح؛ تصدر الفاتورة تلقائياً من القراءة.',
+    );
   }
 
   /// Manual meter invoice generation is disabled.
   @Deprecated('Invoices are issued automatically from readings.')
-  Future<InvoiceModel> generateMeter(GenerateMeterInvoiceRequest request) async {
-    throw const UnexpectedFailure('إصدار الفاتورة يدوياً غير متاح؛ أرسل القراءة ليتم إصدارها تلقائياً.');
+  Future<InvoiceModel> generateMeter(
+    GenerateMeterInvoiceRequest request,
+  ) async {
+    throw const UnexpectedFailure(
+      'إصدار الفاتورة يدوياً غير متاح؛ أرسل القراءة ليتم إصدارها تلقائياً.',
+    );
   }
 
 
   /// Manual invoice edits are disabled; financial documents remain immutable.
   @Deprecated('Invoice edits are disabled.')
-  Future<InvoiceModel> update(int id, Map<String, dynamic> payload) async {
-    throw const UnexpectedFailure('تعديل الفواتير غير متاح؛ لا يمكن تغيير مستند مالي صادر.');
+  Future<InvoiceModel> update(
+    int id,
+    Map<String, dynamic> payload,
+  ) async {
+    throw const UnexpectedFailure(
+      'تعديل الفواتير غير متاح؛ لا يمكن تغيير مستند مالي صادر.',
+    );
   }
 
   /// Online-only cancellation; the server requires an original posting.
@@ -168,7 +179,9 @@ class InvoicesRemoteDataSource {
   /// Manual recalculation is disabled; issue from the source reading instead.
   @Deprecated('Invoice recalculation is disabled.')
   Future<InvoiceModel> recalculate(int id) async {
-    throw const UnexpectedFailure('إعادة احتساب الفاتورة يدوياً غير متاحة؛ يجب الحفاظ على دليل الإصدار الأصلي.');
+    throw const UnexpectedFailure(
+      'إعادة احتساب الفاتورة يدوياً غير متاحة؛ يجب الحفاظ على دليل الإصدار الأصلي.',
+    );
   }
 
   /// Bulk invoice recalculation is disabled.
