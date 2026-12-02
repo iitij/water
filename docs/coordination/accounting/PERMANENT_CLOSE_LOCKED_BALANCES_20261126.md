@@ -47,3 +47,9 @@ All four runs and all listed jobs/steps concluded successfully. The candidate th
 - Held-cash release and signed-refund restricted execution remain target-unverified.
 - Current-head CI is pending; ancestor green runs are not substitutes.
 - Production remains unchanged and closure is not certified.
+
+## Staging availability and current boundary
+
+The repository's Namecheap remote/database/backup workflows are manually dispatched from `main`; the remote workflow includes both read-only audits and mutating operations. The PDF stage workflow is only a synthetic PDF-browser trial, not a full Water staging deployment. No full application staging run appears in the recent Actions history. No hosting workflow was dispatched in this run, and no production configuration was changed.
+
+The current close file checks do not prove the verifier's OS identity, external journal ownership, or remote durability. The independent verifier and real staging gates remain unresolved.

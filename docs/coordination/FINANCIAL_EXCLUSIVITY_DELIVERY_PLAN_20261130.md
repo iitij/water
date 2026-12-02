@@ -627,3 +627,13 @@ The new candidate commit `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28` adds the pro
 PR #202 now points to `8aac5de1a58462116439b8b3c072459c46be4fd7`, 1,076 commits ahead of accepted #201 with no divergence. GitHub reports the PR open, draft, and mergeable; mergeability is not acceptance.
 
 The four green workflows listed above ran on `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`. The code/test change was introduced at `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28`; `8aac5de` only corrected PHPDoc placement and the CI record. No Actions run is attached to either newer commit yet. The new file-boundary assertions therefore remain unexecuted and the candidate is not accepted.
+
+## Latest close-file hardening checkpoint (2026-12-02)
+
+Code/test commit `580f9cd45d559cdb6a1265ea051d17267f234c05` extends the full-schema MySQL test with two more fail-closed cases: a symlink to an otherwise valid signed bundle and a hard link aliasing the challenge database and bundle to the same inode. Both must fail before a close command is recorded or the period leaves FROZEN. The underlying command change is at `e5681c5`; PHPDoc placement was corrected at `8aac5de`.
+
+No workflow run is attached to `e5681c5`, `8aac5de`, or `580f9cd` at the time of this checkpoint. The last four green workflows are still the runs on `70b84f1` listed above. The full-schema test path is affected, so that workflow must run on the new code before acceptance. Do not rerun the unrelated integrated or restore suites solely to refresh a green badge.
+
+The Namecheap workflow inventory was reviewed. The existing remote audit, database connection, backup, and administrator operations are manual workflows restricted to `main`; some mutate production configuration or cron. The stage-browser workflow only tests a synthetic PDF browser and is not a full application staging environment. No full Water staging deployment/verification run was found in the recent Actions history. No Namecheap operation was dispatched and no hosting configuration was changed.
+
+The file-path hardening reduces accidental exposure but does not establish an independently owned verifier process or durable remote challenge journal. The staging gate remains closed.
