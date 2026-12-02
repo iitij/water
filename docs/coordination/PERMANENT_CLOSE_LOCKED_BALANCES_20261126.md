@@ -1,8 +1,43 @@
 # Water — الإغلاق المالي الدائم، مطابقة البنك والنقد والأموال في الطريق
 
-## 2 ديسمبر — تثبيت المسار المصرح واستئناف حزمة #202
+## 3 ديسمبر — استكمال اختبارات التكامل والنسخ الاحتياطي وتطبيق الجوال على حزمة #202 (4bb8f6b7)
 
 **هذا المدخل هو مرجع الاستئناف الحالي، ويتقدم على تعليمات الاستئناف التاريخية المتعارضة الواردة لاحقاً في هذا الملف.** المالك حدد الأساس: #175 عند `9c7b5eca59559d12439ec164dc64f78df278344a` ثم #191 و#195–#201 وما قُبل خلفها فقط. تُستبعد #176–#190 و#192–#194 وفرع التأسيس؛ لا تُستأنف التعليمات القديمة التي تطلب الرجوع إلى #176 أو #188 أو #189.
+
+### الرأس والتسلسل
+- PR #202 ما زال مسودة على `release/resume-175-final-accounting-integration` (`state=open`, `draft=True`, `mergeable=True`, `mergeable_state=clean`) عند الرأس **`4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`**؛ لم يُدمج ولم يُنشر إلى `main` أو الإنتاج، والمسار معتمد على **MySQL فقط** (دون MariaDB).
+- أبرز التعديلات المكتملة والمثبتة بين `c7eb0948` و`4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`:
+  - **تهيئة قاعدة بيانات MySQL فارغة (`bootstrap_admin.php`)**: حُدّث التحقق في `scripts/hosting/bootstrap_admin.php:47` إلى `150` ملف ترحيل (`database/migrations/*.php`) بدلاً من `51` مع فحص `php -l` في `.github/workflows/held-cash-incremental.yml`.
+  - **نسخ واستعادة MySQL مع `TRIGGERS` و`ROUTINES` (`water-backup.sh`)**: حُدّث `scripts/hosting/water-backup.sh` ليفضّل عميل `mysql`/`mysqldump` (مع `mariadb`/`mariadb-dump` كاحتياط إن توفرت روابط cPanel فقط)، ويفرض `$config["driver"] === "mysql"`، ويستمر برفض أي `VIEW` أو جدول غير `InnoDB` أو `EVENTS` أو روتين غير `PROCEDURE|FUNCTION`، بينما يدعم نسخ `TRIGGERS` و`ROUTINES` (`--routines --triggers` والاستيراد مع `--comments` وتجريد/تطبيع `DEFINER` عبر `strip_definer_sql`) ويتحقق من مطابقة تعريفات `information_schema.TRIGGERS` و`information_schema.ROUTINES` خلال `--restore-drill` دون امتياز `SUPER`.
+  - **إعادة تمكين اختبار دفعة الفوترة وحل مهلة العزل الكامل**: أُصلح `test_release_reading_batch_invoice_filament_uses_same_meter_operation` (تجنب انتقال `CLOSED -> OPEN` الممنوع بمشغّل الحماية، واختبار `FROZEN -> OPEN` ورفض `OPEN -> CLOSED` على عداد ثانٍ)، وأُعيد تفعيل مرشحه مع مواءمة اختبارات الفوترة الآلية في `GatedCashCountAdjustmentWriterTest` ورفع مهلة `.github/workflows/financial-full-schema-isolation.yml` إلى `25` دقيقة وتقييد `allow_synthetic_close_certification` على فحص الموافقة الذاتية للفترة التالية.
+  - **تطبيق الجوال Flutter وحدود الفوترة الآلية فقط**: أُزيلت مسارات وشاشات إنشاء وتعديل الفاتورة يدوياً في Flutter وأُبقي إشعار الإصدار التلقائي، وأُزيل الاستيراد غير المستخدم في `mobile app/lib/core/router/finance_routes.dart` وحُدّثت اختبارات `workspace_routes_test.dart` و`invoice_generation_sheet_test.dart`.
+  - **توحيد تاريخ العمل `Asia/Aden` بعد منتصف الليل**: أُصلح تعارض تاريخ UTC مع `Asia/Aden` بين `21:00Z` و`23:59Z` في `CashSessionApiTest` وفي `CashSessionService` و`BankReconciliationController` و`BankReconciliationService` و`TreasuryTransferService` و`TreasuryCashCountService` و`ReadingService` و`CurrentMeterReadingGuard` و`Reading` و`ReadingController`.
+
+### أدلة CI والفحص المحلي على `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`
+- اجتازت **جميع** مهام GitHub Actions السبع على الرأس `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218` حالة `completed / success` دون أي خطوات فاشلة أو متخطاة:
+  - `Final accounting integration candidate` (`run 46983595564`): `sqlite` (`job 143831128522` — الخطوات #4–#12 كلها `success` بما فيها الخطوتان #11 و#12) و`mysql` (`job 143831128932` — الخطوات #5–#14 كلها `success` بما فيها الخطوتان #13 و#14).
+  - `Financial full-schema worker isolation` (`run 46983595453`): `full-schema-mysql` (`job 143831128323` — الخطوات #8–#11 و#14 كلها `success`).
+  - `Isolated MySQL backup and restore` (`run 46983595521`): `restore-mysql` (`job 143831128772` — الخطوات #7–#10 كلها `success`، بما فيها الخطوة `#8 Verify water-backup.sh trigger and routine restore drill without SUPER privilege`).
+  - `Financial review worker isolation` (`run 46983595471`): `restricted-mysql` (`job 143831128408` — الخطوة `#7` `success`).
+  - `Flutter invoice write boundary` (`run 46983595446`): `invoice-write-boundary` (`job 143831129487` — تنسيق Dart واختبار `candidate_api_contract_test.dart` `success`).
+  - `Retired feature removal gate` (`run 46983583327`): `reject-removed-feature` (`job 143831083473` — `success`).
+- التحقق المحلي لتطبيق الهاتف Flutter على الرأس `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`: نجح `flutter analyze --no-pub --no-fatal-infos` برمز خروج `0` (`255 issues found` كلها `info` فقط، `0` أخطاء و`0` تحذيرات)، ونجح `flutter test --no-pub --concurrency=4 --reporter compact` برمز خروج `0` بنتيجة **`+821 ~25`** (`821` ناجحاً، `25` متخطى مسبقاً، `0` فشل).
+- ملاحظة نطاق: ما زالت الاختبارات التراثية الـ20 المستبعدة سابقاً في `46898420483` غير معتمدة كشهادة قبول، وسير عمل الاستضافة اليدوي (`workflow_dispatch` مثل `hosting-build-readiness.yml` و`namecheap-*.yml`) لا يشتغل تلقائياً مع الدفع.
+
+### الثغرات التي ما زالت تمنع اعتماد الإغلاق والتفعيل الإنتاجي الفعلي
+- `FinancialWriterCoverageDiagnostic` ما زال يصرح بأن `exclusive_entrypoints_verified=false` و`raw_sql_exclusivity_verified=false` و`complete_writer_coverage_verified=false` و`closure_authorized=false`.
+- ما زالت فجوتا التنفيذ المقيد لإطلاق النقد المحتجز وإعادة تثبيته، ومسار الاسترداد النقدي الموقّع، تتطلبان إثبات النقل والتنفيذ بهوية مستقلة فعلية عند التجهيز التشغيلي.
+- `FinancialPredecessorOpeningReconciliation` و`FinancialCloseEvidenceDiagnostic` يبقيان `closure_authorized=false` ما لم تتطابق مصادر الافتتاح والذمم والحمل والكاتب المستقل على البيانات الفعلية.
+- على بيئة الاستضافة الفعلية (`MySQL` في Namecheap لقاعدة `alweufti_water` الفارغة أو staging): يلزم عند النشر ضبط أسرار/متغيرات البيئة (`WATER_CLOSE_PRIVILEGE_PUBLIC_KEYS_JSON` بثلاثة مفاتيح Ed25519 متميزة لأدوار `runtime` و`review` و`close` و`database.financial_runtime_identity`)، وتنفيذ تهيئة `php artisan migrate --force` ثم `bootstrap_admin.php` على قاعدة MySQL الفارغة، ثم تشغيل تدفقات `workflow_dispatch` الفعلية والتحقق من النسخ الاحتياطي والتوجيه؛ لم يتغير `main` أو الإنتاج.
+
+### الاستئناف التالي
+جاهز لمراجعة PR #202 واعتماده أو الانتقال لتجربة التشغيل على قاعدة MySQL الفارغة في staging/الاستضافة المضبوطة الأسرار: تشغيل الترحيلات الـ`150` ثم `bootstrap_admin.php`، وتثبيت مفاتيح `WATER_CLOSE_PRIVILEGE_PUBLIC_KEYS_JSON` والهويات المقيدة، والتحقق من تشغيل `water-backup.sh --restore-drill` على الاستضافة قبل أي تفعيل إنتاجي. يبقى PR #202 مسودة على MySQL فقط حتى يأذن المالك بالدمج في `main`.
+
+---
+
+## 2 ديسمبر — تثبيت المسار المصرح واستئناف حزمة #202
+
+(أُرشف لتقدّم مدخل 3 ديسمبر أعلاه عليه.) المالك حدد الأساس: #175 عند `9c7b5eca59559d12439ec164dc64f78df278344a` ثم #191 و#195–#201 وما قُبل خلفها فقط. تُستبعد #176–#190 و#192–#194 وفرع التأسيس؛ لا تُستأنف التعليمات القديمة التي تطلب الرجوع إلى #176 أو #188 أو #189.
 
 ### الرأس والتسلسل
 - PR #202 ما زال مسودة على `release/resume-175-final-accounting-integration`؛ لم يُدمج ولم يُنشر.
