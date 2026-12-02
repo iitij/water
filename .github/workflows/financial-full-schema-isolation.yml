@@ -82,10 +82,14 @@ jobs:
           mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
           composer install --no-interaction --no-progress --prefer-dist
           git diff --exit-code -- composer.lock
-      - name: Lint sequence protection and isolation test
+      - name: Lint close readiness and isolation tests
         run: |
           php -l app/Services/FinancialDocumentSequenceProtection.php
+          php -l app/Services/FinancialCloseReadinessProofSource.php
           php -l tests/Feature/FinancialFullSchemaIsolationTest.php
+          php -l tests/Unit/FinancialCloseReadinessProofSourceTest.php
+      - name: Verify two-phase close writer certification gates
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseReadinessProofSourceTest.php
       - name: Verify signed refund trust and canonical binding
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RefundSourceSignatureVerifierTest.php
       - name: Migrate disposable real schema and install protection
