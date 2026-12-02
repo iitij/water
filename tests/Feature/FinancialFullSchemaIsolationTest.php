@@ -7148,6 +7148,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $captureReal = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
                     $intentReal = app(\App\Services\FinancialClosePrivilegeIntent::class);
                     $readinessProof = app(\App\Services\FinancialCloseReadinessProofSource::class);
+                    $syntheticCloseCertificationPrior = config('financial_candidate.allow_synthetic_close_certification', false);
+                    config(['financial_candidate.allow_synthetic_close_certification' => false]);
                     $use('close');
                     try {
                         $januaryRow = DB::table('financial_periods')->where('scope_key', 'water')->where('month', '2027-01')->sole();
@@ -7173,6 +7175,24 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                             \App\Services\FinancialPrivilegeEvidenceBundle::configuredPublicKeys(
                                 json_encode(array_map('base64_encode', $realKeys), JSON_THROW_ON_ERROR)));
                         $this->assertSame([], \App\Services\FinancialPrivilegeEvidenceBundle::configuredPublicKeys('{}'));
+
+                        // The live close gate must reject the current diagnostic-only
+                        // inventory before issuing a verifier challenge. The explicit
+                        // override below is confined to this disposable QA fixture.
+                        app('auth')->forgetGuards();
+                        $this->actingAs($freezeActor, 'sanctum');
+                        $blockedCoverageCmd = ['uuid' => '81000000-0000-4000-8000-000000000099',
+                            'version' => $startVersion, 'reason' => 'Uncertified writer coverage probe'];
+                        try {
+                            $intentReal->context($freezeActor, $januaryPeriodId, 'freeze', $blockedCoverageCmd,
+                                $realCloseCutoff, 'full_schema_real_close', $revisionSha);
+                            $this->fail('Close intent was issued while writer exclusivity remained uncertified.');
+                        } catch (DomainException $error) {
+                            $this->assertSame('close_readiness_unverified:writer_exclusivity_unverified',
+                                $error->getMessage());
+                        }
+                        config(['financial_candidate.allow_synthetic_close_certification' => true]);
+
                         $prepareBundle = function (\App\Models\User $commandActor, string $transition, array $cmd) use (
                             $use, $intentReal, $januaryPeriodId, $realCloseCutoff, $revisionSha, $closeJournal, $captureReal, $realPairs, $realIdentities, $realKeys, $bundlePath
                         ): array {
@@ -7383,6 +7403,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         @unlink($closeDbPath);
                         @unlink($bundlePath);
                         config(['financial_candidate.close_privilege_public_keys' => $closeTrustKeysPrior]);
+                        config(['financial_candidate.allow_synthetic_close_certification' => $syntheticCloseCertificationPrior]);
                         config($switchPrior);
                         $use('runtime');
                         app('auth')->forgetGuards();

@@ -34,6 +34,61 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
 
     public function __construct(private readonly FinancialCloseEvidenceDiagnostic $diagnostic) {}
 
+    /**
+     * A diagnostic inventory is not a certification. Every non-abort close
+     * transition requires proven raw-SQL and entrypoint exclusivity, observed
+     * runtime privileges, complete writer coverage and no unresolved
+     * operational gaps. The override is available only to disposable QA tests.
+     */
+    public function assertWriterCoverageCertified(array $writerCoverage): void
+    {
+        if (app()->environment('testing')
+            && config('financial_candidate.allow_synthetic_close_certification') === true) {
+            return;
+        }
+
+        foreach ([
+            'raw_sql_exclusivity_verified',
+            'exclusive_entrypoints_verified',
+            'runtime_privileges_verified',
+            'complete_writer_coverage_verified',
+            'closure_authorized',
+        ] as $flag) {
+            if (($writerCoverage[$flag] ?? false) !== true) {
+                throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+            }
+        }
+
+        $surface = $writerCoverage['operation_write_surface'] ?? null;
+        if (! is_array($surface) || ($surface['observed'] ?? false) !== true
+            || ($surface['unclassified'] ?? null) !== []
+            || ($surface['financial_direct_rights'] ?? null) !== 0) {
+            throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+        }
+
+        foreach (['writers', 'direct_writers'] as $inventoryKey) {
+            $rows = $writerCoverage[$inventoryKey] ?? null;
+            if (! is_array($rows) || $rows === []) {
+                throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+            }
+            foreach ($rows as $row) {
+                if (! is_array($row) || ($row['exclusive_entrypoints_verified'] ?? false) !== true) {
+                    throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+                }
+            }
+        }
+
+        $gaps = $writerCoverage['known_operational_gaps'] ?? null;
+        if (! is_array($gaps)) {
+            throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+        }
+        foreach ($gaps as $gap) {
+            if (! is_array($gap) || ($gap['status'] ?? null) !== 'accepted') {
+                throw new DomainException('close_readiness_unverified:writer_exclusivity_unverified');
+            }
+        }
+    }
+
     public function withVerifiedContext(int $periodId, string $action, int $actorId,
         DateTimeImmutable $now, bool $privilegesVerified, callable $callback): array
     {
@@ -128,6 +183,9 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
         }
         $now = $this->verifiedContext['now'];
         $report = $this->diagnostic->inspectLocked($actor, (int) $row->id, $now);
+        if (! in_array($action, ['abort', 'approve_replay'], true)) {
+            $this->assertWriterCoverageCertified($report['writer_coverage'] ?? []);
+        }
         $remaining = $this->remainingCloseBlockers($report);
         if ($remaining !== []) {
             throw new DomainException('close_readiness_unverified:'.implode(',', $remaining));

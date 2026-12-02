@@ -153,6 +153,7 @@ final class FinancialClosePrivilegeIntent
         }
         $this->configuredTrustRoots();
         $report = $this->diagnostic->inspectLocked($actor, $periodId, $now);
+        $this->proof->assertWriterCoverageCertified($report['writer_coverage'] ?? []);
         $inventory = $report['readiness_inventory'];
         if (! $this->proof->authorize('water', $action === 'freeze' ? 'request' : $action, (int) $actor->id)
             || $report['writer_coverage']['connection_privileges']['observed_role'] !== 'close'
