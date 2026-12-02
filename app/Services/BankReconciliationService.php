@@ -138,7 +138,7 @@ final class BankReconciliationService
     {
         if (! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             $this->reject('date', 'تاريخ كشف البنك غير صالح أو مستقبلي.');
         }
     }
@@ -454,7 +454,7 @@ final class BankReconciliationService
         $account = DB::table('treasury_accounts')->find($fee->treasury_account_id);
         $match = DB::table('bank_statement_matches')->where('bank_statement_line_id', $fee->bank_statement_line_id)->first();
         return $line && $statement && $account && $match && $account->channel === 'bank'
-            && $line->booked_on >= $account->opening_on && $line->booked_on <= now()->toDateString()
+            && $line->booked_on >= $account->opening_on && $line->booked_on <= now('Asia/Aden')->toDateString()
             && $this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $statement->id)->get())
             && $this->validFeePosting($posting, $statement, $line, $match, $fee);
     }
@@ -706,7 +706,7 @@ final class BankReconciliationService
             && MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12) > 0 && MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12) === $this->receiptMinor($payment->getRawOriginal('amount'))
             && $this->bankMinor($line->amount_minor) === MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12) && SignedMinor::parse($posting->amount_minor) === MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12)
             && $doc->cleared_on === $line->booked_on && $posting->effective_on === $line->booked_on
-            && $line->booked_on >= $account->opening_on && $line->booked_on <= today()->toDateString()
+            && $line->booked_on >= $account->opening_on && $line->booked_on <= today('Asia/Aden')->toDateString()
             && (int) $doc->approved_by !== (int) $statement->imported_by
             && (int) $doc->approved_by !== (int) $payment->user_id
             && (int) $posting->posted_by === (int) $doc->approved_by && (int) $match->matched_by === (int) $doc->approved_by

@@ -108,7 +108,7 @@ class ReadingController extends ApiController
         $lastReading = $this->readingService->latestReading($meter->id);
         $period = $this->readingService->calculateReadingPeriod(
             $meterId,
-            request()->query('reading_date') ?: today()->toDateString()
+            request()->query('reading_date') ?: today('Asia/Aden')->toDateString()
         );
 
         return response()->json([

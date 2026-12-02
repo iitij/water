@@ -51,9 +51,10 @@ class ReadingService
         if ($lastReading) {
             $this->assertUnambiguousAnchor($meter, $lastReading, $start->toDateString());
         }
-        $end = Carbon::parse($readingDate ?? today()->toDateString())->startOfDay();
+        $businessToday = today('Asia/Aden')->toDateString();
+        $end = Carbon::parse($readingDate ?? $businessToday)->startOfDay();
 
-        if ($end->gt(today()) || $end->lessThanOrEqualTo($start)) {
+        if ($end->toDateString() > $businessToday || $end->lessThanOrEqualTo($start)) {
             throw ValidationException::withMessages([
                 'reading_date' => ['يجب أن يكون تاريخ القراءة الجديدة لاحقاً لتاريخ القراءة السابقة أو التركيب وألا يقع في المستقبل.'],
             ]);

@@ -166,7 +166,7 @@ class Reading extends Model
         $observed = $this->actual_reading_date ?? $this->reading_date;
         $end = $observed ? CarbonImmutable::parse($observed)->toDateString() : null;
         if (! $end || $end <= CarbonImmutable::parse($this->period_start)->toDateString()
-            || $end > today()->toDateString()
+            || $end > today('Asia/Aden')->toDateString()
             || ReadingQuantity::validated($this->getAttributes()['current_reading'], 'current_reading')
                 < ReadingQuantity::validated($this->getAttributes()['previous_reading'], 'previous_reading')) {
             throw ValidationException::withMessages(['reading_date' => 'تاريخ أو قيمة القراءة المصححة غير صالح.']);

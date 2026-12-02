@@ -19,7 +19,7 @@ final class BankReconciliationController extends ApiController
         $data = $request->validate([
             'reference' => ['required', 'string', 'max:150'],
             'from_date' => ['required', 'date_format:Y-m-d'],
-            'to_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:from_date', 'before_or_equal:today'],
+            'to_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:from_date', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'opening_amount' => ['required', 'regex:/^-?\d{1,12}(?:\.\d{1,2})?$/D'],
             'closing_amount' => ['required', 'regex:/^-?\d{1,12}(?:\.\d{1,2})?$/D'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],

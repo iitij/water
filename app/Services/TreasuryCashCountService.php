@@ -66,7 +66,7 @@ final class TreasuryCashCountService
     {
         $account = DB::table('treasury_accounts')->where('id', $id)->lockForUpdate()->first();
         abort_unless($account, 404);
-        if ($account->channel !== 'cash' || $account->opening_on > today()->toDateString()) {
+        if ($account->channel !== 'cash' || $account->opening_on > today('Asia/Aden')->toDateString()) {
             throw ValidationException::withMessages(['account' => 'يلزم حساب خزينة نقدية مفتوح.']);
         }
         return $account;

@@ -153,7 +153,7 @@ class CashSessionService
             throw ValidationException::withMessages(['opening_amount' => 'الافتتاح بمبلغ موجب يتطلب سند تمويل مثبتاً من الخزينة.']);
         }
         return $this->lifecycle($user, null, 'open', function (User $user, ?CashSession $unused, ?string $effectiveOn = null) use ($squareId, $notes,$permit,$verifier): CashSession|string {
-            $session = $this->createOpenSession($user, 0, $squareId, $notes, $effectiveOn ?? now()->toDateString(),$permit,$verifier);
+            $session = $this->createOpenSession($user, 0, $squareId, $notes, $effectiveOn ?? now('Asia/Aden')->toDateString(),$permit,$verifier);
             if ($verifier!==null) return $session;
             $this->auditOpening($session, $user);
             return $session->fresh();
@@ -260,7 +260,7 @@ class CashSessionService
                     && $this->sessionMinor($session, 'opening_amount') === $minor, 409, 'سجل التمويل غير متطابق؛ يلزم التدقيق.');
                 return $session;
             }
-            $today = $gatedWriter === null ? now()->toDateString() : FinancialWriteGate::currentContext()['effective_on'];
+            $today = $gatedWriter === null ? now('Asia/Aden')->toDateString() : FinancialWriteGate::currentContext()['effective_on'];
             if ($account->channel !== 'cash' || $account->opening_on > $today) {
                 throw ValidationException::withMessages(['treasury_account_id' => 'يلزم حساب خزينة نقدية مفتوح.']);
             }

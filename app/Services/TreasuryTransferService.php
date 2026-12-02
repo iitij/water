@@ -35,7 +35,7 @@ final class TreasuryTransferService
             || mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000
             || ! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             $this->reject('transfer', 'بيانات التحويل أو الإثبات غير صالحة.');
         }
         $minor = Cash::input($data['amount'], 'amount', DecimalDomain::D14, 1, digitsOnly: true);
