@@ -35,6 +35,20 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
+      recovery:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
     env:
       APP_ENV: testing
       DB_CONNECTION: mysql
@@ -164,3 +178,39 @@ jobs:
             echo "::error::$summary"
             exit "$status"
           fi
+      - name: Recover the closed accounting fixture and its reading attachments
+        env:
+          SOURCE: ${{ job.services.mysql.id }}
+          TARGET: ${{ job.services.recovery.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          snapshot=$(mktemp -d "$RUNNER_TEMP/water-close-restore.XXXXXXXX")
+          trap 'rm -rf "$snapshot"' EXIT
+          test -n "$SOURCE" && test -n "$TARGET" && test "$SOURCE" != "$TARGET"
+          sql() {
+            docker exec -i "$1" mysql -uroot -pdisposable_root_password --comments -NB water_test "${@:2}"
+          }
+          dump() {
+            docker exec "$1" mysqldump -uroot -pdisposable_root_password --single-transaction --order-by-primary --hex-blob --skip-comments --no-tablespaces --set-gtid-purged=OFF "${@:2}" water_test
+          }
+          # The application fixture has finished writing both the DB and the public disk.
+          test "$(sql "$SOURCE" -e 'SELECT COUNT(*) FROM financial_period_closures')" -gt 0
+          test "$(sql "$SOURCE" -e 'SELECT COUNT(*) FROM payments')" -gt 0
+          dump "$SOURCE" --routines --events --triggers > "$snapshot/schema-and-data.sql"
+          tar -C storage/app/public -cf "$snapshot/public.tar" .
+          mkdir "$snapshot/recovered-public"
+          tar -C "$snapshot/recovered-public" -xf "$snapshot/public.tar"
+          sql "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          sql "$TARGET" < "$snapshot/schema-and-data.sql"
+          dump "$SOURCE" --no-create-info --skip-triggers > "$snapshot/expected-rows.sql"
+          dump "$TARGET" --no-create-info --skip-triggers | cmp "$snapshot/expected-rows.sql" -
+          sql "$TARGET" -e "SELECT DISTINCT image_path FROM readings WHERE image_path IS NOT NULL AND image_path <> ''" > "$snapshot/image-paths"
+          test -s "$snapshot/image-paths"
+          while IFS= read -r image_path; do
+            [[ "$image_path" =~ ^readings/[A-Za-z0-9_-]+-([a-f0-9]{64})\.png$ ]]
+            expected_hash=${BASH_REMATCH[1]}
+            recovered="$snapshot/recovered-public/$image_path"
+            test -f "$recovered"
+            test "$(sha256sum "$recovered" | cut -d' ' -f1)" = "$expected_hash"
+          done < "$snapshot/image-paths"
