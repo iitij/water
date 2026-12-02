@@ -44,39 +44,36 @@ class PostedFinancialDocumentTest extends TestCase
             'name' => 'Synthetic financial account',
             'square_id' => Square::create(['name' => 'Financial test'])->id,
             'status' => 'active',
+            'subscription_start_date' => '2026-01-01',
         ]);
         return Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'ACC03-'.$subscriber->id]);
     }
 
-    private function postInvoice(Meter $meter): Invoice
+    private     private function postInvoice(Meter $meter): Invoice
     {
-        \App\Models\Tariff::create(['name' => 'Synthetic posted invoice tariff', 'unit_price' => 600, 'is_active' => true]);
-        $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-02-01',
-            'period_start' => '2026-01-01', 'period_end' => '2026-02-01',
-            'previous_reading' => 0, 'current_reading' => 1]);
+        \\App\\Models\\Tariff::create(['name' => 'Synthetic posted invoice tariff', 'unit_price' => 600, 'is_active' => true]);
+        \\App\\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
         $this->actingAs(User::factory()->create(['role' => 'admin']), 'sanctum');
-        $response = $this->postJson('/api/invoices', [
-            'subscriber_id' => $meter->subscriber_id, 'meter_id' => $meter->id,
-            'consumption_fee' => 600, 'total_amount' => 9000,
-            'previous_balance' => 8000, 'credit_applied' => 5000,
-        ])->assertCreated();
-        return Invoice::findOrFail($response->json('invoice.id'));
+        $response = $this->postJson('/api/readings', [
+            'meter_id' => $meter->id,
+            'reading_date' => '2026-02-01',
+            'current_reading' => 1,
+        ])->assertCreated()->assertJsonPath('invoice_issued', true);
+        return Invoice::findOrFail((int) $response->json('invoice_data.id'));
     }
 
-    public function test_posted_invoice_is_immutable_and_server_derives_total(): void
+    public     public function test_posted_invoice_is_immutable_and_server_derives_total(): void
     {
         $meter = $this->meter();
         $invoice = $this->postInvoice($meter);
         $this->assertSame('600.00', $invoice->total_amount);
         $this->assertSame('0.00', $invoice->previous_balance);
         $this->assertSame('0.00', $invoice->credit_applied);
-        $this->putJson('/api/invoices/'.$invoice->id, ['total_amount' => 1])
-            ->assertUnprocessable()->assertJsonValidationErrors('total_amount');
-        $this->postJson('/api/invoices/'.$invoice->id.'/recalculate')
-            ->assertUnprocessable()->assertJsonValidationErrors('invoice');
-        $this->putJson('/api/invoices/'.$invoice->id, ['notes' => 'Administrative note'])->assertOk();
+        $this->putJson('/api/invoices/'.$invoice->id, ['total_amount' => 1])->assertForbidden();
+        $this->postJson('/api/invoices/'.$invoice->id.'/recalculate')->assertForbidden();
+        $this->putJson('/api/invoices/'.$invoice->id, ['notes' => 'Administrative note'])->assertForbidden();
         $this->assertSame('600.00', $invoice->fresh()->total_amount);
-        $this->assertSame('Administrative note', $invoice->fresh()->notes);
+        $this->assertNull($invoice->fresh()->notes);
         $this->assertSame(600.0, $meter->subscriber->getAccountDebt());
         $this->assertDatabaseCount('transactions', 1);
 
@@ -161,7 +158,7 @@ class PostedFinancialDocumentTest extends TestCase
         $this->assertSame($before, Transaction::withTrashed()->orderBy('id')->get()->toArray());
     }
 
-    public function test_unposted_draft_edit_does_not_create_ledger_entry(): void
+    public     public function test_unposted_draft_edit_is_forbidden_and_does_not_create_ledger_entry(): void
     {
         $meter = $this->meter();
         $this->actingAs(User::factory()->create(['role' => 'admin']), 'sanctum');
@@ -175,10 +172,11 @@ class PostedFinancialDocumentTest extends TestCase
             'consumption_fee' => 100,
             'total_amount' => 100,
         ]);
-        $this->putJson('/api/invoices/'.$draft->id, ['consumption_fee' => 200])->assertOk();
-        $this->assertSame('200.00', $draft->fresh()->total_amount);
+        $this->putJson('/api/invoices/'.$draft->id, ['consumption_fee' => 200])->assertForbidden();
+        $this->assertSame('100.00', $draft->fresh()->total_amount);
         $this->assertSame('draft', $draft->fresh()->status);
         $this->assertDatabaseCount('transactions', 0);
         $this->assertSame(0.0, $meter->subscriber->getAccountBalance());
     }
+
 }
