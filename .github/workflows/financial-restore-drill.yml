@@ -1,0 +1,109 @@
+name: Isolated MySQL backup and restore
+on:
+  pull_request:
+    branches: ['main']
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/financial-restore-drill.yml'
+      - 'database/migrations/**'
+permissions:
+  contents: read
+jobs:
+  restore-mysql:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      restore:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: water_test
+      DB_USERNAME: water_qa
+      DB_PASSWORD: disposable_qa_password
+      DB_URL: ''
+      WATER_QA_REVISION: ${{ github.event.pull_request.head.sha }}
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sodium, mbstring, pdo_mysql, pdo_sqlite, dom, curl, fileinfo, gd, intl, zip, bcmath
+          coverage: none
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          test ! -e .env.testing
+          mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
+          composer install --no-interaction --no-progress --prefer-dist
+          git diff --exit-code -- composer.lock
+      - name: Migrate disposable real schema and install protection
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          php artisan migrate --force
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install(); app(App\Services\FinancialReceiptLifecycleRoutine::class)->install(); app(App\Services\FinancialInvoiceDocumentRoutine::class)->install(); app(App\Services\FinancialInvoiceProjectionRoutine::class)->install(); app(App\Services\FinancialReadingRoutine::class)->install(); app(App\Services\FinancialReceiptCorrectionRoutine::class)->install(); app(App\Services\FinancialCashSessionRoutine::class)->install(); app(App\Services\FinancialTreasuryCustodyRoutine::class)->install(); app(App\Services\FinancialCashControlRoutine::class)->install(); app(App\Services\FinancialHeldCashRoutine::class)->install(); app(App\Services\FinancialCollectionEvidenceRoutine::class)->install(); app(App\Services\FinancialTreasurySourcePostingRoutine::class)->install(); app(App\Services\FinancialSubscriberBirthRoutine::class)->install(); app(App\Services\FinancialMeterBirthRoutine::class)->install(); app(App\Services\FinancialMeterReplacementRoutine::class)->install();'
+      - name: Restore migrated schema on the second MySQL server
+        env:
+          SOURCE: ${{ job.services.mysql.id }}
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SOURCE" && test -n "$TARGET" && test "$SOURCE" != "$TARGET"
+          mysql_on() {
+            docker exec -i "$1" mysql -uroot -pdisposable_root_password -N -B water_test "${@:2}"
+          }
+          dump_from() {
+            docker exec "$1" mysqldump -uroot -pdisposable_root_password --single-transaction --order-by-primary --routines --events --triggers --hex-blob --skip-comments --set-gtid-purged=OFF --no-tablespaces water_test
+          }
+          test "$(mysql_on "$SOURCE" -e 'SELECT COUNT(*) FROM migrations')" -gt 0
+          test "$(mysql_on "$SOURCE" -e 'SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema=DATABASE()')" -gt 0
+          test "$(mysql_on "$SOURCE" -e 'SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE()')" -gt 0
+          backup="$RUNNER_TEMP/water-qa.sql"
+          trap 'rm -f "$backup"' EXIT
+          dump_from "$SOURCE" > "$backup"
+          mysql_on "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          mysql_on "$TARGET" < "$backup"
+          dump_from "$TARGET" | cmp "$backup" -
+          echo "Restored schema, migration rows, triggers and routines match the source dump."
