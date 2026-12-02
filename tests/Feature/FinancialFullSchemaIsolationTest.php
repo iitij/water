@@ -3875,6 +3875,8 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             $closeActor = \App\Models\User::query()->findOrFail($actor->id);
             $this->actingAs($closeActor, 'sanctum');
             $intentService = app(\App\Services\FinancialClosePrivilegeIntent::class);
+            $syntheticPrivilegeHarnessPrior = config('financial_candidate.allow_synthetic_close_certification', false);
+            config(['financial_candidate.allow_synthetic_close_certification' => true]);
             $path = tempnam(sys_get_temp_dir(), 'water_full_privilege_');
             $this->assertNotFalse($path);
             $store = new \PDO('sqlite:'.$path, null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
@@ -4108,6 +4110,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 unset($journal, $store);
                 unlink($path);
                 $use('close');
+                config(['financial_candidate.allow_synthetic_close_certification' => $syntheticPrivilegeHarnessPrior]);
             }
             // The actual proof adapter must not certify an incomplete close,
             // even with valid account separation and matching source records.
