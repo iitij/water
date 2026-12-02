@@ -158,7 +158,6 @@ final class FinancialClosePeriod extends Command
         };
     }
 
-    /** @return array{0: FinancialClosePrivilegeVerification, 1: PDO} */
     private function protectedEvidenceFile(string $path): string
     {
         if (is_link($path) || ! is_file($path)) {
@@ -180,6 +179,7 @@ final class FinancialClosePeriod extends Command
         return $realPath;
     }
 
+    /** @return array{0: FinancialClosePrivilegeVerification, 1: PDO} */
     private function buildVerification(FinancialClosePrivilegeIntent $intent): array
     {
         $deployment = (string) ($this->option('deployment') ?? '');

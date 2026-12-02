@@ -609,3 +609,15 @@ Still not certified:
 - The known held-cash release and signed-refund restricted execution gaps remain target-unverified.
 - No real staging migration state, live financial balances, backup schedule, or production restore has been inspected. The populated migration and restore evidence above is disposable CI only.
 - No production data, settings, or deployment were changed.
+
+## CI confirmation and follow-up (2026-12-02)
+
+The previous checkpoint's statement that `70b84f1` had no workflow runs was incorrect. The Actions run-list was rechecked by head SHA. Four workflows completed successfully on exactly `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`:
+- Full-schema restricted MySQL close and restore: [46922709853](https://github.com/iitij/water/actions/runs/46922709853).
+- Review/close grant isolation: [46922710078](https://github.com/iitij/water/actions/runs/46922710078).
+- SQLite and MySQL integrated accounting: [46922710075](https://github.com/iitij/water/actions/runs/46922710075).
+- Isolated MySQL backup/restore and populated meter-migration impact: [46922709890](https://github.com/iitij/water/actions/runs/46922709890).
+
+All jobs and steps in those four runs concluded successfully. The full-schema run included the restricted-account fixture, three-role signed close CLI transition, and restore of the closed accounting fixture with reading attachments. The restore run included restricted trigger-metadata verification and populated legacy meter-impact checks. These are CI fixtures, not live staging evidence.
+
+The new candidate commit `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28` adds the protected evidence-file boundary and corresponding fail-closed assertions. At the time of this update, no Actions run was yet attached to `e5681c5`; do not treat the `70b84f1` green runs as validation of the new change. The PHPDoc placement in the helper was corrected in the follow-up commit. Fresh CI remains required.

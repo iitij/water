@@ -12,16 +12,16 @@
 
 ## Latest repository observation
 
-The latest observed PR head before this checkpoint was `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`. It was 1,074 commits ahead of accepted #201 and had no divergence. PR #202 was open and draft.
+The PR head before the file-boundary change was `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`, 1,074 commits ahead of accepted #201 with no divergence. This checkpoint advanced the candidate to `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28` (1,075 commits ahead, no divergence). PR #202 remains open and draft.
 
-The detailed chronology is maintained in [FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md](../FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md). The most recent complete green CI set observed was attached to ancestor `e538f4a95e98c8994f0c547ae3c380fe07e01630`, not the observed PR head:
+The detailed chronology is maintained in [FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md](../FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md). Four workflows completed successfully on exactly `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`:
 
-- Full-schema MySQL, including restricted worker identities, signed close CLI fixture and restore/attachment verification: [46904000394](https://github.com/iitij/water/actions/runs/46904000394).
-- Review and close grant isolation: [46904000129](https://github.com/iitij/water/actions/runs/46904000129).
-- Integrated SQLite and MySQL accounting cycle: [46904001092](https://github.com/iitij/water/actions/runs/46904001092).
-- Isolated MySQL restore and populated meter-migration impact fixture: [46904000060](https://github.com/iitij/water/actions/runs/46904000060).
+- Full-schema MySQL restricted workers, signed three-role close CLI flow and closed-fixture restore: [46922709853](https://github.com/iitij/water/actions/runs/46922709853).
+- Review and close grant isolation: [46922710078](https://github.com/iitij/water/actions/runs/46922710078).
+- Integrated SQLite and MySQL accounting cycle: [46922710075](https://github.com/iitij/water/actions/runs/46922710075).
+- Isolated MySQL restore and populated legacy meter-impact fixture: [46922709890](https://github.com/iitij/water/actions/runs/46922709890).
 
-The candidate moved 10 commits after `e538f4a`; no workflow run or combined status was attached to `70b84f1` when inspected. The new file-boundary change in this checkpoint requires fresh CI before any candidate acceptance.
+All four runs and all listed jobs/steps concluded successfully. The candidate then advanced to `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28`, which adds protected external evidence-file checks. No Actions run was attached to `e5681c5` at the time of this update; the `70b84f1` green runs are not validation of that change.
 
 ## Four required acceptance gates
 
