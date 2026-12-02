@@ -5,6 +5,7 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - 'app/Services/Financial*'
+      - 'app/Services/CollectionEvidenceGate.php'
       - 'app/Models/Tariff.php'
       - 'app/Http/Middleware/Financial*'
       - 'bootstrap/app.php'
@@ -12,6 +13,8 @@ on:
       - 'app/Services/RuntimeDatabasePrivileges.php'
       - 'database/migrations/**'
       - 'tests/Feature/FinancialFullSchemaIsolationTest.php'
+      - 'tests/Unit/FinancialCloseReadinessProofSourceTest.php'
+      - 'tests/Unit/CollectionEvidenceGatePolicyTest.php'
       - '.github/workflows/financial-full-schema-isolation.yml'
 permissions:
   contents: read
