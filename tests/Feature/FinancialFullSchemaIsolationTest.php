@@ -7083,6 +7083,179 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $negativeAfter=$negativeState();
                     $this->assertFalse($adjuster->adjust($as('approve'),...$negativeArgs)['registry_created']);
                     $this->assertEquals($negativeAfter,$negativeState());
+
+                    // Step 2 & Step 3 acceptance: isolated admin review bridge gating +
+                    // full real close certification on January 2027-01 via 3-worker
+                    // challenge verification, FinancialCloseReadinessProofSource, and CLI.
+                    $reviewOriginPrior = config('financial_candidate.admin_action_review_origin');
+                    $bridgeFlagPrior = config('database.financial_admin_bridge_worker');
+                    config([
+                        'database.financial_admin_bridge_worker' => true,
+                        'database.financial_http_write_worker' => false,
+                        'financial_candidate.admin_action_review_origin' => 'https://review-qa.water.test',
+                    ]);
+                    try {
+                        $webAdmin = \App\Models\User::query()->findOrFail($actor->id);
+                        \Illuminate\Support\Facades\Auth::guard('web')->setUser($webAdmin);
+                        $this->assertFalse(\App\Filament\Resources\VoidRequests\VoidRequestResource::canViewAny());
+                        $this->assertTrue(\App\Filament\Pages\FinancialReviewDocuments::canAccess());
+                    } finally {
+                        \Illuminate\Support\Facades\Auth::guard('web')->logout();
+                        config([
+                            'database.financial_admin_bridge_worker' => $bridgeFlagPrior,
+                            'financial_candidate.admin_action_review_origin' => $reviewOriginPrior,
+                        ]);
+                    }
+
+                    $switchKeys = ['invoices', 'cash_receipts', 'collection_evidence', 'cash_session_lifecycle',
+                        'void_api', 'subscriber_transfers', 'treasury_opening_funding', 'treasury_transfers',
+                        'cash_handovers', 'refunds', 'completed_cash_refund', 'bank_fees', 'bank_evidence',
+                        'cash_count_adjustments', 'late_cash_settlements', 'noncash_settlements',
+                        'active_held_release', 'signed_collection_settlements', 'independent_cash_receipts'];
+                    $switchPrior = [];
+                    foreach ($switchKeys as $switchKey) {
+                        $switchPrior['financial_candidate.'.$switchKey] = config('financial_candidate.'.$switchKey);
+                    }
+                    $this->travelTo(\Carbon\Carbon::parse('2027-02-01T00:00:00+03:00'));
+                    $realCloseCutoff = now()->toDateTimeImmutable();
+                    $closeDbPath = tempnam(sys_get_temp_dir(), 'water_real_close_');
+                    $this->assertNotFalse($closeDbPath);
+                    $bundlePath = tempnam(sys_get_temp_dir(), 'water_real_close_bundle_');
+                    $this->assertNotFalse($bundlePath);
+                    $closeStore = new \PDO('sqlite:'.$closeDbPath, null, null, [\PDO::ATTR_ERRMODE => \PDO::ERRMODE_EXCEPTION]);
+                    $closeJournal = new \App\Services\FinancialPrivilegeChallengeJournal($closeStore);
+                    $captureReal = app(\App\Services\FinancialPrivilegeEvidenceCapture::class);
+                    $intentReal = app(\App\Services\FinancialClosePrivilegeIntent::class);
+                    $readinessProof = app(\App\Services\FinancialCloseReadinessProofSource::class);
+                    $use('close');
+                    try {
+                        $januaryRow = DB::table('financial_periods')->where('scope_key', 'water')->where('month', '2027-01')->sole();
+                        $januaryPeriodId = (int) $januaryRow->id;
+                        $startVersion = (int) $januaryRow->version;
+                        $freezeActor = \App\Models\User::query()->findOrFail($principals['document']->id);
+                        $prepareActor = \App\Models\User::query()->findOrFail($principals['bytes']->id);
+                        $approveActor = \App\Models\User::query()->findOrFail($principals['approve']->id);
+                        $revisionSha = (string) getenv('WATER_QA_REVISION');
+                        $realPairs = [];
+                        $realKeys = [];
+                        $realIdentities = [];
+                        foreach (['runtime', 'review', 'close'] as $role) {
+                            $realPairs[$role] = sodium_crypto_sign_keypair();
+                            $realKeys[$role] = sodium_crypto_sign_publickey($realPairs[$role]);
+                            $realIdentities[$role] = 'water_full_'.$role.'@%';
+                        }
+                        $prepareBundle = function (\App\Models\User $commandActor, string $transition, array $cmd) use (
+                            $use, $intentReal, $januaryPeriodId, $realCloseCutoff, $revisionSha, $closeJournal, $captureReal, $realPairs, $realIdentities, $realKeys, $bundlePath
+                        ): array {
+                            app('auth')->forgetGuards();
+                            $this->actingAs($commandActor, 'sanctum');
+                            $use('close');
+                            $context = $intentReal->context($commandActor, $januaryPeriodId, $transition, $cmd,
+                                $realCloseCutoff, 'full_schema_real_close', $revisionSha);
+                            $context['challenge'] = $closeJournal->issue($context, time());
+                            $envelopes = [];
+                            foreach (['runtime', 'review', 'close'] as $role) {
+                                $use($role);
+                                $envelopes[] = $captureReal->capture($context['deployment'], $revisionSha,
+                                    $context['challenge'], sodium_crypto_sign_secretkey($realPairs[$role]), $context['close_intent_hash']);
+                            }
+                            $use('close');
+                            app('auth')->forgetGuards();
+                            $this->actingAs($commandActor, 'sanctum');
+                            $bundlePayload = [
+                                'envelopes' => $envelopes,
+                                'identities' => $realIdentities,
+                                'public_keys' => array_map('base64_encode', $realKeys),
+                            ];
+                            file_put_contents($bundlePath, json_encode($bundlePayload, JSON_THROW_ON_ERROR));
+                            return [$context, new \App\Services\FinancialClosePrivilegeVerification(
+                                $intentReal, $closeJournal, 'full_schema_real_close', $revisionSha,
+                                $context['challenge'], $envelopes, $realIdentities, $realKeys
+                            )];
+                        };
+
+                        foreach ($switchKeys as $switchKey) {
+                            config(['financial_candidate.'.$switchKey => true]);
+                        }
+                        // Fail closed when even one candidate switch is disabled.
+                        config(['financial_candidate.signed_collection_settlements' => false]);
+                        $blockedFreezeCmd = ['uuid' => '81000000-0000-4000-8000-000000000001',
+                            'version' => $startVersion, 'reason' => 'Real close certification blocked check'];
+                        [$blockedCtx, $blockedVerify] = $prepareBundle($freezeActor, 'freeze', $blockedFreezeCmd);
+                        try {
+                            (new FinancialCloseCoordinator(new FinancialClosePolicy(), $readinessProof, $blockedVerify))
+                                ->execute('water', '2027-01', 'freeze', (int) $freezeActor->id, $blockedFreezeCmd, $realCloseCutoff);
+                            $this->fail('Real readiness proof accepted incomplete candidate switch.');
+                        } catch (DomainException $error) {
+                            $this->assertSame('close_readiness_unverified:candidate_writer_switches_incomplete', $error->getMessage());
+                        }
+                        config(['financial_candidate.signed_collection_settlements' => true]);
+
+                        $this->artisan('financial:close', ['action' => 'readiness', 'month' => '2027-01', '--actor' => $freezeActor->id])
+                            ->assertExitCode(0);
+
+                        $realFreezeUuid = '81000000-0000-4000-8000-000000000002';
+                        $realFreezeCmd = ['uuid' => $realFreezeUuid, 'version' => $startVersion,
+                            'reason' => 'Certified real January close freeze'];
+                        [$freezeCtx, $freezeVerify] = $prepareBundle($freezeActor, 'freeze', $realFreezeCmd);
+                        $frozenReal = (new FinancialCloseCoordinator(new FinancialClosePolicy(), $readinessProof, $freezeVerify))
+                            ->execute('water', '2027-01', 'freeze', (int) $freezeActor->id, $realFreezeCmd, $realCloseCutoff);
+                        $this->assertSame('FROZEN', $frozenReal['current_state']);
+
+                        $use('runtime');
+                        try {
+                            app(FinancialWriteGate::class)->withinOpenPeriod('water', '2027-01-31',
+                                new DateTimeImmutable('2027-01-31T19:00:00Z'), fn () => $this->fail('Frozen real close allowed runtime write.'));
+                            $this->fail('Frozen real close did not fence runtime.');
+                        } catch (DomainException $error) {
+                            $this->assertSame('financial_scope_not_active', $error->getMessage());
+                        }
+
+                        $realPrepareCmd = ['uuid' => '81000000-0000-4000-8000-000000000003',
+                            'version' => $startVersion + 1, 'attempt_uuid' => $realFreezeUuid];
+                        [$prepareCtx, $prepareVerify] = $prepareBundle($prepareActor, 'prepare', $realPrepareCmd);
+                        $preparedReal = (new FinancialCloseCoordinator(new FinancialClosePolicy(), $readinessProof, $prepareVerify))
+                            ->execute('water', '2027-01', 'prepare', (int) $prepareActor->id, $realPrepareCmd, $realCloseCutoff);
+                        $preparedHash = $preparedReal['result']['attempt']['prepared']['hash'];
+                        $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $preparedHash);
+
+                        $realApproveUuid = '81000000-0000-4000-8000-000000000004';
+                        $realApproveCmd = ['uuid' => $realApproveUuid, 'version' => $startVersion + 2,
+                            'attempt_uuid' => $realFreezeUuid, 'snapshot_hash' => $preparedHash];
+                        [$approveCtx, $approveVerify] = $prepareBundle($approveActor, 'approve', $realApproveCmd);
+                        $this->artisan('financial:close', [
+                            'action' => 'approve',
+                            'month' => '2027-01',
+                            '--actor' => (string) $approveActor->id,
+                            '--uuid' => $realApproveUuid,
+                            '--attempt-uuid' => $realFreezeUuid,
+                            '--snapshot-hash' => $preparedHash,
+                            '--period-version' => (string) ($startVersion + 2),
+                            '--deployment' => 'full_schema_real_close',
+                            '--revision' => $revisionSha,
+                            '--challenge' => $approveCtx['challenge'],
+                            '--challenge-db' => $closeDbPath,
+                            '--bundle' => $bundlePath,
+                        ])->assertExitCode(0);
+
+                        $this->assertDatabaseHas('financial_periods', ['id' => $januaryPeriodId, 'state' => 'CLOSED', 'version' => $startVersion + 3]);
+                        $this->assertDatabaseCount('financial_period_closures', 3);
+                        $this->assertDatabaseHas('financial_scopes', ['scope_key' => 'water', 'active_freeze_uuid' => null]);
+
+                        $this->actingAs($approveActor, 'sanctum');
+                        $replayedReal = (new FinancialCloseCoordinator(new FinancialClosePolicy(), $readinessProof))
+                            ->execute('water', '2027-01', 'approve', (int) $approveActor->id, $realApproveCmd, $realCloseCutoff);
+                        $this->assertTrue($replayedReal['replayed']);
+                        $this->assertSame('CLOSED', $replayedReal['current_state']);
+                        $this->assertDatabaseCount('financial_period_closures', 3);
+                    } finally {
+                        unset($closeJournal, $closeStore);
+                        @unlink($closeDbPath);
+                        @unlink($bundlePath);
+                        config($switchPrior);
+                        $use('runtime');
+                        app('auth')->forgetGuards();
+                    }
                 } finally {
                     config($incidentPrior);
                     app('auth')->forgetGuards();

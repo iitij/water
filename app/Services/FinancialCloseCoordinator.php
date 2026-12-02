@@ -82,7 +82,10 @@ final class FinancialCloseCoordinator
                     && $existing->command_bytes === $bytes && hash_equals($hash, $existing->command_hash)
                     && isset($history[$command['uuid']]), 'close_replay_conflict');
                 if ($action === 'approve') {
-                    $evidence = $this->proof->evidence('approve_replay', $state, $actorId);
+                    $evidence = $this->proof instanceof FinancialCloseReadinessProofSource
+                        ? $this->proof->withVerifiedContext((int) $period->id, 'approve_replay', $actorId, $now, false,
+                            fn () => $this->proof->evidence('approve_replay', $state, $actorId))
+                        : $this->proof->evidence('approve_replay', $state, $actorId);
                     $this->need(($evidence['facts']['persisted_effects_verified'] ?? null) === true
                         && $state['state'] === 'CLOSED', 'close_replay_effects_unverified');
                 }
@@ -94,6 +97,7 @@ final class FinancialCloseCoordinator
             // The verifier is an additional, server-side prerequisite.
             // It never supplies facts or replaces the business proof.
             // Abort remains available for independent emergency recovery.
+            $privilegesVerified = false;
             if ($action !== 'abort') {
                 // Only disposable test fixtures may supply synthetic business
                 // proof without a signed privilege challenge. The actual
@@ -104,9 +108,13 @@ final class FinancialCloseCoordinator
                     'close_privilege_verification_required');
                 if ($this->privilegeVerification !== null) {
                     $this->privilegeVerification->requireLocked((int) $period->id, $action, $actorId, $command, $now, $identity);
+                    $privilegesVerified = true;
                 }
             }
-            $evidence = $this->proof->evidence($action, $state, $actorId);
+            $evidence = $this->proof instanceof FinancialCloseReadinessProofSource
+                ? $this->proof->withVerifiedContext((int) $period->id, $action, $actorId, $now, $privilegesVerified,
+                    fn () => $this->proof->evidence($action, $state, $actorId))
+                : $this->proof->evidence($action, $state, $actorId);
             $this->need(is_array($evidence['facts'] ?? null), 'close_proof_missing');
             $facts = array_replace($evidence['facts'], [
                 'scope' => $scope, 'authorized' => $capability, 'actor' => $actorId,

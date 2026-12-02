@@ -613,4 +613,42 @@ final class FinancialCloseCoordinatorTest extends TestCase
             config($previous);
         }
     }
+
+    public function test_readiness_proof_source_requires_verified_privileges_for_close_transitions(): void
+    {
+        $actor = \App\Models\User::factory()->create(['role' => 'super_admin']);
+        $actor->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
+        $period = DB::table('financial_periods')->where('scope_key', 'water')->where('month', '2026-11')->sole();
+        $payload = [
+            'scope' => 'water',
+            'month' => '2026-11',
+            'state' => $period->state,
+            'version' => (int) $period->version,
+            'start' => $period->start_on,
+            'next' => $period->next_on,
+        ];
+        $proof = app(\App\Services\FinancialCloseReadinessProofSource::class);
+
+        try {
+            $this->rejects('close_unauthorized', fn () => DB::transaction(fn () => $proof->evidence('freeze', $payload, (int) $actor->id)));
+            $this->actingAs($actor, 'sanctum');
+            $this->rejects('close_privilege_verification_required', fn () => DB::transaction(fn () => $proof->evidence('freeze', $payload, (int) $actor->id)));
+
+            $coordinator = new FinancialCloseCoordinator(new FinancialClosePolicy(), $proof);
+            $this->rejects('close_privilege_verification_required', fn () => $coordinator->execute(
+                'water',
+                '2026-11',
+                'freeze',
+                (int) $actor->id,
+                ['uuid' => self::FREEZE, 'version' => 0, 'reason' => 'Unverified transition test'],
+                new DateTimeImmutable('2026-12-01T00:00:00+03:00')
+            ));
+            $this->assertDatabaseCount('financial_close_commands', 0);
+            $this->assertDatabaseCount('financial_period_closures', 0);
+            $this->assertDatabaseHas('financial_periods', ['month' => '2026-11', 'state' => 'OPEN', 'version' => 0]);
+            $this->assertSame(0, DB::transactionLevel());
+        } finally {
+            app('auth')->forgetGuards();
+        }
+    }
 }

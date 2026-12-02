@@ -75,4 +75,15 @@ final class FinancialReviewWriterPrivilegesTest extends TestCase
         $this->expectException(\DomainException::class);
         \App\Services\FinancialReviewEndpoint::intent('close_approve',1,[]);
     }
+
+    public function test_isolated_admin_bridge_hides_unbridged_void_requests_resource(): void
+    {
+        $previous = config('database.financial_admin_bridge_worker');
+        config(['database.financial_admin_bridge_worker' => true]);
+        try {
+            $this->assertFalse(\App\Filament\Resources\VoidRequests\VoidRequestResource::canViewAny());
+        } finally {
+            config(['database.financial_admin_bridge_worker' => $previous]);
+        }
+    }
 }
