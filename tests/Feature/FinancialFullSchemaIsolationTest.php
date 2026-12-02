@@ -4289,21 +4289,27 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                 'attempt_uuid' => $nextUuid, 'snapshot_hash' => $nextPrepared['result']['attempt']['prepared']['hash']];
             // The requester and preparer cannot obtain approval evidence
             // even when the next-period sources and stored snapshot match.
-            foreach ([$actor, $collector] as $excluded) {
-                $excluded = \App\Models\User::query()->findOrFail($excluded->id);
-                $this->actingAs($excluded, 'sanctum');
-                try {
-                    $intentService->context($excluded, $nextId, 'approve', $nextApprove,
-                        $nextCutoff, 'full_schema_qa', $revision);
-                    $this->fail('Self-approval intent accepted.');
-                } catch (DomainException $error) {
-                    $this->assertSame('self_approval', $error->getMessage());
+            $syntheticNextApprovalGatePrior = config('financial_candidate.allow_synthetic_close_certification');
+            config(['financial_candidate.allow_synthetic_close_certification' => true]);
+            try {
+                foreach ([$actor, $collector] as $excluded) {
+                    $excluded = \App\Models\User::query()->findOrFail($excluded->id);
+                    $this->actingAs($excluded, 'sanctum');
+                    try {
+                        $intentService->context($excluded, $nextId, 'approve', $nextApprove,
+                            $nextCutoff, 'full_schema_qa', $revision);
+                        $this->fail('Self-approval intent accepted.');
+                    } catch (DomainException $error) {
+                        $this->assertSame('self_approval', $error->getMessage());
+                    }
                 }
+                $approvalActor = \App\Models\User::query()->findOrFail($receiver->id);
+                $this->actingAs($approvalActor, 'sanctum');
+                $approvalContext = $intentService->context($approvalActor, $nextId, 'approve', $nextApprove,
+                    $nextCutoff, 'full_schema_qa', $revision);
+            } finally {
+                config(['financial_candidate.allow_synthetic_close_certification' => $syntheticNextApprovalGatePrior]);
             }
-            $approvalActor = \App\Models\User::query()->findOrFail($receiver->id);
-            $this->actingAs($approvalActor, 'sanctum');
-            $approvalContext = $intentService->context($approvalActor, $nextId, 'approve', $nextApprove,
-                $nextCutoff, 'full_schema_qa', $revision);
             $this->assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $approvalContext['close_intent_hash']);
             $this->assertDatabaseCount('financial_close_commands', 5);
             $this->assertDatabaseCount('financial_period_closures', 1);
