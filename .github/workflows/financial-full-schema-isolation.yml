@@ -150,4 +150,17 @@ jobs:
           GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_close'@'%';
           SQL
       - name: Verify migrated schema and real close worker with synthetic proof
-        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialFullSchemaIsolationTest.php
+        run: |
+          set +e
+          set -o pipefail
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialFullSchemaIsolationTest.php 2>&1 | tee "$RUNNER_TEMP/full-schema.log"
+          status=$?
+          set -e
+          if [[ "$status" -ne 0 ]]; then
+            summary="$(grep -A 8 -E 'FAILURES!|ERRORS!|There was|There were|Error:|Exception:|Failed asserting' "$RUNNER_TEMP/full-schema.log" | tr '\n' ' ' | cut -c1-1200)"
+            if [[ -z "$summary" ]]; then
+              summary="$(tail -n 25 "$RUNNER_TEMP/full-schema.log" | tr '\n' ' ' | cut -c1-1200)"
+            fi
+            echo "::error::$summary"
+            exit "$status"
+          fi

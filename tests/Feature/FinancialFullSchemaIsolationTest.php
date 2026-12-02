@@ -7089,6 +7089,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     // challenge verification, FinancialCloseReadinessProofSource, and CLI.
                     $reviewOriginPrior = config('financial_candidate.admin_action_review_origin');
                     $bridgeFlagPrior = config('database.financial_admin_bridge_worker');
+                    $httpWriteFlagPrior = config('database.financial_http_write_worker');
                     config([
                         'database.financial_admin_bridge_worker' => true,
                         'database.financial_http_write_worker' => false,
@@ -7104,6 +7105,7 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         app('auth')->forgetGuards();
                         config([
                             'database.financial_admin_bridge_worker' => $bridgeFlagPrior,
+                            'database.financial_http_write_worker' => $httpWriteFlagPrior,
                             'financial_candidate.admin_action_review_origin' => $reviewOriginPrior,
                         ]);
                     }
@@ -7249,6 +7251,22 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         $this->assertTrue($replayedReal['replayed']);
                         $this->assertSame('CLOSED', $replayedReal['current_state']);
                         $this->assertDatabaseCount('financial_period_closures', 3);
+                    } catch (\Throwable $realCloseError) {
+                        $diagSummary = '';
+                        if (isset($freezeActor, $januaryPeriodId)) {
+                            try {
+                                $use('close');
+                                $diagReport = app(\App\Services\FinancialCloseEvidenceDiagnostic::class)
+                                    ->inspect($freezeActor, $januaryPeriodId, $realCloseCutoff);
+                                $diagCandidate = app(\App\Services\FinancialCloseSnapshotCandidate::class)->inspect($diagReport);
+                                $diagSummary = ' blockers='.json_encode($diagReport['blockers'] ?? [])
+                                    .' candidate_issues='.json_encode($diagCandidate['issues'] ?? [])
+                                    .' openings_issues='.json_encode($diagReport['predecessor_opening_reconciliation']['issues'] ?? []);
+                            } catch (\Throwable $diagError) {
+                                $diagSummary = ' diag_error='.$diagError->getMessage();
+                            }
+                        }
+                        $this->fail($realCloseError::class.': '.$realCloseError->getMessage().' @ '.basename($realCloseError->getFile()).':'.$realCloseError->getLine().$diagSummary);
                     } finally {
                         unset($closeJournal, $closeStore);
                         @unlink($closeDbPath);
