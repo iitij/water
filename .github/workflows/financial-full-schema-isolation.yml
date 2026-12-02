@@ -126,7 +126,20 @@ jobs:
       - name: Verify collection evidence legacy fallback is fail closed
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/CollectionEvidenceGatePolicyTest.php
       - name: Verify invoice entry is automatic-only and historical mutation is rejected
-        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/ReadingPeriodInvoiceConsistencyTest.php
+        run: |
+          set +e
+          set -o pipefail
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/ReadingPeriodInvoiceConsistencyTest.php 2>&1 | tee "$RUNNER_TEMP/reading-period.log"
+          status=$?
+          set -e
+          if [[ "$status" -ne 0 ]]; then
+            summary="$(grep -A 8 -E 'FAILURES!|ERRORS!|There was|There were|Error:|Exception:|Failed asserting|ArgumentCountError' "$RUNNER_TEMP/reading-period.log" | tr '\n' ' ' | cut -c1-1200)"
+            if [[ -z "$summary" ]]; then
+              summary="$(tail -n 25 "$RUNNER_TEMP/reading-period.log" | tr '\n' ' ' | cut -c1-1200)"
+            fi
+            echo "::error::$summary"
+            exit "$status"
+          fi
       - name: Verify signed refund trust and canonical binding
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RefundSourceSignatureVerifierTest.php
       - name: Migrate disposable real schema and install protection
