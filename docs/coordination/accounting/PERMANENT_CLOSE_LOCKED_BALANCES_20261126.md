@@ -93,3 +93,18 @@ After the coordinator consumes the one-use signed challenge from the distinct ru
 **This corrects gate ordering; it does not certify the candidate.** The current diagnostic still reports raw-SQL exclusivity, entrypoint exclusivity and complete writer coverage as false, and held-cash release/signed-refund operational gaps as unaccepted. Therefore the pre-challenge gate still blocks the real candidate. The five new unit tests have been committed but no CI run or commit status is available for the new head; they are not reported as passed.
 
 At head `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`, the approved #201 ancestry remains exact: 1,086 commits ahead, zero behind, merge base `e150d285512cbf94854a80b6ad466fee1bd6959c`. The branch remains the existing PR #202 branch. No excluded PR range or foundation branch was introduced. No production or staging database, deployment, migration or data was changed.
+
+## Collection-evidence entrypoint and legacy fallback hardening (2026-12-02)
+
+Current candidate source review confirms the earlier PR discussion about evidence paths has since been addressed in the service flow: `NonCashClaimService::submit/reject`, `LateReceiptReviewService::submit` and its rejection branch in `decideInternal`, and `ProspectiveSettlementEntry::decide` route evidence-only writes through `CollectionEvidenceGate`. The gate uses the current server event date in `Asia/Aden` as the effective period date; instrument/payment dates remain provenance. Monetary approvals remain with the gated posting writers.
+
+One remaining fail-open edge was found: if `financial_scopes.water` did not exist and no candidate/verifier flag was enabled, the gate used an ordinary transaction for the legacy path regardless of environment. The candidate now permits that legacy fallback only in `testing` or `local`, with no candidate and no scope row. Missing scope in staging/production now returns `financial_scope_not_configured`; no unbounded evidence write is attempted. The gate still rejects this path outside testing/staging even when a scope exists, so production operation is intentionally not enabled before staging acceptance.
+
+Commits:
+- `956eba7e0dba71d66370f96e06d48bfd216c920d`: restrict legacy fallback.
+- `ca9b6daa1be7b6a7aa5a8f7f6abdc6a234ffc2ad`: add two policy unit tests.
+- `2b3faeddf7ecb227a72695dafd8287c08219f5e0` and `a57afbdd09b7cd99f8736d254cb1da3fa70ae004`: include the close-gate and collection-fallback tests in the targeted full-schema workflow and its path filters.
+
+The five two-phase close-gate unit tests and two collection-fallback policy tests are committed. The affected full-schema workflow now lints the changed services/tests and runs both unit suites before the existing MySQL full-schema scenario. No workflow run or commit status is currently available for head `a57afbdd09b7cd99f8736d254cb1da3fa70ae004`; none of these new tests is reported as passed.
+
+PR #202 remains open, draft and unmerged; current head `a57afbdd09b7cd99f8736d254cb1da3fa70ae004` is 1,093 commits ahead of accepted #201, zero behind, with merge base exactly `e150d285512cbf94854a80b6ad466fee1bd6959c`. Base `main` is `0681c12f47d6b542c35d6d487a2bb810762bfb16`. No excluded PR range or foundation branch was introduced. No staging/production command, migration, data write or deployment was performed.
