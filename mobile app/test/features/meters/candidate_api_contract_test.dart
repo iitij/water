@@ -9,6 +9,8 @@ import 'package:water_project/core/finance/finance_api_client.dart';
 import 'package:water_project/core/fouad/api_client.dart';
 import 'package:water_project/features/invoices/data/datasources/invoices_remote_datasource.dart';
 import 'package:water_project/features/invoices/presentation/pages/invoice_issue_screen.dart';
+import 'package:water_project/features/invoices/presentation/pages/invoice_create_edit_screen.dart';
+import 'package:water_project/features/invoices/presentation/sheets/generate_invoice_sheets.dart';
 import 'package:water_project/features/invoices/data/models/invoice_query.dart';
 import 'package:water_project/features/meters/data/models/meter.dart';
 import 'package:water_project/features/meters/data/repositories/meters_repository_impl.dart';
@@ -51,6 +53,29 @@ void main() {
 
     expect(find.text('الإصدار اليدوي غير متاح'), findsOneWidget);
     expect(find.text('فاتورة يدوية'), findsNothing);
+  });
+
+  testWidgets('legacy invoice create/edit screen is read-only', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(home: InvoiceCreateEditScreen()),
+    );
+
+    expect(find.text('إنشاء وتعديل الفواتير اليدوي غير متاح'), findsOneWidget);
+    expect(find.byType(TextFormField), findsNothing);
+  });
+
+  testWidgets('legacy meter generation sheet is read-only', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(body: GenerateMeterInvoiceSheet()),
+      ),
+    );
+
+    expect(find.text('الإصدار اليدوي غير متاح'), findsOneWidget);
   });
 
   test('meter create and flat replacement match candidate API rules', () async {
