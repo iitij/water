@@ -64,7 +64,7 @@ class MobileConnectivityFixesTest extends TestCase
         return [$meter, $meter->subscriber];
     }
 
-    // / إصدار فاتورة استهلاك عبر الـ API نفسه (كما يفعل التطبيق) ثم تحديثها.
+    // إصدار القراءة عبر API؛ الفاتورة تصدر آلياً من القراءة المعتمدة.
     private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber): Invoice
     {
         if (! Tariff::where('is_active', true)->exists()) {
