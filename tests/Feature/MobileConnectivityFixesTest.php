@@ -65,31 +65,23 @@ class MobileConnectivityFixesTest extends TestCase
     }
 
     // / إصدار فاتورة استهلاك عبر الـ API نفسه (كما يفعل التطبيق) ثم تحديثها.
-    private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber)
+    private     private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber): Invoice
     {
         if (! Tariff::where('is_active', true)->exists()) {
-            \App\Models\Tariff::create(['name' => 'Synthetic baseline tariff', 'unit_price' => 600, 'is_active' => true]);
+            Tariff::create(['name' => 'Synthetic baseline tariff', 'unit_price' => 600, 'is_active' => true]);
         }
-        // قراءة حالية قبل إصدار الفاتورة حتى يوجد استهلاك.
-        $this->actingAs($this->admin, 'sanctum')
+        Setting::set('auto_issue_invoice_on_reading', '1');
+        $response = $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/readings', [
                 'meter_id' => $meter->id,
                 'reading_date' => now()->toDateString(),
                 'current_reading' => 15,
             ])
-            ->assertCreated();
+            ->assertCreated()->assertJsonPath('invoice_issued', true);
 
-        $response = $this->actingAs($this->admin, 'sanctum')
-            ->postJson('/api/invoices/generate-meter', [
-                'subscriber_id' => $subscriber->id,
-                'meter_id' => $meter->id,
-            ])
-            ->assertCreated();
-
-        $invoice = Invoice::findOrFail($response->json('invoice.id'));
-        $invoice->refresh();
-
-        return $invoice;
+        $invoice = Invoice::findOrFail((int) $response->json('invoice_data.id'));
+        $this->assertSame($subscriber->id, $invoice->subscriber_id);
+        return $invoice->refresh();
     }
 
     // ─── أعطال القراءة ───────────────────────────────────────────────
