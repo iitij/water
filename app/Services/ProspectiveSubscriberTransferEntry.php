@@ -15,12 +15,7 @@ final class ProspectiveSubscriberTransferEntry
 {
     public function enabled(): bool
     {
-        if (config('database.financial_http_write_worker') === true) {
-            abort_unless(app()->environment(['testing', 'staging']), 503);
-            return true;
-        }
-        if (config('financial_candidate.subscriber_transfers') !== true
-            && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) return false;
+        if (FinancialCandidateEntryPolicy::useLegacyFallback('subscriber_transfers')) return false;
         abort_unless(app()->environment(['testing', 'staging']), 503);
         return true;
     }
