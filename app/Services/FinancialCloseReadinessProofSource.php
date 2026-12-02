@@ -142,12 +142,15 @@ final class FinancialCloseReadinessProofSource implements FinancialCloseProofSou
         $manifestHash = $manifest['manifest_hash'] ?? null;
         $combined = $report['combined_carry_evidence'] ?? [];
 
+        if (config('financial_candidate.signed_collection_settlements') !== true
+            || config('financial_candidate.independent_cash_receipts') !== true
+            || ($report['writer_coverage']['all_candidate_switches_enabled'] ?? false) !== true) {
+            throw new DomainException('close_readiness_unverified:candidate_writer_switches_incomplete');
+        }
+
         if (DB::getDriverName() !== 'mysql'
             || ($privileges['observed_role'] ?? null) !== 'close'
             || ($privileges['close']['accepted'] ?? false) !== true
-            || config('financial_candidate.signed_collection_settlements') !== true
-            || config('financial_candidate.independent_cash_receipts') !== true
-            || ($report['writer_coverage']['all_candidate_switches_enabled'] ?? false) !== true
             || ($report['writer_coverage']['listed_guards_active'] ?? false) !== true
             || ($report['writer_coverage']['listed_direct_writer_guards_active'] ?? false) !== true
             || ($report['period_ended'] ?? false) !== true
