@@ -172,14 +172,14 @@ class HistoricalTariffTest extends TestCase
         $this->assertSame('2026-01-31', $tariff->fresh()->end_date->toDateString());
     }
 
-    public     public function test_manual_api_issuance_is_forbidden_and_auto_issue_uses_historical_tariff(): void
+    public function test_manual_api_issuance_is_forbidden_and_auto_issue_uses_historical_tariff(): void
     {
         $meter = $this->meter();
         $tariff = $this->tariff('600.25', '2026-01-01', '2026-01-31');
         $meter->update(['installed_at' => '2026-01-01']);
-        $admin = \\App\\Models\\User::factory()->create(['role' => 'admin']);
+        $admin = \App\Models\\User::factory()->create(['role' => 'admin']);
         $this->actingAs($admin, 'sanctum');
-        \\App\\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
+        \App\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
 
         $response = $this->postJson('/api/readings', [
             'meter_id' => $meter->id,
