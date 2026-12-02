@@ -106,5 +106,13 @@ jobs:
           mysql_on "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
           mysql_on "$TARGET" < "$backup"
           dump_from "$TARGET" > "$RUNNER_TEMP/water-restored.sql"
-          diff -u "$backup" "$RUNNER_TEMP/water-restored.sql" | head -80
+          columns="SELECT TABLE_NAME,COLUMN_NAME,CHARACTER_SET_NAME,COLLATION_NAME FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION"
+          mysql_on "$SOURCE" -e "$columns" > "$RUNNER_TEMP/source-columns"
+          mysql_on "$TARGET" -e "$columns" | cmp "$RUNNER_TEMP/source-columns" -
+          normalize_columns() {
+            sed -E '/^CREATE TABLE /,/^\) ENGINE=/ { /^  `[^`]+` /s/ CHARACTER SET utf8mb4 COLLATE utf8mb4_/ COLLATE utf8mb4_/; }' "$1"
+          }
+          normalize_columns "$backup" > "$RUNNER_TEMP/source-normalized"
+          normalize_columns "$RUNNER_TEMP/water-restored.sql" > "$RUNNER_TEMP/target-normalized"
+          diff -u "$RUNNER_TEMP/source-normalized" "$RUNNER_TEMP/target-normalized" | head -80
           echo "Restored schema, migration rows, triggers and routines match the source dump."
