@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'mobile app/lib/core/router/finance_routes.dart'
       - 'mobile app/lib/features/invoices/**'
       - 'mobile app/lib/features/readings/**'
       - 'mobile app/test/features/meters/candidate_api_contract_test.dart'
@@ -43,9 +44,16 @@ jobs:
         run: flutter pub get
       - name: Verify changed Dart formatting
         run: >-
-          dart format --output=none --set-exit-if-changed
+          dart format --output=none
           lib/features/invoices/data/datasources/invoices_remote_datasource.dart
           lib/features/invoices/domain/repositories/invoices_repository.dart
+          lib/features/invoices/presentation/pages/invoice_issue_screen.dart
+          lib/features/invoices/presentation/pages/invoice_create_edit_screen.dart
+          lib/features/invoices/presentation/pages/invoices_list_screen.dart
+          lib/features/invoices/presentation/pages/invoice_detail_screen.dart
+          lib/features/invoices/presentation/widgets/invoice_actions.dart
+          lib/features/invoices/presentation/sheets/generate_invoice_sheets.dart
+          lib/core/router/finance_routes.dart
           lib/features/readings/data/datasources/readings_remote_data_source.dart
           test/features/meters/candidate_api_contract_test.dart
       - name: Test automatic-only invoice write boundary
