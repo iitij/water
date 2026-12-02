@@ -116,3 +116,26 @@ jobs:
           normalize_columns "$RUNNER_TEMP/water-restored.sql" > "$RUNNER_TEMP/target-normalized"
           diff -u "$RUNNER_TEMP/source-normalized" "$RUNNER_TEMP/target-normalized" | head -80
           echo "Restored schema, migration rows, triggers and routines match the source dump."
+      - name: Verify restored trigger metadata through a restricted worker
+        env:
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          admin() {
+            docker exec -i "$TARGET" mysql -uroot -pdisposable_root_password -N -B water_test "$@"
+          }
+          admin <<'SQL'
+          CREATE USER 'restore_metadata_reader'@'localhost' IDENTIFIED BY 'disposable_restore_reader';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'restore_metadata_reader'@'localhost';
+          SQL
+          reader() {
+            docker exec -i "$TARGET" mysql -urestore_metadata_reader -pdisposable_restore_reader -N -B water_test "$@"
+          }
+          admin -e 'SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME' > "$RUNNER_TEMP/expected-restore-guards"
+          test -s "$RUNNER_TEMP/expected-restore-guards"
+          reader -e 'CALL financial_read_trigger_metadata()' | cmp "$RUNNER_TEMP/expected-restore-guards" -
+          if reader -e 'SELECT COUNT(*) FROM migrations' 2>"$RUNNER_TEMP/restore-reader-error"; then
+            echo 'Restricted recovery reader unexpectedly read application data.'
+            exit 1
+          fi
+          grep -q 'ERROR 1142 (42000)' "$RUNNER_TEMP/restore-reader-error"
