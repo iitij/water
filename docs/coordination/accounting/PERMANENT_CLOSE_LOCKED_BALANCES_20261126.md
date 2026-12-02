@@ -76,3 +76,20 @@ PR #202 remains open, draft and unmerged on `release/resume-175-final-accounting
 No Actions workflow run is attached to `ffc6b46` or `c48e0e6`; the current head has zero workflow runs and zero commit statuses. The only check run observed on the head is the unrelated `reject-removed-feature` check, successful at [46933940184](https://github.com/iitij/water/actions/runs/46933940184). It is not close acceptance. The last relevant green full-schema/review/integration/restore workflows remain attached to ancestor `70b84f1` only (46922709853, 46922710078, 46922710075, 46922709890); they do not validate this gate correction. The affected full-schema workflow must execute on the new code before any acceptance claim.
 
 No Namecheap workflow was dispatched. The deployment guide requires a separately authorized cPanel-to-Actions SSH key and `NAMECHEAP_SSH_PRIVATE_KEY` secret before its read-only audit can run. The repository still has no full Water staging deployment workflow; the stage-browser workflow is only a synthetic PDF trial. No production data, settings, migrations, or deployment were changed. Permanent close and production delivery remain NOT APPROVED.
+
+## Two-phase close authorization correction (2026-12-02)
+
+The challenge path previously called the final writer certification gate before issuing the privilege challenge. That gate required `runtime_privileges_verified`, although the three-role challenge is the mechanism that obtains that evidence. The ordering was circular.
+
+Candidate commits:
+- `15384a5aef1e5d700e547cae393e13bd0b3770ca`: split pre-challenge writer inventory certification from final transition certification.
+- `e8bbc410d2ad61e8a844b7956ad0e7d1a0580863`: challenge intent now requires only the pre-challenge inventory gate.
+- `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`: add five focused unit tests for the two phases and rejection of incomplete evidence.
+
+The pre-challenge gate still requires independently established raw-SQL exclusivity, complete entrypoint coverage, complete writer inventory, an observed write surface with zero direct financial DML and no unclassified rights, every writer/direct-writer entrypoint verified, and every known operational gap accepted. It deliberately does not claim runtime privilege verification or authorize a close.
+
+After the coordinator consumes the one-use signed challenge from the distinct runtime, review and close identities, the final gate derives `runtime_privileges_verified` from that successful verification. The final `closure_authorized` flag is supplied only after the action-specific period evidence, predecessor, cutoff manifest, snapshot/carry continuity and required guard checks have passed inside the locked close transaction. Abort recovery and read-only approval replay remain separate.
+
+**This corrects gate ordering; it does not certify the candidate.** The current diagnostic still reports raw-SQL exclusivity, entrypoint exclusivity and complete writer coverage as false, and held-cash release/signed-refund operational gaps as unaccepted. Therefore the pre-challenge gate still blocks the real candidate. The five new unit tests have been committed but no CI run or commit status is available for the new head; they are not reported as passed.
+
+At head `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`, the approved #201 ancestry remains exact: 1,086 commits ahead, zero behind, merge base `e150d285512cbf94854a80b6ad466fee1bd6959c`. The branch remains the existing PR #202 branch. No excluded PR range or foundation branch was introduced. No production or staging database, deployment, migration or data was changed.
