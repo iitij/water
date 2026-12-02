@@ -114,6 +114,13 @@ jobs:
           php -l tests/Feature/FinancialFullSchemaIsolationTest.php
           php -l tests/Unit/FinancialCloseReadinessProofSourceTest.php
           php -l tests/Unit/CollectionEvidenceGatePolicyTest.php
+      - name: Configure disposable MySQL trigger creation before database-backed tests
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
       - name: Verify two-phase close writer certification gates
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseReadinessProofSourceTest.php
       - name: Verify collection evidence legacy fallback is fail closed
