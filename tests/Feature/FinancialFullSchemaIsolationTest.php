@@ -7095,12 +7095,13 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                         'financial_candidate.admin_action_review_origin' => 'https://review-qa.water.test',
                     ]);
                     try {
+                        app('auth')->forgetGuards();
                         $webAdmin = \App\Models\User::query()->findOrFail($actor->id);
                         \Illuminate\Support\Facades\Auth::guard('web')->setUser($webAdmin);
                         $this->assertFalse(\App\Filament\Resources\VoidRequests\VoidRequestResource::canViewAny());
                         $this->assertTrue(\App\Filament\Pages\FinancialReviewDocuments::canAccess());
                     } finally {
-                        \Illuminate\Support\Facades\Auth::guard('web')->logout();
+                        app('auth')->forgetGuards();
                         config([
                             'database.financial_admin_bridge_worker' => $bridgeFlagPrior,
                             'financial_candidate.admin_action_review_origin' => $reviewOriginPrior,
