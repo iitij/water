@@ -22,7 +22,7 @@ class HistoricalTariffTest extends TestCase
     {
         $subscriber = Subscriber::create(['name' => 'Synthetic historical tariff',
             'square_id' => Square::create(['name' => 'Tariff test'])->id,
-            'status' => 'active']);
+            'status' => 'active', 'subscription_start_date' => '2026-01-01']);
         return Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'TARIFF-1']);
     }
 
@@ -172,13 +172,36 @@ class HistoricalTariffTest extends TestCase
         $this->assertSame('2026-01-31', $tariff->fresh()->end_date->toDateString());
     }
 
-    public function test_manual_api_issuance_ignores_client_amount_and_period_and_cannot_bill_twice(): void
+    public     public function test_manual_api_issuance_is_forbidden_and_auto_issue_uses_historical_tariff(): void
     {
         $meter = $this->meter();
         $tariff = $this->tariff('600.25', '2026-01-01', '2026-01-31');
-        $reading = $this->read($meter, '2026-01-01', '2026-02-01', 0, 10);
-        $admin = \App\Models\User::factory()->create(['role' => 'admin']);
-        $payload = [
+        $meter->update(['installed_at' => '2026-01-01']);
+        $admin = \\App\\Models\\User::factory()->create(['role' => 'admin']);
+        $this->actingAs($admin, 'sanctum');
+        \\App\\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
+
+        $response = $this->postJson('/api/readings', [
+            'meter_id' => $meter->id,
+            'reading_date' => '2026-02-01',
+            'current_reading' => 10,
+        ])->assertCreated()->assertJsonPath('invoice_issued', true);
+
+        $invoice = Invoice::findOrFail((int) $response->json('invoice_data.id'));
+        $reading = Reading::findOrFail((int) $response->json('reading.id'));
+        $this->assertSame('6002.50', $invoice->total_amount);
+        $this->assertSame('2026-01-01', $invoice->billing_period_start->toDateString());
+        $this->assertSame('2026-02-01', $invoice->billing_period_end->toDateString());
+        $this->assertSame('0.00', $invoice->previous_balance);
+        $this->assertSame('0.00', $invoice->credit_applied);
+        $this->assertNotSame('CLIENT-OVERRIDE', $invoice->bill_number);
+        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $invoice->id,
+            'reading_id' => $reading->id, 'tariff_id' => $tariff->id, 'amount' => 6002.50]);
+        $this->assertSame($invoice->id, $reading->fresh()->invoice_id);
+        $this->getJson('/api/invoices')->assertOk()->assertJsonPath('data.0.tariff_lines.0.unit_price', '600.25');
+        $this->getJson('/api/invoices/'.$invoice->id)->assertOk()->assertJsonPath('invoice.tariff_lines.0.amount', '6002.50');
+
+        $this->postJson('/api/invoices', [
             'subscriber_id' => $meter->subscriber_id,
             'meter_id' => $meter->id,
             'consumption_fee' => 1,
@@ -189,21 +212,8 @@ class HistoricalTariffTest extends TestCase
             'bill_date' => '2020-01-01',
             'billing_period_start' => '2020-01-01',
             'billing_period_end' => '2020-02-01',
-        ];
-        $this->actingAs($admin, 'sanctum')->postJson('/api/invoices', $payload)->assertCreated()
-            ->assertJsonPath('invoice.tariff_lines.0.unit_price', '600.25');
-        $invoice = Invoice::sole();
-        $this->assertSame('6002.50', $invoice->total_amount);
-        $this->assertSame('2026-01-01', $invoice->billing_period_start->toDateString());
-        $this->assertSame('2026-02-01', $invoice->billing_period_end->toDateString());
-        $this->assertSame('0.00', $invoice->previous_balance);
-        $this->assertNotSame('CLIENT-OVERRIDE', $invoice->bill_number);
-        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $invoice->id,
-            'reading_id' => $reading->id, 'tariff_id' => $tariff->id, 'amount' => 6002.50]);
-        $this->assertSame($invoice->id, $reading->fresh()->invoice_id);
-        $this->getJson('/api/invoices')->assertOk()->assertJsonPath('data.0.tariff_lines.0.unit_price', '600.25');
-        $this->getJson('/api/invoices/'.$invoice->id)->assertOk()->assertJsonPath('invoice.tariff_lines.0.amount', '6002.50');
-        $this->postJson('/api/invoices', $payload)->assertUnprocessable();
+        ])->assertForbidden();
+
         $this->assertDatabaseCount('invoices', 1);
         $this->assertDatabaseCount('transactions', 1);
     }
