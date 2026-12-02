@@ -683,3 +683,13 @@ Route inspection confirmed the active API entrypoints: `POST /api/noncash-claims
 Production is still intentionally not enabled: `CollectionEvidenceGate` allows the period-gated candidate only in testing/staging, `ProspectiveSettlementEntry::enabled` is testing/staging-only, and `FinancialReviewDocuments::canAccess` is also testing/staging-only. These controls must not be relaxed until a complete Namecheap staging deployment proves separate runtime/review/close identities, restricted posting routines, TLS/authority transport and backup/restore. No production route, flag, database or data was changed.
 
 The route/service review is targeted, not a certification of every Filament, CLI, queue and raw-SQL writer. The diagnostic's complete-writer and entrypoint flags remain false; do not treat this route sample as full writer coverage.
+
+## Shared candidate-entry policy for payment and settlement routes (2026-12-02)
+
+Found and closed a common legacy fallback: candidate entrypoints previously returned `false` when the candidate flag was disabled and `financial_scopes.water` was missing. Several controllers then called ordinary `PaymentService` writers. A shared `FinancialCandidateEntryPolicy` now allows this legacy branch only in `testing`/`local` with no candidate flag and no scope row. Missing scope in staging/production rejects; an existing scope forces the candidate path. Testing/staging-only environment restrictions remain in place, so production is not enabled.
+
+Applied to collection evidence, cash receipts, invoice issue, refunds, subscriber transfers, cash handovers, settlements and the API receipt-void decision. Verified the actual payment collection routes (`/payments`, `/subscribers/{id}/collect-payment`, `/invoices/pay`, `/invoices/{id}/pay`) and void/refund/transfer endpoints call the corresponding candidate entry service. The payment model also rejects delete/restore and financial-field mutation; the invoice model rejects mutation/deletion once financially locked.
+
+Added/retained the common policy unit test and expanded the full-schema workflow to lint the shared policy, all changed prospective entry services and `PaymentController`, then run the policy and close-gate unit suites. No workflow run/status is available for the latest code head; do not report the tests as passed.
+
+Still unproven: exhaustive route/Filament/CLI/queue/raw-SQL inventory, staging execution for cash-release/refund, real shortage/carry documents, two-engine current-head regression tests, independent close journal ownership, full staging backup/restore, and G2–G6. Production remains unchanged.
