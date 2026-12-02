@@ -7084,6 +7084,19 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                     $this->assertFalse($adjuster->adjust($as('approve'),...$negativeArgs)['registry_created']);
                     $this->assertEquals($negativeAfter,$negativeState());
 
+                    // The incident batch and loss adjustment occurred after the
+                    // earlier January cutoff observations. A new independent
+                    // physical count is mandatory; never reuse the pre-posting
+                    // variance observation as evidence of final cash.
+                    $this->travelTo(\Carbon\Carbon::parse('2027-01-31T20:00:00Z'));
+                    foreach ([(int)$toId=>'128.15',(int)$negativeAccountId=>'9.75'] as $closingAccount=>$physicalAmount) {
+                        $finalObservation=$authorizedCount($as('counter'),$closingAccount,$physicalAmount,
+                            'QA-JAN-CERTIFIED-FINAL-'.$closingAccount,'Synthetic final physical cash observation after all January postings');
+                        $this->assertSame(0,(int)$finalObservation['count']['variance_minor']);
+                        $authorizedReview($as('count_reviewer'),(int)$finalObservation['count']['id'],true,
+                            'Synthetic independent review of the final post-settlement cash observation');
+                    }
+
                     // Step 2 & Step 3 acceptance: isolated admin review bridge gating +
                     // full real close certification on January 2027-01 via 3-worker
                     // challenge verification, FinancialCloseReadinessProofSource, and CLI.
@@ -7261,7 +7274,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 $diagCandidate = app(\App\Services\FinancialCloseSnapshotCandidate::class)->inspect($diagReport);
                                 $diagSummary = ' blockers='.json_encode($diagReport['blockers'] ?? [])
                                     .' candidate_issues='.json_encode($diagCandidate['issues'] ?? [])
-                                    .' openings_issues='.json_encode($diagReport['predecessor_opening_reconciliation']['issues'] ?? []);
+                                    .' openings_issues='.json_encode($diagReport['predecessor_opening_reconciliation']['issues'] ?? [])
+                                    .' cash_issues='.json_encode($diagReport['cash_period_evidence']['issues'] ?? [])
+                                    .' account_movement_issues='.json_encode($diagReport['cutoff_account_movements']['issues'] ?? [])
+                                    .' recoverable_issues='.json_encode($diagReport['outstanding_period_evidence']['recoverable_document_evidence']['issues'] ?? []);
                             } catch (\Throwable $diagError) {
                                 $diagSummary = ' diag_error='.$diagError->getMessage();
                             }
