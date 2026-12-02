@@ -51,8 +51,8 @@ class PostedFinancialDocumentTest extends TestCase
 
     private function postInvoice(Meter $meter): Invoice
     {
-        \App\Models\\Tariff::create(['name' => 'Synthetic posted invoice tariff', 'unit_price' => 600, 'is_active' => true]);
-        \App\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
+        \App\Models\Tariff::create(['name' => 'Synthetic posted invoice tariff', 'unit_price' => 600, 'is_active' => true]);
+        \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
         $this->actingAs(User::factory()->create(['role' => 'admin']), 'sanctum');
         $response = $this->postJson('/api/readings', [
             'meter_id' => $meter->id,
