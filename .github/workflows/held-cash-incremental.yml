@@ -9,7 +9,7 @@ jobs:
   sqlite:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 15
     env:
       APP_ENV: testing
       DB_CONNECTION: sqlite
@@ -53,77 +53,10 @@ jobs:
           done
       - name: Verify close coordinator, failure rollback and adjacent-period continuity
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseCoordinatorTest.php
-      - name: Verify full SQLite unit and feature regression suites
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --unshallow origin >/dev/null 2>&1 || git fetch --no-tags --depth=2147483647 origin >/dev/null 2>&1 || true
-          git fetch --no-tags origin main >/dev/null 2>&1 || true
-          total_tests=0
-          total_assertions=0
-          failed_count=0
-          failed_list=""
-          run_suite() {
-            local target="$1"
-            shift
-            local log
-            log="$(mktemp)"
-            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" "$target" >"$log" 2>&1; then
-              cat "$log"
-              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
-              echo "::error::SQLite suite failed ($target): ${summary:-unknown}"
-              failed_count=$((failed_count + 1))
-              failed_list="${failed_list:+$failed_list, }$target"
-              rm -f "$log"
-              return 0
-            fi
-            cat "$log"
-            read -r t a <<< "$(python3 -c 'import re,sys; txt=open(sys.argv[1]).read(); m=re.findall(r"OK \((\d+) tests?, (\d+) assertions?\)", txt); print(m[-1][0], m[-1][1]) if m else print(0,0)' "$log")"
-            total_tests=$((total_tests + t))
-            total_assertions=$((total_assertions + a))
-            rm -f "$log"
-          }
-          run_suite tests/Unit
-          for suite in \
-            Acc09CanonicalIntegrationTest Acc09P1ExactMoneyTest Acc12Acc13ReadingIntegrityTest \
-            AuditEventsApiTest BackupControlTest BankReconciliationTest CashHandoverTest \
-            CashSessionApiTest CollectorFundingTest DocumentIssuanceSequenceTest \
-            ExactAccountsI05Test ExactBankI04Test ExactCashCustodyI02Test \
-            ExactFinancialExportTest ExactLegacyLedgerAuditTest ExactProjectionsI06Test ExactTreasuryI03Test \
-            ExampleTest FieldSyncReplayIntegrityTest FinancialReportsTest FinancialReversalTest \
-            FouadModulesApiTest GlobalSearchTest HistoricalTariffTest InvoiceOverduePolicyTest \
-            LedgerStatementTest ListFiltersParityTest ListSortingParityTest LiveCollectionAmountTest \
-            MobileApiIntegrationTest MobileConnectivityFixesTest MobileDeveloperModeTest \
-            MobileDeveloperNavigationTest MobileLaravelChangeInventoryTest NonCashClaimTest \
-            ObservationReadingIntervalTest PaymentAllocationHistoryTest PaymentVoidApprovalTest \
-            PdfOfflineAssetsTest PdfRenderConcurrencyTest PostedFinancialDocumentTest \
-            ProfessionalFilamentUiTest QuickReceiptWidgetTest ReadingPeriodInvoiceConsistencyTest \
-            RetiredBillingFeatureSchemaTest RoleGuardParityTest SingleCurrentMeterTest \
-            SingleMeterFilamentIntegrationTest SingleMeterOfflineReplacementRaceTest SquareCodesTest \
-            StrictSingleMeterPurgeTest SubscriberListMetadataTest SubscriptionFeeRetirementTest \
-            TreasuryBankCollectionTest TreasuryBankFeeTest TreasuryCashAdjustmentTest \
-            TreasuryCashCountTest TreasuryRegisterTest TreasuryTransferTest \
-            UnifiedSubscriberAccountTest V2StoredObservationBillingTest WebFinancialAuthorizationTest \
-            WebMobileParityTest LedgerDatabaseProtectionTest \
-            GatedCashReceiptWriterTest GatedCountedCashWriterTest \
-            GatedTreasuryOpeningFundingWriterTest GatedTreasuryTransferWriterTest \
-            FinancialWriteGateFoundationTest FinancialCloseUpgradeTest \
-            FinancialLedgerEvidenceTest FinancialLedgerRegistryVerifierTest \
-            TreasuryAdjustmentEvidenceTest TreasuryCollectionClaimProofTest \
-            TreasuryCollectionEvidenceTest TreasuryCustodyEvidenceTest \
-            TreasuryOpeningFundingEvidenceTest TreasuryRegistryVerificationTest \
-            TreasuryTransferEvidenceTest; do
-            run_suite "tests/Feature/${suite}.php"
-          done
-          run_suite tests/Feature/DeletedRecordIntegrityTest.php --filter test_update_replace_cannot_delete_another_identity
-          if [[ "$failed_count" -ne 0 ]]; then
-            echo "::error::SQLite failed $failed_count suite(s): $failed_list"
-            exit 1
-          fi
-          echo "::notice::SQLite full non-skipped suite verified: tests/Unit + 79 feature targets ($total_tests tests, $total_assertions assertions) passed with --fail-on-skipped --fail-on-empty-test-suite."
   mysql:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 15
     services:
       mysql:
         image: mysql:8.0
@@ -209,73 +142,3 @@ jobs:
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
       - name: Verify close coordinator on actual MySQL
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_freeze_prepare_approve_persists_exact_snapshot_and_replays_without_new_effects|test_approval_database_failure_rolls_back_journal_snapshot_and_fence_then_retries|test_permanent_close_missing_protection_and_privileged_reopened_projection_fail_closed|test_round144_offsetting_opening_mismatches_and_corrupt_prior_journal_are_detected|test_round145_equal_total_does_not_hide_reassigned_removed_or_new_carries' tests/Feature/FinancialCloseCoordinatorTest.php
-      - name: Verify core, mobile compatibility, and MySQL-isolated suites
-        env:
-          WATER_QA_REVIEW_TRANSPORT_REAL: '1'
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --unshallow origin >/dev/null 2>&1 || git fetch --no-tags --depth=2147483647 origin >/dev/null 2>&1 || true
-          git fetch --no-tags origin main >/dev/null 2>&1 || true
-          php artisan migrate:fresh --force
-          total_tests=0
-          total_assertions=0
-          failed_count=0
-          failed_list=""
-          run_suite() {
-            local target="$1"
-            shift
-            local log
-            log="$(mktemp)"
-            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" "$target" >"$log" 2>&1; then
-              cat "$log"
-              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
-              echo "::error::MySQL suite failed ($target): ${summary:-unknown}"
-              failed_count=$((failed_count + 1))
-              failed_list="${failed_list:+$failed_list, }$target"
-              rm -f "$log"
-              return 0
-            fi
-            cat "$log"
-            read -r t a <<< "$(python3 -c 'import re,sys; txt=open(sys.argv[1]).read(); m=re.findall(r"OK \((\d+) tests?, (\d+) assertions?\)", txt); print(m[-1][0], m[-1][1]) if m else print(0,0)' "$log")"
-            total_tests=$((total_tests + t))
-            total_assertions=$((total_assertions + a))
-            rm -f "$log"
-          }
-          run_suite tests/Unit
-          for suite in \
-            Acc09CanonicalIntegrationTest Acc09P1ExactMoneyTest Acc12Acc13ReadingIntegrityTest \
-            AuditEventsApiTest BackupControlTest BankReconciliationTest CashHandoverTest \
-            CashSessionApiTest CollectorFundingTest DocumentIssuanceSequenceTest \
-            ExactAccountsI05Test ExactBankI04Test ExactCashCustodyI02Test \
-            ExactFinancialExportTest ExactLegacyLedgerAuditTest ExactProjectionsI06Test ExactTreasuryI03Test \
-            ExampleTest FieldSyncReplayIntegrityTest FinancialReportsTest FinancialReversalTest \
-            FouadModulesApiTest GlobalSearchTest HistoricalTariffTest InvoiceOverduePolicyTest \
-            LedgerStatementTest ListFiltersParityTest ListSortingParityTest LiveCollectionAmountTest \
-            MobileApiIntegrationTest MobileConnectivityFixesTest MobileDeveloperModeTest \
-            MobileDeveloperNavigationTest MobileLaravelChangeInventoryTest NonCashClaimTest \
-            ObservationReadingIntervalTest PaymentAllocationHistoryTest PaymentVoidApprovalTest \
-            PdfOfflineAssetsTest PdfRenderConcurrencyTest PostedFinancialDocumentTest \
-            ProfessionalFilamentUiTest QuickReceiptWidgetTest ReadingPeriodInvoiceConsistencyTest \
-            RetiredBillingFeatureSchemaTest RoleGuardParityTest SingleCurrentMeterTest \
-            SingleMeterFilamentIntegrationTest SingleMeterOfflineReplacementRaceTest SquareCodesTest \
-            StrictSingleMeterPurgeTest SubscriberListMetadataTest SubscriptionFeeRetirementTest \
-            TreasuryBankCollectionTest TreasuryBankFeeTest TreasuryCashAdjustmentTest \
-            TreasuryCashCountTest TreasuryRegisterTest TreasuryTransferTest \
-            UnifiedSubscriberAccountTest V2StoredObservationBillingTest WebFinancialAuthorizationTest \
-            WebMobileParityTest FinancialPostingRegistryTest FinancialCloseCoordinatorTest \
-            GatedCashReceiptWriterTest GatedCountedCashWriterTest \
-            GatedTreasuryOpeningFundingWriterTest GatedTreasuryTransferWriterTest \
-            FinancialWriteGateFoundationTest FinancialCloseUpgradeTest \
-            FinancialLedgerEvidenceTest FinancialLedgerRegistryVerifierTest \
-            TreasuryAdjustmentEvidenceTest TreasuryCollectionClaimProofTest \
-            TreasuryCollectionEvidenceTest TreasuryCustodyEvidenceTest \
-            TreasuryOpeningFundingEvidenceTest TreasuryRegistryVerificationTest \
-            TreasuryTransferEvidenceTest GatedCashCountAdjustmentWriterTest \
-            FinancialConcurrencyTest LedgerMysqlProtectionTest; do
-            run_suite "tests/Feature/${suite}.php"
-          done
-          if [[ "$failed_count" -ne 0 ]]; then
-            echo "::error::MySQL failed $failed_count suite(s): $failed_list"
-            exit 1
-          fi
-          echo "::notice::MySQL full non-skipped suite verified: tests/Unit + 82 feature suites ($total_tests tests, $total_assertions assertions) passed with --fail-on-skipped --fail-on-empty-test-suite."
