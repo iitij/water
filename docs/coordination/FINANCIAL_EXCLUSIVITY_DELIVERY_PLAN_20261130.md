@@ -722,3 +722,36 @@ The four release blockers remain:
 4. Independent close: test-only signed challenge flow exists, but separate target verifier/journal ownership and actual staging identity separation remain unproven. The close gate must remain fail-closed.
 
 No staging/production command, migration, database write, backup/restore drill or deployment was performed. No subscriber/reading data was repaired, deleted or reset. Production remains unchanged.
+
+
+## Current candidate verification — disposable MySQL test ordering (2026-12-02)
+
+The current PR #202 branch is `release/resume-175-final-accounting-integration`. The accepted ancestry remains exact:
+- #175 `9c7b5eca59559d12439ec164dc64f78df278344a` to accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c`: 40 commits ahead, zero behind, merge base #175.
+- Accepted #201 to code checkpoint `b0742b82b6df0e13581d286f8806259774646fc6`: 1,115 commits ahead, zero behind, merge base exactly #201.
+- PR #202 remains open, draft, unmerged; base `main` at `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+- Excluded #176–#190, #192–#194, and the foundation branch were not used.
+
+### Exact-head CI observation before the workflow correction
+
+The previous code head was `c8aa106fb1597a4688c2aae8a6c72cc8d37bc359`. Its relevant workflow runs were:
+- Financial review worker isolation: [46950116317](https://github.com/iitij/water/actions/runs/46950116317) — success.
+- Isolated MySQL backup and restore: [46950116351](https://github.com/iitij/water/actions/runs/46950116351) — success.
+- Financial full-schema worker isolation: [46950116333](https://github.com/iitij/water/actions/runs/46950116333) — failure.
+
+The failed job stopped in the targeted `ReadingPeriodInvoiceConsistencyTest` step, before the full-schema fixture. All 18 tests errored during `RefreshDatabase` with MySQL SQLSTATE 1419 while migration `2026_11_25_010000_protect_user_identity.php:25` attempted to create `protect_user_identity_delete`. The disposable MySQL service had binary logging enabled and `log_bin_trust_function_creators` was set only later in the workflow's schema-install step, after the feature tests. This is a CI service initialization-order failure; the tests recorded zero assertions, so no application assertion passed in that step.
+
+### Targeted correction
+
+Commit `b0742b82b6df0e13581d286f8806259774646fc6` adds an early workflow step that sets `log_bin_trust_function_creators=1` on the disposable MySQL service before any database-backed feature test. The existing later setting remains idempotent. This changes only the disposable CI container; it does not grant SUPER to the application QA account, change a migration, or modify staging/production.
+
+No Actions run or commit status was visible for `b0742b8` when this checkpoint was written. The fix is not yet validated. The next CI action should be only the affected full-schema workflow on this code checkpoint; the already-green review-isolation and restore workflows do not need rerunning for this workflow-only change.
+
+### Remaining release gates
+
+1. Shortage and commitments: synthetic CI evidence exists, but actual source documents, approvals, recoverability, loss disposition, carry terms, owner/due-date evidence and adjacent-period roll-forward have not been demonstrated on staging. Do not manufacture balances or liabilities to force equality.
+2. Actual posting-path coverage: route-level improvements exist, but exhaustive API, Filament, Flutter, CLI, queue, scheduled-task and raw-SQL coverage plus real runtime/review/close grants remain uncertified. The diagnostic flags `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified` and `closure_authorized` must remain false until independently observed proof supports them. Flutter's invoice remote data source still exposes legacy create/update/generate/delete calls; the API and Filament blocks do not by themselves prove that every client affordance has been removed or safely redirected.
+3. Integrated accounting cycle: earlier SQLite/MySQL integration runs are ancestor evidence only. No current-code-head dual-engine integrated-cycle run is recorded here. Do not rerun unrelated accepted suites; run only the targeted suites affected by this candidate.
+4. Independent permanent close: the candidate's signed challenge mechanics and fail-closed gates are test evidence, not proof of an independently owned staging verifier/journal, distinct OS/service identities, durable challenge storage, or real two-person close. No real close is authorized.
+
+No Namecheap staging command, migration, data write, backup schedule change, production configuration change, or deployment was performed. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances. Production remains unchanged.
