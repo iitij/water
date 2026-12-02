@@ -4188,11 +4188,18 @@ final class FinancialFullSchemaIsolationTest extends TestCase
             // independent predecessor evidence. Never issue approval intent.
             $approvalActor = \App\Models\User::query()->findOrFail($receiver->id);
             $this->actingAs($approvalActor, 'sanctum');
+            $syntheticApprovalGatePrior = config('financial_candidate.allow_synthetic_close_certification');
+            config(['financial_candidate.allow_synthetic_close_certification' => true]);
             try {
                 $intentService->context($approvalActor, $periodId, 'approve', $approve, $now, 'full_schema_qa', $revision);
                 $this->fail('Approval intent accepted without predecessor continuity.');
             } catch (DomainException $error) {
                 $this->assertSame('close_privilege_intent_prepared_snapshot_mismatch', $error->getMessage());
+            } finally {
+                // Only this structural-predecessor assertion uses the explicit
+                // testing harness. Restore fail-closed certification before
+                // the actual coordinator transition below.
+                config(['financial_candidate.allow_synthetic_close_certification' => $syntheticApprovalGatePrior]);
             }
             $this->assertDatabaseCount('financial_close_commands', 2);
             $this->assertDatabaseCount('financial_period_closures', 0);
