@@ -790,3 +790,59 @@ No workflow run or commit status was attached to `9149aa0` at the last check. Th
 5. Hosting: no full Water staging deployment/verification has been established. Namecheap cPanel SSH authorization, staging routing/credentials/TLS, actual migration-impact inspection, scheduled backup/retention and full restore of MySQL rows/routines/triggers plus reading attachments remain open. G2–G6 and production handover remain open.
 
 No staging or production workflow was dispatched, no migration or database write was performed, and no production setting changed. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances.
+
+
+## Execution checkpoint — 2026-12-03 00:25 Asia/Aden
+
+### Authorized lineage and live candidate
+- Re-read this close record, the delivery plan and PR #202's delivery objective before continuing.
+- PR #202 remains open, draft and unmerged on `release/resume-175-final-accounting-integration`; base `main` is `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+- Current branch head: `2d31187638673834a6b4abe40f4324ebf19eaf1a`. Functional test/client changes are present by `13ece72a21a50e2f92dd4593a0ebb6febad86e39`; later commits only format those methods/tests and add interface documentation, with no behavior change.
+- Accepted #201: `e150d285512cbf94854a80b6ad466fee1bd6959c`. Comparison confirms #201 → current head is 1,142 commits ahead, zero behind, with merge base exactly #201. #175 → #201 remains 40 commits. No excluded #176–#190, #192–#194, or foundation branch was used.
+- GitHub's mergeability field varied between reads; keep the PR draft and do not merge regardless. No production operation is authorized.
+
+### Integration test failures and corrections
+The earlier accounting integration run [46974861440](https://github.com/iitij/water/actions/runs/46974861440) confirmed:
+- `CashSessionApiTest` passed after the Aden business-date fixture correction: 15 tests / 223 assertions.
+- `SingleCurrentMeterTest` passed after being aligned to automatic reading-based issuance: 31 tests / 195 assertions.
+- `PostedFinancialDocumentTest` then failed because its legacy fixtures still expected manual invoice create/update endpoints to return 201/200; the actual API correctly returned 403 under the current policy.
+
+The following affected fixtures were updated on this same branch, without weakening API guards:
+- `PostedFinancialDocumentTest`: create invoices through the reading endpoint with automatic issuance enabled; assert manual issue, edit, draft edit and recalculation return 403 without changing the document or ledger.
+- `HistoricalTariffTest`: issue from the reading endpoint and verify the historical tariff line/period; a second manual invoice request must return 403 and create no duplicate.
+- `MobileConnectivityFixesTest`: its invoice helper now uses automatic issuance from the reading endpoint rather than `/invoices/generate-meter`.
+- `SingleCurrentMeterTest`: verifies automatic issue against the sole current meter, rejects manual API issue, verifies the Filament invoice resource is read-only, and preserves an old invoice/receipt through meter replacement using an automatically issued source invoice.
+- The Aden-date correction in `CashSessionApiTest` uses `today('Asia/Aden')` only within the affected test; the service's business-date fence was not weakened.
+
+The corrected integration run [46975757720](https://github.com/iitij/water/actions/runs/46975757720) was queued with SQLite and MySQL jobs still queued at the last observation. It has not yet proved the revised suites.
+
+### Flutter write boundary
+- `InvoicesRemoteDataSource` now fails locally with `UnexpectedFailure` for manual create, meter invoice generation, update, single recalculation and bulk recalculation. It sends no request for these operations.
+- `ReadingsRemoteDataSource.bulkIssueInvoices` likewise fails locally; invoice creation is expected from the source reading flow.
+- The Flutter API-contract test now asserts those methods fail without network requests while invoice cancellation retains its operation UUID.
+- The `InvoicesRepository` contract comments describe the disabled manual operations.
+- No Flutter test/analyzer workflow result is available in the observed CI set. The data-source boundary is implemented, but visible UI affordance removal across all Flutter screens is not yet certified; do not claim full client-surface closure.
+
+### Server entrypoints and financial close
+- `InvoiceController::store`, `update`, `generateMeterInvoice`, `recalculate`, and `bulkRecalculate` abort with 403. `ReadingController::bulkInvoice` is available only in the disposable testing environment and returns 403 elsewhere.
+- `InvoiceResource` exposes only its index page and reports `canCreate=false` / `canEdit=false`.
+- `FinancialCloseCoordinator` requires active database guards and a server-side privilege verification for every non-abort transition. `FinancialCloseReadinessProofSource` additionally requires the MySQL close-worker identity, accepted grants, all candidate switches, complete source evidence, verified predecessor opening, adjacent carry, cutoff manifest, stored snapshot/carry equality and final writer certification.
+- `FinancialWriterCoverageDiagnostic` still deliberately reports `raw_sql_exclusivity_verified=false`, `exclusive_entrypoints_verified=false`, `complete_writer_coverage_verified=false`, and `closure_authorized=false`. Held-cash release/reinstatement and signed cash refund remain `target_restricted_execution_unverified`. These are hard blockers, not cosmetic warnings.
+- `FinancialSettlementCoverageDiagnostic` emits `shortage_settlement_pending` when unresolved shortage settlement documents remain. The cutoff manifest cannot be hashed/accepted while shortage documents are pending or unmatched.
+- `FinancialOutstandingPeriodEvidence` keeps transit, physical custody, held liabilities, pending payout subsets and variance exposure distinct; no historical balance is inferred or netted.
+
+### Current CI state at last observation
+- Financial review worker isolation [46975757748](https://github.com/iitij/water/actions/runs/46975757748) — success.
+- Isolated MySQL backup/restore [46975757868](https://github.com/iitij/water/actions/runs/46975757868) — success.
+- Financial full-schema worker isolation [46975757879](https://github.com/iitij/water/actions/runs/46975757879) — in progress during locked dependency installation; not yet accepted.
+- Final accounting integration [46975757720](https://github.com/iitij/water/actions/runs/46975757720) — queued for both engines; not yet accepted.
+- The above runs are on functional code head `13ece72`; later branch changes are formatting/interface-documentation only. Do not represent queued or in-progress jobs as passed.
+
+### Remaining release blockers — unchanged
+1. Actual dated source documents and independent approvals for shortages, recoverable amounts, loss decisions, held obligations, owner/due-date evidence and adjacent-period roll-forward have not been verified on staging. Synthetic tests do not satisfy this requirement.
+2. Exhaustive writer inventory and effective grants remain unverified across API, Filament, Flutter UI, CLI, queue workers, scheduled tasks and raw SQL. Flutter data-source methods now fail closed, but UI affordances and the complete client inventory still need review.
+3. The independent close verifier and append-only challenge journal have not been proven on staging with distinct service/OS identities, externally trusted public keys, durable one-use challenge storage and two-person approval.
+4. No full Water staging deployment/acceptance is evidenced. cPanel SSH authorization, staging routing/TLS, real migration-impact inspection, scheduled backup/retention and full MySQL plus reading-attachment restoration remain open.
+5. G2–G6, final operations/security review and production handover remain open.
+
+No staging or production workflow was dispatched. No migration, database write, data repair, deletion, reset, or historical/opening-balance reconstruction was performed. Subscriber and reading records remain untouched.
