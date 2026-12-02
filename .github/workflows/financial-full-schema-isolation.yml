@@ -203,8 +203,18 @@ jobs:
           tar -C "$snapshot/recovered-public" -xf "$snapshot/public.tar"
           sql "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
           sql "$TARGET" < "$snapshot/schema-and-data.sql"
-          dump "$SOURCE" --no-create-info --skip-triggers > "$snapshot/expected-rows.sql"
-          dump "$TARGET" --no-create-info --skip-triggers | cmp "$snapshot/expected-rows.sql" -
+          # One INSERT per row preserves duplicates and makes comparison independent
+          # of physical row order, including tables without a primary key.
+          for side in SOURCE TARGET; do
+            dump "${!side}" --no-create-info --skip-triggers --skip-extended-insert --skip-add-locks --skip-disable-keys |
+              LC_ALL=C sort > "$snapshot/$side.rows"
+          done
+          if ! cmp "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows"; then
+            # Print table names only; evidence and signed payloads stay private.
+            LC_ALL=C comm -3 "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows" |
+              sed -n 's/^\s*INSERT INTO `\([^`]*\)`.*/\1/p' | sort | uniq -c
+            exit 1
+          fi
           sql "$TARGET" -e "SELECT DISTINCT image_path FROM readings WHERE image_path IS NOT NULL AND image_path <> ''" > "$snapshot/image-paths"
           test -s "$snapshot/image-paths"
           while IFS= read -r image_path; do
