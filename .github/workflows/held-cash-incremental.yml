@@ -80,7 +80,7 @@ jobs:
             cat "$log"
             rm -f "$log"
           }
-          for suite in SingleCurrentMeterTest PostedFinancialDocumentTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
+          for suite in SingleCurrentMeterTest LegacyMeterMigrationSafetyTest PostedFinancialDocumentTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
             run_checked "$suite" "tests/Feature/${suite}.php"
           done
           run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_|test_release_reading_batch_invoice_api_preserves_partial_success_and_replay' tests/Feature/GatedCashCountAdjustmentWriterTest.php
@@ -191,7 +191,7 @@ jobs:
             cat "$log"
             rm -f "$log"
           }
-          for suite in SingleCurrentMeterTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
+          for suite in SingleCurrentMeterTest LegacyMeterMigrationSafetyTest HistoricalTariffTest MobileConnectivityFixesTest CashSessionApiTest; do
             run_checked "$suite" "tests/Feature/${suite}.php"
           done
           run_checked PostedFinancialDocumentTest --filter 'test_posted_invoice_is_immutable_and_server_derives_total|test_posted_receipt_rejects_amount_date_and_owner_changes_but_allows_notes_and_void|test_ledger_rejects_wrong_document_amount_owner_type_and_missing_reference|test_unposted_draft_edit_does_not_create_ledger_entry' tests/Feature/PostedFinancialDocumentTest.php

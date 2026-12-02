@@ -1,5 +1,6 @@
 -- Read on a consistent snapshot of staging with a SELECT-only account.
--- Output: migration name, applied flag, existing meter rows its cleanup would target.
+-- Nonzero counts block the corresponding migration; this report never deletes
+-- or rewrites rows. An already-applied migration cannot reveal its prior effects.
 -- Requires the migrations ledger and the historical meters schema.
 START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY;
 
@@ -20,7 +21,14 @@ WITH meter_counts AS (
 SELECT migration,
        EXISTS (SELECT 1 FROM migrations m WHERE m.migration = impacts.migration) AS applied,
        IF(EXISTS (SELECT 1 FROM migrations m WHERE m.migration = impacts.migration),
-          0, target_rows) AS existing_meter_rows_at_risk
+          0, target_rows) AS rows_requiring_owner_decision,
+       CASE
+           WHEN EXISTS (SELECT 1 FROM migrations m WHERE m.migration = impacts.migration)
+               THEN 'already_applied_prior_effects_unknown'
+           WHEN target_rows > 0
+               THEN 'blocked_no_data_deletion'
+           ELSE 'eligible_no_data_dml'
+       END AS migration_action
 FROM impacts
 ORDER BY migration;
 

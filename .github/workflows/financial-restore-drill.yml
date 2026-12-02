@@ -162,8 +162,8 @@ jobs:
           }
           first=2026_11_12_230000_enforce_one_current_meter_per_subscriber
           second=2026_11_14_010000_enforce_one_meter_record_per_subscriber
-          printf '%s\t0\t1\n%s\t0\t3\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
+          printf '%s\t0\t1\tblocked_no_data_deletion\n%s\t0\t3\tblocked_no_data_deletion\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
           report | diff - "$RUNNER_TEMP/expected-meter-impact"
           admin meter_impact_fixture -e "INSERT INTO migrations VALUES ('$first'),('$second')"
-          printf '%s\t1\t0\n%s\t1\t0\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
+          printf '%s\t1\t0\talready_applied_prior_effects_unknown\n%s\t1\t0\talready_applied_prior_effects_unknown\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
           report | diff - "$RUNNER_TEMP/expected-meter-impact"

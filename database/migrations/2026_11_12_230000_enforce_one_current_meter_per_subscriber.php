@@ -8,42 +8,28 @@ use Illuminate\Support\Facades\Schema;
 return new class extends Migration
 {
     /**
-     * A "current" meter has not been removed or soft-deleted.
+     * A current meter has not been removed or soft-deleted.
      *
-     * MySQL, MariaDB and SQLite allow multiple NULL values in a UNIQUE index.
-     * A generated nullable column therefore enforces one current meter per
-     * subscriber. A later migration replaces it with strict physical uniqueness.
+     * Deployment must never purge subscriber, meter, or reading rows. If
+     * duplicate current meters exist, stop before changing the schema and
+     * require an explicit owner decision outside this migration.
      */
     public function up(): void
     {
-        // Compatibility for databases that have not yet run this older
-        // migration. The owner's newer policy explicitly authorizes permanent
-        // removal of duplicate physical meters and their linked test data.
-        // Keep the highest-ID current meter, then let the newer migration
-        // remove every remaining historical/soft-deleted meter as well.
-        DB::transaction(function (): void {
-            $subscribers = DB::table('meters')
-                ->select('subscriber_id')
-                ->whereNull('removed_at')
-                ->whereNull('deleted_at')
-                ->groupBy('subscriber_id')
-                ->havingRaw('COUNT(*) > 1')
-                ->orderBy('subscriber_id')
-                ->pluck('subscriber_id');
+        $conflict = DB::table('meters')
+            ->select('subscriber_id')
+            ->whereNull('removed_at')
+            ->whereNull('deleted_at')
+            ->groupBy('subscriber_id')
+            ->havingRaw('COUNT(*) > 1')
+            ->orderBy('subscriber_id')
+            ->first();
 
-            $purger = app(\App\Services\MeterDataPurger::class);
-            foreach ($subscribers as $subscriberId) {
-                $ids = DB::table('meters')
-                    ->where('subscriber_id', $subscriberId)
-                    ->whereNull('removed_at')
-                    ->whereNull('deleted_at')
-                    ->orderByDesc('id')
-                    ->pluck('id');
-                foreach ($ids->skip(1) as $obsoleteId) {
-                    $purger->purgeLegacyObsolete((int) $obsoleteId, (int) $ids->first());
-                }
-            }
-        });
+        if ($conflict !== null) {
+            throw new RuntimeException(
+                'single_current_meter_migration_blocked:duplicate_current_rows; no data was changed.'
+            );
+        }
 
         Schema::table('meters', function (Blueprint $table) {
             $table->unsignedBigInteger('current_subscriber_id')
