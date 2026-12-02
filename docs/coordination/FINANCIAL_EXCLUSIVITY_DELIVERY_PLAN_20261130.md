@@ -576,3 +576,8 @@ Extend the real full-schema review endpoint fixture to reject authenticated requ
 ## Positive signed review transport integration (2026-12-02)
 
 Use existing integrated custody, held-liability and partially recovered shortage fixtures to exercise positive signed requests through the fixed review HTTP boundary and real document writers on SQLite/MySQL. Preserve existing replay, source, independence, reconciliation and no-posting assertions. Explicitly substitute only the DB-grant boundary in these disposable migration-account fixtures, checking the same PDO, gate and transaction; this is not evidence of positive acceptance under the restricted MySQL account. The separate full-schema fixture exercises actual restricted credentials for transit and settled-source rejection. Remaining positive restricted-account acceptance and live browser/host verification are not claimed. CI pending.
+
+
+## Correct review transport fixture and use actual restricted MySQL grants (2026-12-02)
+
+The b9d1c60 integration failed on both engines with HTTP 409. The test enabled the review role without distinct configured identities; FinancialWriteGate independently checks writer role and privileges. Keep application checks unchanged. Configure distinct fixture identities and use the actual privilege inspector and review PDO in MySQL CI, provision only SELECT/LOCK, four document INSERT grants and metadata EXECUTE in the disposable schema. SQLite/local unbound fixtures substitute only the grant inspector, not the execution boundary or gate. Restore the default connection and settings after each request. No production grants or changed writer rules. CI pending.

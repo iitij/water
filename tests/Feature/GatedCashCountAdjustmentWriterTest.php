@@ -56,14 +56,20 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         ]);
     }
 
-    /** Transport integration on disposable schema fixtures. Only the grant
-     * boundary is substituted: actual grant isolation is tested separately
-     * on the dedicated MySQL review worker. Never use this binding in staging. */
+    /** Real review PDO in MySQL CI; unbound fixtures simulate only grant observation. */
     private function signedReviewDocument(User $actor, string $action, int $id, array $data): array
     {
         $intent=\App\Services\FinancialAdminActionProof::intent($action,$id,$data);
         $pair=sodium_crypto_sign_keypair();
+        $db=app('db');
+        $default=$db->getDefaultConnection();
+        $real=getenv('WATER_QA_REVIEW_TRANSPORT_REAL')==='1';
+        $this->assertTrue(!$real || DB::getDriverName()==='mysql');
         $settings=['database.financial_review_worker'=>true,'database.financial_close_worker'=>false,
+            'database.financial_runtime_identity'=>'water_qa@%',
+            'database.financial_review_worker_identity'=>'water_review_transport@%',
+            'database.financial_close_worker_identity'=>'water_review_close_qa@%',
+            'database.financial_trigger_metadata_routine'=>$real,
             'database.financial_refund_verifier_worker'=>false,'database.financial_bank_import_worker'=>false,
             'database.financial_front_read_worker'=>false,'database.financial_http_write_worker'=>false,
             'database.financial_admin_bridge_worker'=>true,
@@ -72,36 +78,44 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
             'financial_candidate.admin_action_audience'=>'qa-review-transport'];
         $old=[];
         foreach ($settings as $key=>$value) $old[$key]=config($key);
-        $boundary=\App\Services\FinancialReviewExecutionBoundary::class;
-        $original=app($boundary);
+        $oldConnection=config('database.connections.qa_review_transport');
+        $privileges=\App\Services\FinancialReviewWriterPrivileges::class;
+        $original=app($privileges);
         try {
             config($settings);
             $proof=\App\Services\FinancialAdminActionProof::sign($actor,$intent);
             config(['database.financial_admin_bridge_worker'=>false,'financial_candidate.admin_action_secret_key'=>null]);
-            app()->instance($boundary,new class {
-                public function enter(): int
-                {
-                    if (DB::transactionLevel()!==0) throw new \LogicException('Unexpected transaction.');
-                    return spl_object_id(DB::connection()->getPdo());
-                }
-                public function assertLocked(int $connection): void
-                {
-                    if (DB::transactionLevel()!==1 || spl_object_id(DB::connection()->getPdo())!==$connection)
-                        throw new \LogicException('Review connection or transaction changed.');
-                    FinancialWriteGate::currentContext();
-                }
-            });
+            if ($real) {
+                config(['database.connections.qa_review_transport'=>array_replace(config('database.connections.'.$default),[
+                    'url'=>null,'username'=>'water_review_transport','password'=>'disposable_review_transport_qa',
+                    'timezone'=>'+00:00'])]);
+                $db->setDefaultConnection('qa_review_transport');
+                $this->assertSame('water_review_transport@%',DB::connection()->getPdo()->query('SELECT CURRENT_USER()')->fetchColumn());
+                $report=$original->inspect('water_review_transport@%','water_qa@%');
+                $this->assertTrue($report['accepted'],json_encode($report));
+            } else {
+                app()->instance($privileges,new class {
+                    public function inspect(string $worker,string $runtime): array
+                    {
+                        return ['accepted'=>$worker==='water_review_transport@%' && $runtime==='water_qa@%',
+                            'issues'=>[]];
+                    }
+                });
+            }
             $request=\Illuminate\Http\Request::create('/'.$intent['path'],'POST',[],[],[],
                 ['CONTENT_TYPE'=>'application/json','HTTP_X_WATER_ADMIN_ACTION'=>$proof],
                 json_encode($intent['body'],JSON_THROW_ON_ERROR));
             $response=app(\App\Http\Middleware\FinancialHttpProcessBoundary::class)->handle($request,
                 fn()=>throw new \LogicException('Review dispatched general routing.'));
-            $this->assertSame(200,$response->getStatusCode(),$response->getContent());
+            $this->assertSame(200,$response->getStatusCode(),$action.': '.$response->getContent());
             $result=$response->getData(true);
             $this->assertFalse($result['closure_authorized']);
             return $result;
         } finally {
-            app()->instance($boundary,$original);
+            $db->setDefaultConnection($default);
+            $db->purge('qa_review_transport');
+            config(['database.connections.qa_review_transport'=>$oldConnection]);
+            app()->instance($privileges,$original);
             config($old);
             app('auth')->forgetGuards();
             \Laravel\Sanctum\Sanctum::actingAs($actor);

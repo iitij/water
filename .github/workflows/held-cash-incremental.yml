@@ -114,7 +114,27 @@ jobs:
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1; SELECT @@global.log_bin_trust_function_creators;'
 
 
+      - name: Provision actual restricted review transport account
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          php artisan migrate:fresh --force
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install();'
+          docker exec -i "$QA_CONTAINER" mysql -uroot -pdisposable_root_password <<'SQL'
+          CREATE USER 'water_review_transport'@'%' IDENTIFIED BY 'disposable_review_transport_qa';
+          CREATE USER 'water_review_close_qa'@'%' IDENTIFIED BY 'disposable_close_transport_qa';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.financial_carry_terms TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.financial_carry_reviews TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_proposals TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_approvals TO 'water_review_transport'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_review_transport'@'%';
+          SQL
       - name: Recheck affected integrated cutoff and readiness inventory
+        env:
+          WATER_QA_REVIEW_TRANSPORT_REAL: '1'
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss|test_final_accounting_integrated_registered_cycle_reaches_actual_close_gate|test_close_evidence_actual_coordinator_refuses_incomplete_proof' tests/Feature/GatedCashCountAdjustmentWriterTest.php
       - name: Verify invoice issuance month at Aden cutoff
         run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter test_invoice_issuance_sequence_uses_aden_month_at_utc_month_boundary tests/Feature/GatedCashReceiptWriterTest.php
