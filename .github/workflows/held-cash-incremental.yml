@@ -246,5 +246,5 @@ jobs:
           for suite in SingleCurrentMeterTest HistoricalTariffTest MobileConnectivityFixesTest; do
             run_checked "$suite" "tests/Feature/${suite}.php"
           done
-          run_checked PostedFinancialDocumentTest --filter 'test_posted_invoice_is_immutable_and_server_derives_total|test_posted_receipt_rejects_amount_date_and_owner_changes_but_allows_notes_and_void|test_ledger_rejects_wrong_document_amount_owner_type_and_missing_reference|test_unposted_draft_edit_does_not_create_ledger_entry' tests/Feature/PostedFinancialDocumentTest.php
+          run_checked PostedFinancialDocumentTest --filter 'test_posted_invoice_is_immutable_and_server_derives_total|test_posted_receipt_rejects_amount_date_and_owner_changes_but_allows_notes_and_void|test_ledger_rejects_wrong_document_amount_owner_type_and_missing_reference|test_unposted_draft_edit_is_forbidden_and_does_not_create_ledger_entry' tests/Feature/PostedFinancialDocumentTest.php
           run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_filament_create_and_modals_share_financial_identity|test_release_invoice_api_shares_issue_identity_and_cancellation_reversal' tests/Feature/GatedCashCountAdjustmentWriterTest.php

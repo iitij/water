@@ -49,7 +49,7 @@ class CashSessionApiTest extends TestCase
             'name' => 'الشريحة الأساسية',
             'unit_price' => 300,
             'is_active' => true,
-            'start_date' => now()->subMonth()->toDateString(),
+            'start_date' => now('Asia/Aden')->subMonth()->toDateString(),
         ]);
 
         $this->square = Square::create(['name' => 'المربع الأول']);
@@ -69,7 +69,7 @@ class CashSessionApiTest extends TestCase
             'subscriber_id' => $this->subscriber->id,
             'meter_id' => $this->meter->id,
             'bill_number' => 'INV-CS-1',
-            'bill_date' => now()->toDateString(),
+            'bill_date' => now('Asia/Aden')->toDateString(),
             'consumption_fee' => 1000,
             'total_amount' => 1000,
             'amount_paid' => 0,
@@ -84,7 +84,7 @@ class CashSessionApiTest extends TestCase
         $key = substr((string) \Illuminate\Support\Str::uuid(), 0, 12);
         $account = app(\App\Services\TreasuryRegisterService::class)->open($issuer, [
             'code' => 'CASH-'.$key, 'name' => 'Synthetic cash funding', 'channel' => 'cash',
-            'opening_on' => today()->toDateString(), 'opening_amount' => '10000',
+            'opening_on' => today('Asia/Aden')->toDateString(), 'opening_amount' => '10000',
             'opening_reference' => 'OPEN-'.$key, 'opening_evidence' => 'Synthetic independently counted opening',
         ]);
         return app(\App\Services\CashSessionService::class)->openFunded($collector, $issuer, (int) $account['id'],
@@ -161,7 +161,7 @@ class CashSessionApiTest extends TestCase
             ->assertCreated()->json('cash_session.id');
         $uuid = 'abcdef12-3456-4789-abcd-ef1234567890';
         $payload = ['amount' => '600.25', 'payment_method' => 'cash',
-            'payment_date' => today()->toDateString(), 'reference_number' => 'OFFLINE-1',
+            'payment_date' => today('Asia/Aden')->toDateString(), 'reference_number' => 'OFFLINE-1',
             'sync_uuid' => strtoupper($uuid)];
         $endpoint = "/api/invoices/{$this->invoice->id}/pay";
         $id = $this->postJson($endpoint, $payload)->assertCreated()->json('payment.id');
@@ -173,7 +173,7 @@ class CashSessionApiTest extends TestCase
         $this->postJson($endpoint, $payload)->assertSuccessful()->assertJsonPath('payment.id', $id);
         foreach ([
             ['amount' => '600.26'],
-            ['payment_date' => today()->subDay()->toDateString()],
+            ['payment_date' => today('Asia/Aden')->subDay()->toDateString()],
             ['reference_number' => 'OFFLINE-2'],
             ['payment_method' => 'bank_transfer'],
             ['reason' => 'Changed financial reason'],
@@ -204,7 +204,7 @@ class CashSessionApiTest extends TestCase
             $legacy = \App\Models\Payment::create(['subscriber_id' => $this->invoice->subscriber_id,
                 'meter_id' => $this->invoice->meter_id, 'invoice_id' => $this->invoice->id,
                 'user_id' => $this->admin->id, 'cash_session_id' => $sessionId,
-                'receipt_number' => 'LEGACY-'.$method, 'amount' => $amount, 'payment_date' => today(),
+                'receipt_number' => 'LEGACY-'.$method, 'amount' => $amount, 'payment_date' => today('Asia/Aden'),
                 'payment_method' => $method, 'reference_number' => 'LEGACY-'.$method]);
             app(\App\Services\TransactionService::class)->recordTransaction($this->invoice->subscriber, 'payment',
                 (float) $amount, 'Historical noncash receipt', $legacy, $this->invoice->meter);
@@ -242,7 +242,7 @@ class CashSessionApiTest extends TestCase
         $old = $this->postJson('/api/cash-sessions', [])->assertCreated()->json('cash_session.id');
         $endpoint = "/api/invoices/{$this->invoice->id}/pay";
         $payload = ['amount' => '100.25', 'payment_method' => 'cash',
-            'payment_date' => today()->toDateString(), 'cash_session_id' => $old,
+            'payment_date' => today('Asia/Aden')->toDateString(), 'cash_session_id' => $old,
             'sync_uuid' => (string) Str::uuid(), 'deferred_sync' => true];
         $id = $this->postJson($endpoint, $payload)->assertCreated()->json('payment.id');
         $this->postJson("/api/cash-sessions/{$old}/close", ['counted_amount' => '100.25'])
@@ -322,7 +322,7 @@ class CashSessionApiTest extends TestCase
         $this->actingAs($reviewer, 'sanctum')->postJson("/api/cash-sessions/{$old}/approve", ['approve' => true])->assertOk();
         $this->actingAs($this->admin, 'sanctum');
         $new = $this->postJson('/api/cash-sessions', [])->assertCreated()->json('cash_session.id');
-        $date = today()->toDateString();
+        $date = today('Asia/Aden')->toDateString();
         $payload = ['subscriber_id' => $this->subscriber->id, 'invoice_id' => $this->invoice->id,
             'cash_session_id' => $old, 'sync_uuid' => (string) Str::uuid(), 'amount' => '125.25',
             'payment_method' => 'check', 'payment_date' => $date, 'reference_number' => 'LATE-CHECK-001'];
@@ -334,7 +334,7 @@ class CashSessionApiTest extends TestCase
         ]);
         // Actual bank booking occurs after closure of the original till.
         $this->travel(1)->days();
-        $clearDate = today()->toDateString();
+        $clearDate = today('Asia/Aden')->toDateString();
         $statement = $this->postJson('/api/treasury/accounts/'.$bank['id'].'/bank-statements', [
             'reference' => 'LATE-BANK-STMT', 'from_date' => $date, 'to_date' => $clearDate,
             'opening_amount' => '0', 'closing_amount' => '130.25', 'evidence' => 'Actual bank statement with two credits',
@@ -391,7 +391,7 @@ class CashSessionApiTest extends TestCase
         $this->actingAs($this->admin, 'sanctum');
         $new = $this->postJson('/api/cash-sessions', [])->assertCreated()->json('cash_session.id');
         $payload = ['subscriber_id' => $this->subscriber->id, 'invoice_id' => $this->invoice->id,
-            'cash_session_id' => $old, 'payment_method' => 'cash', 'payment_date' => today()->toDateString()];
+            'cash_session_id' => $old, 'payment_method' => 'cash', 'payment_date' => today('Asia/Aden')->toDateString()];
         $ids = [];
         foreach (['150.25', '100.26', '100.25'] as $amount) {
             $ids[] = $this->postJson('/api/late-receipt-reviews', $payload + ['amount' => $amount, 'sync_uuid' => (string) Str::uuid()])

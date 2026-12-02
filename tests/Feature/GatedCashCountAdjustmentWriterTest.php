@@ -6492,38 +6492,36 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         foreach (['Create:Invoice', 'ViewAny:Invoice', 'View:Invoice', 'Delete:Invoice'] as $permission) {
             $actor->givePermissionTo(\Spatie\Permission\Models\Permission::findOrCreate($permission, 'web'));
         }
-        \App\Models\Tariff::create(['name' => 'Synthetic invoice Filament tariff', 'unit_price' => '0.10', 'is_active' => true]);
-        $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'QA-INVOICE-FILAMENT']);
-        $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-11-24',
-            'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 1]);
-        config(['financial_candidate.invoices' => $enabled]);
-        \Filament\Facades\Filament::setCurrentPanel(\Filament\Facades\Filament::getPanel('admin'));
-        $this->actingAs($actor, 'web');
-        $create = \App\Filament\Resources\InvoiceResource\Pages\CreateInvoice::class;
-        $list = \App\Filament\Resources\InvoiceResource\Pages\ListInvoices::class;
-        $component = \Livewire\Livewire::test($create);
-        $uuid = $component->get('data.operation_uuid');
-        $this->assertTrue(is_string($uuid) && \Illuminate\Support\Str::isUuid($uuid));
-        $data = ['subscriber_id' => $subscriber->id, 'notes' => 'Synthetic protected Filament invoice', 'operation_uuid' => $uuid];
+        \App\Models\Tariff::create(['name' => 'Synthetic invoice Filament tariff', 'unit_price' => '0.10',
+            'start_date' => '2026-11-01', 'is_active' => true]);
+        $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'QA-INVOICE-FILAMENT',
+            'installed_at' => '2026-11-01', 'initial_reading' => '0.00']);
         $snapshot = fn (string $table) => DB::table($table)->get()->map(fn ($r) => (array) $r)->all();
         $tables = ['invoices', 'readings', 'invoice_items', 'invoice_tariff_lines', 'transactions', 'payments',
             'payment_allocation_revisions', 'payment_allocations', 'audit_events', 'document_sequences',
             'financial_posting_operations', 'financial_posting_events', 'treasury_postings'];
         $before = [];
         foreach ($tables as $table) $before[$table] = $snapshot($table);
-        $component->fillForm($data);
-        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'FROZEN']);
-        $component->call('create')->assertHasErrors();
-        $this->assertSame($uuid, $component->get('data.operation_uuid'));
-        foreach ($before as $table => $rows) $this->assertSame($rows, $snapshot($table), $table);
-        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'OPEN']);
-        $component->call('create')->assertHasNoErrors();
+        $this->assertFalse(\App\Filament\Resources\InvoiceResource::canCreate());
+        $this->assertSame(['index'], array_keys(\App\Filament\Resources\InvoiceResource::getPages()));
+        config(['financial_candidate.invoices' => $enabled]);
+        \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
+        \Laravel\Sanctum\Sanctum::actingAs($actor);
+        $readingResponse = $this->postJson('/api/readings', [
+            'meter_id' => $meter->id, 'reading_date' => '2026-11-24', 'current_reading' => '1.00',
+            'sync_uuid' => '66666666-6666-4666-8666-666666666666',
+        ])->assertCreated()->assertJsonPath('invoice_issued', true);
+        $readingId = (int) $readingResponse->json('reading.id');
+        $uuid = AuditEvent::where('event', 'financial.reading_auto_invoice_intent')
+            ->where('entity_id', (string) $readingId)->sole()->after['operation_uuid'];
+        $this->assertTrue(is_string($uuid) && \Illuminate\Support\Str::isUuid($uuid));
         $invoice = \App\Models\Invoice::where('meter_id', $meter->id)->sole();
+        $this->assertFalse(\App\Filament\Resources\InvoiceResource::canEdit($invoice));
         $afterIssue = [];
         foreach ($tables as $table) $afterIssue[$table] = $snapshot($table);
-        $header = \Filament\Actions\Testing\TestAction::make('generate_invoice')->table();
-        \Livewire\Livewire::test($list)->callAction($header, data: $data + ['meter_id' => $meter->id])->assertHasNoActionErrors();
-        foreach ($afterIssue as $table => $rows) $this->assertSame($rows, $snapshot($table), $table);
+        \Filament\Facades\Filament::setCurrentPanel(\Filament\Facades\Filament::getPanel('admin'));
+        $this->actingAs($actor, 'web');
+        $list = \App\Filament\Resources\InvoiceResource\Pages\ListInvoices::class;
         $cancelUuid = '88888888-8888-4888-8888-888888888888';
         $cancelData = ['reason' => 'Independent prospective invoice cancellation', 'operation_uuid' => $cancelUuid];
         $action = \Filament\Actions\Testing\TestAction::make('cancel_invoice')->table($invoice);
@@ -6555,14 +6553,15 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
     {
         [, , $account, , , $subscriber] = $this->held();
         $actor = $this->actor();
-        \App\Models\Tariff::create(['name' => 'Synthetic invoice API tariff', 'unit_price' => '0.10', 'is_active' => true]);
-        $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'QA-INVOICE-API']);
-        $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-11-24',
-            'period_start' => '2026-11-01', 'period_end' => '2026-11-24', 'previous_reading' => 0, 'current_reading' => 1]);
-        $issueUuid = '66666666-6666-4666-8666-666666666666';
+        \App\Models\Tariff::create(['name' => 'Synthetic invoice API tariff', 'unit_price' => '0.10',
+            'start_date' => '2026-11-01', 'is_active' => true]);
+        $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'QA-INVOICE-API',
+            'installed_at' => '2026-11-01', 'initial_reading' => '0.00']);
         $cancelUuid = '88888888-8888-4888-8888-888888888888';
-        $data = ['subscriber_id' => $subscriber->id, 'meter_id' => $meter->id,
-            'notes' => 'Synthetic protected API issuance', 'operation_uuid' => $issueUuid];
+        $manualData = ['subscriber_id' => $subscriber->id, 'meter_id' => $meter->id,
+            'notes' => 'Synthetic disabled manual API issuance', 'operation_uuid' => '66666666-6666-4666-8666-666666666666'];
+        $readingData = ['meter_id' => $meter->id, 'reading_date' => '2026-11-24', 'current_reading' => '1.00',
+            'notes' => 'Synthetic protected API issuance', 'sync_uuid' => '66666666-6666-4666-8666-666666666666'];
         $cancelData = ['reason' => 'Independent prospective invoice cancellation', 'operation_uuid' => $cancelUuid];
         $snapshot = fn (string $table) => DB::table($table)->get()->map(fn ($row) => (array) $row)->all();
         $tables = ['invoices', 'readings', 'invoice_items', 'invoice_tariff_lines', 'transactions', 'payments',
@@ -6573,24 +6572,22 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         config(['financial_candidate.invoices' => $enabled]);
         $unauthorized = User::factory()->create(['role' => 'collector']);
         $unauthorized->assignRole(Role::findOrCreate('collector', 'web'));
-        \Laravel\Sanctum\Sanctum::actingAs($unauthorized);
-        $this->postJson('/api/invoices', $data)->assertForbidden();
-        $this->postJson('/api/invoices/generate-meter', $data)->assertForbidden();
-        \Laravel\Sanctum\Sanctum::actingAs($actor);
-        $this->postJson('/api/invoices', array_diff_key($data, ['operation_uuid' => true]))->assertUnprocessable();
-        $this->postJson('/api/invoices/generate-meter', array_diff_key($data, ['operation_uuid' => true]))->assertUnprocessable();
-        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'FROZEN']);
-        $this->postJson('/api/invoices', $data)->assertConflict();
-        $this->postJson('/api/invoices/generate-meter', $data)->assertConflict();
-        DB::table('financial_periods')->where('scope_key', 'water')->update(['state' => 'OPEN']);
+        foreach ([$unauthorized, $actor] as $caller) {
+            \Laravel\Sanctum\Sanctum::actingAs($caller);
+            $this->postJson('/api/invoices', $manualData)->assertForbidden();
+            $this->postJson('/api/invoices/generate-meter', $manualData)->assertForbidden();
+        }
         foreach ($before as $table => $rows) $this->assertSame($rows, $snapshot($table), $table);
-        $issued = $this->postJson('/api/invoices', $data)->assertCreated();
-        $id = (int) $issued->json('invoice.id');
+        \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
+        \Laravel\Sanctum\Sanctum::actingAs($actor);
+        $issued = $this->postJson('/api/readings', $readingData)->assertCreated()->assertJsonPath('invoice_issued', true);
+        $readingId = (int) $issued->json('reading.id');
+        $id = (int) $issued->json('invoice_data.id');
+        $issueUuid = AuditEvent::where('event', 'financial.reading_auto_invoice_intent')
+            ->where('entity_id', (string) $readingId)->sole()->after['operation_uuid'];
         $this->assertGreaterThan(0, $id);
         $afterIssue = [];
         foreach ($tables as $table) $afterIssue[$table] = $snapshot($table);
-        $this->postJson('/api/invoices/generate-meter', $data)->assertCreated()->assertJsonPath('invoice.id', $id);
-        $this->postJson('/api/invoices/generate-meter', array_replace($data, ['notes' => 'Different issuance intent']))->assertConflict();
         \Laravel\Sanctum\Sanctum::actingAs($unauthorized);
         $this->postJson('/api/invoices/'.$id.'/cancel', $cancelData)->assertForbidden();
         \Laravel\Sanctum\Sanctum::actingAs($actor);
@@ -6605,7 +6602,7 @@ final class GatedCashCountAdjustmentWriterTest extends TestCase
         $this->postJson('/api/invoices/'.$id.'/cancel', $cancelData)->assertOk()->assertJsonPath('invoice.id', $id);
         $this->postJson('/api/invoices/'.$id.'/cancel', array_replace($cancelData, ['reason' => 'Different cancellation intent']))->assertConflict();
         config(['financial_candidate.invoices' => ! $enabled]);
-        $this->postJson('/api/invoices', $data)->assertCreated()->assertJsonPath('invoice.id', $id);
+        $this->postJson('/api/readings', $readingData)->assertOk()->assertJsonPath('invoice_issued', false);
         $this->postJson('/api/invoices/'.$id.'/cancel', $cancelData)->assertOk()->assertJsonPath('invoice.id', $id);
         $this->postJson('/api/invoices/'.$id.'/cancel', array_diff_key($cancelData, ['operation_uuid' => true]))->assertUnprocessable();
         foreach ($committed as $table => $rows) $this->assertSame($rows, $snapshot($table), $table);
