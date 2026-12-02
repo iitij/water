@@ -49,10 +49,10 @@ class PostedFinancialDocumentTest extends TestCase
         return Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'ACC03-'.$subscriber->id]);
     }
 
-    private     private function postInvoice(Meter $meter): Invoice
+    private function postInvoice(Meter $meter): Invoice
     {
-        \\App\\Models\\Tariff::create(['name' => 'Synthetic posted invoice tariff', 'unit_price' => 600, 'is_active' => true]);
-        \\App\\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
+        \App\Models\\Tariff::create(['name' => 'Synthetic posted invoice tariff', 'unit_price' => 600, 'is_active' => true]);
+        \App\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
         $this->actingAs(User::factory()->create(['role' => 'admin']), 'sanctum');
         $response = $this->postJson('/api/readings', [
             'meter_id' => $meter->id,
@@ -62,7 +62,7 @@ class PostedFinancialDocumentTest extends TestCase
         return Invoice::findOrFail((int) $response->json('invoice_data.id'));
     }
 
-    public     public function test_posted_invoice_is_immutable_and_server_derives_total(): void
+    public function test_posted_invoice_is_immutable_and_server_derives_total(): void
     {
         $meter = $this->meter();
         $invoice = $this->postInvoice($meter);
@@ -158,7 +158,7 @@ class PostedFinancialDocumentTest extends TestCase
         $this->assertSame($before, Transaction::withTrashed()->orderBy('id')->get()->toArray());
     }
 
-    public     public function test_unposted_draft_edit_is_forbidden_and_does_not_create_ledger_entry(): void
+    public function test_unposted_draft_edit_is_forbidden_and_does_not_create_ledger_entry(): void
     {
         $meter = $this->meter();
         $this->actingAs(User::factory()->create(['role' => 'admin']), 'sanctum');
