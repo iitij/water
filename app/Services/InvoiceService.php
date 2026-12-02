@@ -191,7 +191,7 @@ class InvoiceService
             }
 
             // The bound executor already linked observations and posted every monetary effect.
-            if (! FinancialWriteGate::hasBoundWriter()) {
+            if (! ($gatedWriter !== null && FinancialWriteGate::hasBoundWriter())) {
                 $uninvoicedReadings->each(fn ($r) => $r->update(['is_invoiced' => true, 'invoice_id' => $invoice->id]));
 
 
