@@ -7282,6 +7282,10 @@ final class FinancialFullSchemaIsolationTest extends TestCase
                                 $diagSummary = ' diag_error='.$diagError->getMessage();
                             }
                         }
+                        if ($realCloseError instanceof \PHPUnit\Framework\ExpectationFailedException) {
+                            // Preserve PHPUnit's original assertion line and expected/actual diff.
+                            throw $realCloseError;
+                        }
                         $this->fail($realCloseError::class.': '.$realCloseError->getMessage().' @ '.basename($realCloseError->getFile()).':'.$realCloseError->getLine().$diagSummary);
                     } finally {
                         unset($closeJournal, $closeStore);
