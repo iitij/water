@@ -665,3 +665,13 @@ Commits: `15384a5`, `e8bbc41`, `a6d465a`. Five unit tests were added for pre-cha
 The current diagnostic has not produced the required raw-SQL/entrypoint/complete-writer certification, and the held-cash release and signed-refund restricted-execution gaps remain unaccepted. The pre-challenge gate therefore still rejects the real candidate. This is not a close approval.
 
 No Actions workflow run or commit status was found for head `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`; the new unit tests and affected full-schema workflow are pending. Previous green runs on ancestor `70b84f1` remain historical evidence only. No staging or production operation was dispatched; no database or application data was changed.
+
+## Collection-evidence path audit (2026-12-02)
+
+Reviewed the current candidate versions of `NonCashClaimService`, `LateReceiptReviewService`, `ProspectiveSettlementEntry` and `CollectionEvidenceGate`. Evidence submission and rejection now pass through the scope-first gate; the effective period date is the current event day in `Asia/Aden`, not the historical instrument/payment date. Approval/posting remains delegated to the dedicated gated writer.
+
+Closed a legacy bypass: an absent `financial_scopes.water` row plus disabled candidate flags previously allowed evidence writes through an ordinary transaction in any environment. The legacy fallback is now limited to test/local only. Missing scope outside those environments is rejected; production remains blocked pending full staging evidence.
+
+Added `CollectionEvidenceGatePolicyTest` (2 tests) and wired it plus `FinancialCloseReadinessProofSourceTest` (5 tests) into `financial-full-schema-isolation.yml`, including PHP lint. The workflow is configured to run them, but no run/status is available on current head `a57afbdd09b7cd99f8736d254cb1da3fa70ae004`.
+
+Current candidate blockers remain: raw SQL and entrypoint exclusivity have not been independently certified; held-cash release and signed-refund restricted execution remain unaccepted; actual shortage/carry source documents and adjacent-period proof on staging are absent; current-head SQLite/MySQL integration and MySQL restore have not been rerun for the affected changes; independent verifier/journal ownership and full staging restore remain unproven. Production is unchanged.
