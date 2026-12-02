@@ -101,7 +101,6 @@ class ReadingsRemoteDataSource {
   }
 
   /// Manual bulk invoice issuance is disabled; each invoice is created by its source reading.
-  @Deprecated('Invoices are issued automatically from readings.')
   Future<Map<String, dynamic>> bulkIssueInvoices(
     List<int> readingIds, {
     String? operationUuid,
