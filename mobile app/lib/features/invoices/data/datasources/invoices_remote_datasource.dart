@@ -91,29 +91,24 @@ class InvoicesRemoteDataSource {
     }
   }
 
-  /// #37 `POST /api/invoices` — إنشاء يدوي (يطابق `CreateInvoice` في Filament).
-  Future<InvoiceModel> create(Map<String, dynamic> payload) {
-    final body = Map<String, dynamic>.from(payload);
-    final supplied = body['operation_uuid']?.toString().trim() ?? '';
-    if (supplied.isEmpty) {
-      body['operation_uuid'] = const Uuid().v4();
-    }
-    return _mutate(() => _client.post(FinanceEndpoints.invoices, body: body));
+  /// Manual issuance is disabled; invoices are created automatically from readings.
+  @Deprecated('Manual invoice issuance is disabled.')
+  Future<InvoiceModel> create(Map<String, dynamic> payload) async {
+    throw const UnexpectedFailure('إصدار الفواتير اليدوي غير متاح؛ تصدر الفاتورة تلقائياً من القراءة.');
   }
 
-  /// #38 `POST /api/invoices/generate-meter`
-  Future<InvoiceModel> generateMeter(GenerateMeterInvoiceRequest request) =>
-      _mutate(
-        () => _client.post(
-          FinanceEndpoints.invoicesGenerateMeter,
-          body: request.toJson(),
-        ),
-      );
+  /// Manual meter invoice generation is disabled.
+  @Deprecated('Invoices are issued automatically from readings.')
+  Future<InvoiceModel> generateMeter(GenerateMeterInvoiceRequest request) async {
+    throw const UnexpectedFailure('إصدار الفاتورة يدوياً غير متاح؛ أرسل القراءة ليتم إصدارها تلقائياً.');
+  }
 
 
-  /// #41 `PUT /api/invoices/{id}` — تشغيل `Invoice::updated` (تحديث القيد + إعادة التوزيع).
-  Future<InvoiceModel> update(int id, Map<String, dynamic> payload) =>
-      _mutate(() => _client.put(FinanceEndpoints.invoice(id), body: payload));
+  /// Manual invoice edits are disabled; financial documents remain immutable.
+  @Deprecated('Invoice edits are disabled.')
+  Future<InvoiceModel> update(int id, Map<String, dynamic> payload) async {
+    throw const UnexpectedFailure('تعديل الفواتير غير متاح؛ لا يمكن تغيير مستند مالي صادر.');
+  }
 
   /// Online-only cancellation; the server requires an original posting.
   Future<InvoiceModel> cancel(int id, String reason, {String? operationUuid}) {
@@ -170,27 +165,16 @@ class InvoicesRemoteDataSource {
     return _bulkResult(response, fallbackProcessed: ids.length);
   }
 
-  /// ⚠️ `POST /api/invoices/{id}/recalculate` — مطلوب من Dev 1
-  /// (يستدعي `PaymentService::recalculateInvoices($subscriber, $meterId)`).
+  /// Manual recalculation is disabled; issue from the source reading instead.
+  @Deprecated('Invoice recalculation is disabled.')
   Future<InvoiceModel> recalculate(int id) async {
-    final response = await _client.post(
-      FinanceEndpoints.invoiceRecalculate(id),
-    );
-    final map = JsonUtils.asMap(response);
-    if (map != null) {
-      final invoice = JsonUtils.asMap(map['invoice']);
-      if (invoice != null) return InvoiceModel.fromJson(invoice);
-    }
-    return byId(id);
+    throw const UnexpectedFailure('إعادة احتساب الفاتورة يدوياً غير متاحة؛ يجب الحفاظ على دليل الإصدار الأصلي.');
   }
 
-  /// ⚠️ `POST /api/invoices/bulk-recalculate` — إعادة احتساب جماعي (Dev 1).
+  /// Bulk invoice recalculation is disabled.
+  @Deprecated('Bulk invoice recalculation is disabled.')
   Future<BulkActionResult> bulkRecalculate(List<int> ids) async {
-    final response = await _client.post(
-      FinanceEndpoints.invoicesBulkRecalculate,
-      body: <String, dynamic>{'ids': ids},
-    );
-    return _bulkResult(response, fallbackProcessed: ids.length);
+    throw const UnexpectedFailure('إعادة احتساب الفواتير يدوياً غير متاحة.');
   }
 
   BulkActionResult _bulkResult(
