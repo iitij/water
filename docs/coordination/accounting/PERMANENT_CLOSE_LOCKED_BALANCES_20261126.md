@@ -453,3 +453,27 @@ Read-only revalidation of the delivery plan, permanent-close record, PR #204 and
 3. Add bounded diagnostics to the MySQL concurrency test for per-worker progress, connection identity, active SQL and InnoDB lock waits; do not infer a deadlock from timeout alone.
 4. Rerun only the affected suites, then the consolidated SQLite/MySQL acceptance workflows on the resulting exact code head.
 5. Keep staging shortage/commitment evidence, exhaustive effective-grant certification, independent verifier/journal ownership, real two-person close, full Water staging and full backup/restore/G2–G6 open. Strict flags remain false; permanent close and production remain NOT APPROVED.
+
+
+## Scheduled continuation — 2026-12-03 19:26 Asia/Aden
+
+Revalidated the live continuation branch, approved ancestry, delivery plan, permanent-close record and Actions attached to the current documentation checkpoint.
+
+- The sole continuation branch remains `fix/post-merge-accounting-acceptance`; comparison against `main` reports 33 ahead / 0 behind, with exact merge base `a193b58b5f12cb200c88e55d1f3313a71280f359`. The latest verified checkpoint is `25d369533eaf2a7ab21fe1bf3d84d65370fca31e`. Comparison from accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` to that checkpoint is 1,212 ahead / 0 behind, exact merge base #201; from fixed #175 `9c7b5eca59559d12439ec164dc64f78df278344a` it is 1,252 ahead / 0 behind, exact merge base #175. No excluded PR range or foundation branch was used.
+- PR #204 remains open and unmerged. Its current description scopes it to post-merge CI/test alignment (disposable MySQL trigger-creator initialization and assertions for forbidden historical invoice corrections); it does not authorize application deployment or financial data changes.
+- Exact-checkpoint Actions for `25d3695`: ACC-01 [47138457987], ACC-02 [47138457813], ACC-03 [47138457939], ACC-04 [47138457981], ACC-05 [47138457967], ACC-06 [47138457819], ACC-07 [47138457889], ACC-08 [47138457989], Reading Period [47138457943], Single Meter Acceptance [47138457908] and Single Meter MySQL [47138458015] all concluded failure. Final Accounting Integration [47138458061] was skipped. Flutter collection subjobs passed where present; this does not offset PHP/DB failures or make integration green.
+- ACC-01 SQLite job [144367004970] confirms the full Laravel regression remains 113 failed / 99 passed / 27,217 assertions, with 800 warnings and one risky test. Positive treasury/custody fixtures still hit `gated_treasury_opening_writer_required`; affected suites include `TreasuryCollectionEvidenceTest`, `TreasuryCustodyEvidenceTest`, `TreasuryOpeningFundingEvidenceTest`, `TreasuryRegistryVerificationTest` and `TreasuryTransferEvidenceTest`. Keep the gate and identity trigger. Positive fixture setup must use the authorized gated writer and real persisted source identities; retain explicit negative direct-DML/invalid-source tests.
+- ACC-08 MySQL job [144367006395] passed its bounded financial reconciliation assertions (772 assertions, warnings only) but the separate `Real parallel MySQL financial writes` step timed out at five minutes. This is a timeout, not proof of a deadlock. Instrument worker progress, connection IDs, active SQL and InnoDB lock waits before changing lock order, transaction semantics or timeout.
+- Single-meter MySQL jobs [144367005563] (`legacy-clean`) and [144367005592] (`legacy-financial`) both fail closed with `single_current_meter_migration_blocked:duplicate_current_rows; no data was changed.` The fresh-schema job passed. Preserve this fail-closed behavior and add explicit non-mutating before/after row, schema and migration-ledger fingerprints; do not delete, select, repair or reset subscriber/meter/reading records.
+- The delivery plan still requires actual dated shortage/recovery/commitment source documents, independent approvals, due-date/owner evidence and adjacent-period roll-forward on staging; complete live API/Filament/Flutter UI/CLI/queue/scheduler/raw-SQL entrypoint and effective-grant inventory; separately owned verifier and append-only one-use challenge journal with trusted keys and two-person close; integrated SQLite/MySQL acceptance; and full staging plus encrypted backup/restore and G2–G6. Synthetic fixtures alone do not satisfy operational evidence.
+
+No application code or test was changed in this run. No staging/production action, hosting change, migration, database write, deletion, reset, subscriber/reading repair or historical/opening-balance inference was performed. No unrelated accepted suite was rerun. This checkpoint records live evidence only; it is not an application fix or release approval.
+
+### Next execution boundary
+
+1. Fix only the positive treasury/custody test setup through gated writers and valid persisted sources; preserve all negative guard tests.
+2. Split single-meter smoke into clean success and populated fail-closed tests with explicit unchanged-state fingerprints.
+3. Prove retired invoice/fee and linked-evidence preservation across compatibility migrations.
+4. Add bounded diagnostics to the MySQL concurrency harness before altering production locking behavior.
+5. Rerun only affected suites, then consolidated SQLite/MySQL acceptance on the resulting exact code head.
+6. Keep actual staging shortage/commitment evidence, exhaustive entrypoint/grant proof, independent verifier/journal/two-person close, full staging and backup/restore, G2–G6, permanent close and production approval open. Strict flags remain false.
