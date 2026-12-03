@@ -873,3 +873,14 @@ PR #202 was merged into `main` by the repository owner while the scheduled verif
 The five candidate workflows were green on the exact pre-merge head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a` (runs 47010747062, 47010747046, 47010747040, 47010747189, 47010747024). They are CI evidence for that code head, not proof of a production deployment or independent real-world close. The four strict close flags remain false until externally evidenced. Actual staging shortage/commitment documents, exhaustive writer/grant coverage, separately owned verifier and durable challenge journal, real two-person close, full staging acceptance, G2–G6 and operational handover remain open.
 
 No staging or production workflow, migration, backup against the live host, database write, deletion, reset or deployment was performed in this run. Subscriber and reading records remain untouched. Continue from the merged `main` commit only for safe, non-destructive work; do not deploy or close until all independent gates pass.
+
+## Mainline post-merge verification (2026-12-03)
+
+PR #202 merged as `bb32a7f52891b63faeb9b8e3c6a4e12987eb4a1b`; tested PR head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a`. The #201-to-main comparison is 1,174 ahead, zero behind, merge base exactly accepted #201. Five targeted candidate workflows passed on the tested PR head (47010747062, 47010747046, 47010747040, 47010747189, 47010747024).
+
+Post-merge main push exposed acceptance-suite failures:
+- ACC-06/07/08 MySQL migrate:fresh jobs fail with MySQL 1419 at `protect_user_identity_delete`; CI must set `log_bin_trust_function_creators=1` for the disposable MySQL service before migrations. Do not grant SUPER to application identities or weaken the trigger.
+- ACC-06/07/08 SQLite focused suites contain obsolete expectations in FinancialReversalTest: historical correction routes now correctly return 403, but tests expect 422. Update to assert 403 and unchanged data.
+- Single-meter workflow's MobileApiIntegrationTest still expects manual `/api/invoices/generate-meter` to create a 201 response; it now correctly returns 403. Rewrite the scenario around automatic invoice creation on reading approval and assert manual route denial.
+
+These are CI/test alignment and service initialization issues; no production or staging database was touched. Candidate five-workflow success does not clear these separate mainline suites. Staging and permanent close remain unapproved.
