@@ -600,3 +600,46 @@ No application code was changed in this run. The available GitHub connector perm
 3. Instrument MySQL parallel workers and InnoDB lock/redo diagnostics before any lock-order or transaction change.
 4. Rerun only affected tests, then exact-head integrated SQLite/MySQL acceptance.
 5. Do not merge or deploy until all four release gates and staging/backup/restore/G2–G6 are independently evidenced.
+
+
+## Automation verification — 2026-12-04 01:25 Asia/Aden
+
+### Live PR and authorized ancestry
+- Re-read PR #204 from GitHub. It is OPEN, non-merged, base `main` at `a193b58b5f12cb200c88e55d1f3313a71280f359`, head branch `fix/post-merge-accounting-acceptance`, exact head `bf41438d8c2b407c3accf44064440c05e58994f0`. The PR description still prohibits production/staging data changes and requires exact-head acceptance before merge.
+- Accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` → head: 1,219 ahead / 0 behind, merge base exactly #201.
+- Fixed #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → head: 1,259 ahead / 0 behind, merge base exactly #175.
+- Current main → head: 40 ahead / 0 behind, merge base exactly main. No excluded #176–#190 or #192–#194 ancestry, and no foundation branch, was introduced. No competing branch was created.
+
+### Exact-head GitHub Actions
+Runs attached to exact PR head `bf41438`:
+- ACC-01 [47207495615], ACC-02 [47207495618], ACC-03 [47207495611], ACC-04 [47207495656], ACC-05 [47207495745], ACC-06 [47207495518], ACC-07 [47207495595], ACC-08 [47207495715]: all concluded failure.
+- Reading period [47207495876]: failure on SQLite full regression; MySQL focused reading/invoice regression passed.
+- Single-meter acceptance [47207495565]: failure.
+- Single-meter MySQL [47207495525]: success. The fresh, legacy-clean and legacy-financial jobs all passed; the latter validates the exact fail-closed migration smoke contract.
+- Final accounting integration [47207495629]: skipped, not passed.
+- Flutter collection jobs in ACC-06/07/08 completed successfully. They are bounded Flutter checks, not whole release acceptance.
+
+### Newly isolated failures
+1. SQLite full regression on ACC-07: 122 failed, 99 passed, 27,122 assertions, 791 warnings, one risky test. Positive treasury registry/transfer fixtures still fail at `TreasuryRegisterService` with `gated_treasury_opening_writer_required`. A negative fixture's attempt to insert nonexistent `treasury_posting` source id 99999 is rejected by the financial registry identity constraint; preserve that protection.
+2. ACC-07 MySQL focused collection suite: two distinct failures in `FinancialReversalTest` (739 assertions):
+   - Wrong-subscriber transfer: report `financial_movements.gross_valid_receipts` returned 0 where the fixture expects 1500.25; investigate whether the report's date/currency/receipt classification is correct before changing either implementation or fixture.
+   - Refund preserving receipt: API returned 422, `السند غير مؤهل لهذا الاسترداد.`, where the fixture expects 200. Inspect the source payment's posting/eligibility evidence and the intended refund contract; do not bypass the eligibility gate.
+   ACC-08 and ACC-06 MySQL focused runs show the same two failures (646 and 587 assertions respectively), so this is a shared focused regression, not a MySQL migration initialization issue.
+3. Reading-period MySQL focused regression passed; its SQLite full suite still failed due to the broader regression failures.
+4. MySQL single-meter compatibility is green across all three scenarios. Do not rerun it unless a directly affected change causes a regression.
+
+### Required next work
+- Inspect `FinancialReversalTest`, report query/filters and refund eligibility source proof; correct the fixtures only if their source evidence is incomplete, otherwise fix the production query/service with a narrowly scoped regression test. Preserve refund eligibility, receipt classification, account-transfer audit and ledger invariants.
+- Repair positive treasury/custody fixtures using `GatedTreasuryOpeningFundingWriter` and genuine persisted source records; keep direct-DML and invalid-source negative tests.
+- Instrument MySQL parallel-write workers with bounded progress, connection IDs, active SQL, InnoDB lock waits and redo status before changing transaction/lock behavior. The current ACC-08 job skipped its parallel-write step because the earlier focused regression failed; it provides no fresh concurrency conclusion.
+- Rerun only affected suites, then consolidated SQLite/MySQL acceptance on the resulting exact head.
+
+### Release gates and safety
+- Actual dated source documents, independent approvals, recoverability/loss decisions, accountable owners/due dates and adjacent-period carry for shortage/commitment evidence remain unproven on staging.
+- Exhaustive live writer and effective-grant inventory across API, Filament, Flutter UI, CLI, queue, scheduler and raw SQL remains unapproved.
+- Integrated SQLite/MySQL acceptance is not green; final integration is skipped.
+- Independently hosted verifier, durable append-only one-use challenge journal, trusted external keys, distinct identities/connections, two-person approval and consecutive-close proof remain unproven.
+- Full staging acceptance, encrypted backup and complete restore of MySQL schema/data/routines/triggers plus reading attachments, and G2–G6 remain open.
+- Strict flags remain false: `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, `closure_authorized`.
+
+No application code or tests were changed in this run. The available GitHub connector permits repository and Actions inspection plus file updates, but no remote shell or PHPUnit execution environment is exposed; making accounting fixture changes without running them would be unsafe. No staging/production command, hosting change, migration, database write, backup, deployment, deletion, reset, subscriber/reading repair or historical/opening-balance inference was performed. No unrelated accepted suite was rerun. Permanent close and production remain NOT APPROVED.
