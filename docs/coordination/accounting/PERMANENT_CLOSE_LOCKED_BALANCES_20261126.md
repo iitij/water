@@ -335,3 +335,17 @@ No Namecheap deployment, production migration, database mutation, deletion, rese
 
 
 The follow-up also corrects the single-meter mobile API integration scenario: it now enables the existing automatic-on-reading setting, verifies the approved reading returns with an invoice, resolves that invoice from the reading record, and asserts the manual meter-invoice endpoint returns 403 without creating a duplicate. The single-current-meter acceptance workflow now runs on pull requests. This is a test alignment change; automatic invoice issuance remains the approved application behavior.
+
+
+## Exact-head full-regression findings — 2026-12-03
+
+The PR head tested by the targeted workflows is `5a0134b007832a409db29d9868e65bac730374b1`. The PR branch is based directly on current main `a193b58b5f12cb200c88e55d1f3313a71280f359` (compare: 27 ahead, 0 behind; exact merge base main). It does not include the excluded PR ranges as a base.
+
+The focused ACC/reading-period/MySQL single-meter runs at this head are not green: run 47028542112 reports SQLite full Laravel regression failures and MySQL parallel-write timeout. Detailed job findings:
+- SQLite job 143987409497: 113 failures, 99 passes, 27,217 assertions. The dominant failures are in older treasury/custody feature tests that still seed or mutate financial state through direct `TreasuryRegisterService` paths after `financial_scopes` exists. The current service correctly rejects ungated opening writes with `gated_treasury_opening_writer_required`; tests also attempt direct mutations now blocked by append-only audit/close/registry triggers. Do not relax these guards. Migrate test setup and operations to the intended gated writer/permit flows, and keep explicit negative tests for direct-write rejection. Also inspect the two retired-billing test failures separately; do not reintroduce retired fields or destructive cleanup.
+- MySQL job 143987410016: schema migration and live collection regression passed; `FinancialConcurrencyTest.php` step `Real parallel MySQL financial writes` exceeded its five-minute step timeout. This is not a pass and requires focused diagnosis of lock contention/test harness behavior before changing timeout or production locking semantics.
+- Flutter collection job 143987410165 passed.
+
+This full-regression run proves the PR's targeted fixes are insufficient for the broader suite. Keep PR #204 unmerged. Next: inventory all failing direct treasury test entrypoints, convert test fixtures to supported gated operations without weakening runtime fences, isolate the parallel-write timeout, then rerun the affected suites. Preserve the already-green candidate evidence and do not rerun unrelated accepted workflows.
+
+No production/staging action or database mutation occurred. All failures are in disposable CI. The four release gates remain unapproved; no shortage/commitment source evidence, exhaustive effective-grant certification, independent external close verifier/journal, or full staging restore/deployment acceptance has been demonstrated.
