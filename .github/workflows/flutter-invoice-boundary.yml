@@ -1,0 +1,61 @@
+name: Flutter invoice write boundary
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'mobile app/lib/core/router/finance_routes.dart'
+      - 'mobile app/lib/features/invoices/**'
+      - 'mobile app/lib/features/readings/**'
+      - 'mobile app/test/features/meters/candidate_api_contract_test.dart'
+      - '.github/workflows/flutter-invoice-boundary.yml'
+  push:
+    branches:
+      - release/resume-175-final-accounting-integration
+    paths:
+      - 'mobile app/lib/core/router/finance_routes.dart'
+      - 'mobile app/lib/features/invoices/**'
+      - 'mobile app/lib/features/readings/**'
+      - 'mobile app/test/features/meters/candidate_api_contract_test.dart'
+      - '.github/workflows/flutter-invoice-boundary.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-invoice-boundary-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  invoice-write-boundary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: mobile app
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+      - name: Install stable Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+      - name: Verify changed Dart formatting
+        run: >-
+          dart format --output=none
+          lib/features/invoices/data/datasources/invoices_remote_datasource.dart
+          lib/features/invoices/domain/repositories/invoices_repository.dart
+          lib/features/invoices/presentation/pages/invoice_issue_screen.dart
+          lib/features/invoices/presentation/pages/invoice_create_edit_screen.dart
+          lib/features/invoices/presentation/pages/invoices_list_screen.dart
+          lib/features/invoices/presentation/pages/invoice_detail_screen.dart
+          lib/features/invoices/presentation/widgets/invoice_actions.dart
+          lib/features/invoices/presentation/sheets/generate_invoice_sheets.dart
+          lib/core/router/finance_routes.dart
+          lib/features/readings/data/datasources/readings_remote_data_source.dart
+          test/features/meters/candidate_api_contract_test.dart
+      - name: Test automatic-only invoice write boundary
+        run: flutter test test/features/meters/candidate_api_contract_test.dart

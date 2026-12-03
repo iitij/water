@@ -146,6 +146,7 @@ class MeterDraft {
     this.status = 'active',
     this.initialReading,
     this.installedAt,
+    this.syncUuid,
   });
 
   final String uniqueCode;
@@ -154,14 +155,18 @@ class MeterDraft {
   final String status;
   final double? initialReading;
   final DateTime? installedAt;
+  final String? syncUuid;
 
   Map<String, dynamic> toJson() => {
     'unique_code': uniqueCode.trim(),
     'subscriber_id': subscriberId,
     'path_number': pathNumber,
     'status': status,
-    if (initialReading != null) 'initial_reading': initialReading,
+    if (initialReading != null)
+      'initial_reading': initialReading!.toStringAsFixed(2),
     if (installedAt != null) 'installed_at': _dateString(installedAt),
+    if (syncUuid != null && syncUuid!.trim().isNotEmpty)
+      'sync_uuid': syncUuid!.trim(),
   };
 }
 

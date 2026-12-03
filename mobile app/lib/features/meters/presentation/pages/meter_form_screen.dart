@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../../../core/navigation/sub_page.dart';
 import '../../../../core/theme/app_colors.dart';
@@ -49,6 +50,7 @@ class _MeterFormScreenState extends State<MeterFormScreen> {
   bool _isCheckingPath = false;
   bool? _pathConflict;
   String? _loadError;
+  String? _createSyncUuid;
 
   @override
   void initState() {
@@ -203,14 +205,27 @@ class _MeterFormScreenState extends State<MeterFormScreen> {
 
     setState(() => _isSaving = true);
     try {
+      final isCreate = widget.meter == null;
+      if (isCreate) {
+        _createSyncUuid ??= const Uuid().v4();
+      }
       final savedMeter = await widget.repository.saveMeter(
         MeterDraft(
           uniqueCode: _uniqueCodeController.text.trim(),
           subscriberId: subscriber.id,
           pathNumber: pathNumber,
           status: _status,
-          initialReading: widget.meter == null ? double.parse(CompoundSearchQuery.normalizeDigits(_initialController.text.trim())) : null,
-          installedAt: widget.meter == null ? _installedAt : null,
+          initialReading: isCreate
+              ? double.parse(
+                  CompoundSearchQuery.normalizeDigits(
+                    _initialController.text.trim(),
+                  ),
+                )
+              : null,
+          installedAt: isCreate
+              ? (_installedAt ?? subscriber.subscriptionStartDate ?? DateTime.now())
+              : null,
+          syncUuid: isCreate ? _createSyncUuid : null,
         ),
         meterId: widget.meter?.id,
       );

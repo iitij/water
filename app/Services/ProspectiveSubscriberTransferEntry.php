@@ -7,6 +7,7 @@ namespace App\Services;
 use App\Models\Payment;
 use App\Models\User;
 use DomainException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
 
@@ -14,7 +15,7 @@ final class ProspectiveSubscriberTransferEntry
 {
     public function enabled(): bool
     {
-        if (config('financial_candidate.subscriber_transfers') !== true) return false;
+        if (FinancialCandidateEntryPolicy::useLegacyFallback('subscriber_transfers')) return false;
         abort_unless(app()->environment(['testing', 'staging']), 503);
         return true;
     }
@@ -29,13 +30,18 @@ final class ProspectiveSubscriberTransferEntry
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'no_new_cash_movement' => ['required', 'accepted'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'transfer_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ])->validate();
         try {
             if ($this->enabled()) {
                 Validator::make($data, ['operation_uuid' => ['required', 'uuid']])->validate();
+                $permit=app(ReadingInvoiceAuthorityClient::class)->forNewOperation($actor,'receipt_transfer',[
+                    'id'=>(int)$payment->id,'destination'=>(int)$data['to_subscriber_id'],
+                    'uuid'=>strtolower($data['operation_uuid']),'reason'=>$data['reason'],'evidence'=>$data['evidence'],
+                ],$data['transfer_permit']??null);
                 $result = app(GatedInvoiceTransferWriter::class)->transfer($actor, (int) $payment->id,
                     (int) $data['to_subscriber_id'], $data['reason'], $data['evidence'],
-                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable());
+                    strtolower($data['operation_uuid']), now()->toDateTimeImmutable(), $permit);
                 return ['transfer' => $result['transfer']];
             }
             if (isset($data['operation_uuid'])) throw new DomainException('gated_subscriber_transfer_entry_disabled');

@@ -41,6 +41,7 @@ final class GatedCashReceiptWriterTest extends TestCase
         }
         RefreshDatabaseState::$migrated = false;
         $this->artisan('migrate:fresh', ['--force' => true])->assertExitCode(0);
+        app(\App\Services\LedgerProtection::class)->install();
         DB::table('financial_scopes')->insert([
             'scope_key' => 'water', 'currency' => 'YER', 'timezone' => 'Asia/Aden',
             'mode' => 'ACTIVE', 'calendar_version' => 1, 'fence_epoch' => 5,
@@ -95,6 +96,44 @@ final class GatedCashReceiptWriterTest extends TestCase
         }
     }
 
+    public function test_subscriber_financial_writers_reject_missing_live_source_protection(): void
+    {
+        $actor = $this->actor();
+        $subscriber = $this->subscriber();
+        $writer = app(GatedCashReceiptWriter::class);
+        $documents = app(\App\Services\GatedInvoiceTransferWriter::class);
+        $post = fn () => $writer->collect($actor, $subscriber->id, '10.25', self::UUID, $this->nowAt());
+        $tables = ['payments', 'invoices', 'transactions', 'payment_allocations',
+            'payment_allocation_revisions', 'financial_posting_operations', 'financial_posting_events', 'audit_events'];
+        $snapshot = fn () => array_map(fn ($table) => DB::table($table)->get()->toArray(), $tables);
+        foreach ([
+            ['ledger_reject_update', \App\Services\LedgerProtection::class],
+            ['ledger_reject_delete', \App\Services\LedgerProtection::class],
+            ['fin_ledger_source_insert', \App\Services\LedgerSourceInsertProtection::class],
+            ['fin_registry_source_identity_insert', \App\Services\RegistrySourceIdentityProtection::class],
+            ['reg_invoice_projection_update', \App\Services\InvoiceProjectionProtection::class],
+        ] as [$trigger, $guard]) {
+            $before = $snapshot();
+            DB::unprepared('DROP TRIGGER '.$trigger);
+            try {
+                foreach ([
+                    $post,
+                    fn () => $documents->issue($actor, $subscriber->id, 999999, self::OTHER, $this->nowAt()),
+                    fn () => $documents->cancel($actor, 999999, 'Synthetic cancellation', self::OTHER, $this->nowAt()),
+                    fn () => $documents->transfer($actor, 999999, $subscriber->id, 'Synthetic transfer', 'Synthetic independent proof', self::OTHER, $this->nowAt()),
+                ] as $action) {
+                    $this->rejects('subscriber_financial_write_protection_missing', $action);
+                    $this->assertEquals($before, $snapshot());
+                }
+            } finally {
+                app($guard)->install();
+            }
+        }
+        $this->assertTrue($post()['registry_created']);
+        $this->assertFalse($post()['registry_created']);
+        $this->assertSame(1025, $subscriber->fresh()->getAccountBalanceMinor());
+    }
+
     public function test_release_cash_service_fence_blocks_bypass_and_preserves_exact_replay(): void
     {
         $actor = $this->actor();
@@ -138,6 +177,77 @@ final class GatedCashReceiptWriterTest extends TestCase
         $this->assertNotSame($result['payment']->id, $legacy->id);
         $this->assertSame(1125, $subscriber->fresh()->getAccountBalanceMinor());
         $this->assertDatabaseCount('financial_posting_operations', 1);
+    }
+
+    public function test_invoice_issuance_sequence_uses_aden_month_at_utc_month_boundary(): void
+    {
+        $originalTimezone = date_default_timezone_get();
+        try {
+            date_default_timezone_set('UTC');
+            $instant = new DateTimeImmutable('2026-10-31T21:30:00Z');
+            $this->travelTo(\Carbon\Carbon::instance($instant));
+            $actor = $this->actor();
+            $subscriber = $this->subscriber();
+            \App\Models\Tariff::create(['name' => 'Synthetic tariff', 'unit_price' => '0.10', 'is_active' => true]);
+            $meter = \App\Models\Meter::create(['subscriber_id' => $subscriber->id,
+                'unique_code' => 'QA-ADEN-INVOICE', 'installed_at' => '2026-10-01']);
+            $reading = $this->createMeasuredReading(['meter_id' => $meter->id, 'reading_date' => '2026-10-31',
+                'period_start' => '2026-10-01', 'period_end' => '2026-10-31',
+                'previous_reading' => 0, 'current_reading' => 1]);
+            $writer = app(\App\Services\GatedInvoiceTransferWriter::class);
+            $post = fn () => $writer->issue($actor, $subscriber->id, $meter->id, self::UUID, $instant);
+            $first = $post();
+            $this->assertTrue($first['registry_created']);
+            $this->assertSame('2026-11-01', $first['invoice']->bill_date->toDateString());
+            $this->assertStringStartsWith('INV-202611-', $first['invoice']->bill_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'INV', 'period' => '202611', 'last_number' => 1]);
+            $this->assertDatabaseMissing('document_sequences', ['kind' => 'INV', 'period' => '202610']);
+            $again = $post();
+            $this->assertFalse($again['registry_created']);
+            $this->assertSame($first['invoice']->id, $again['invoice']->id);
+            $this->assertSame($first['invoice']->bill_number, $again['invoice']->bill_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'INV', 'period' => '202611', 'last_number' => 1]);
+            $this->assertDatabaseHas('readings', ['id' => $reading->id, 'invoice_id' => $first['invoice']->id, 'is_invoiced' => true]);
+            foreach (['invoices', 'transactions', 'financial_posting_operations', 'financial_posting_events'] as $table) {
+                $this->assertDatabaseCount($table, 1);
+            }
+            $this->assertSame(-10, $subscriber->fresh()->getAccountBalanceMinor());
+        } finally {
+            $this->travelBack();
+            date_default_timezone_set($originalTimezone);
+        }
+    }
+
+    public function test_receipt_issuance_sequence_uses_aden_month_at_utc_month_boundary(): void
+    {
+        $originalTimezone = date_default_timezone_get();
+        try {
+            date_default_timezone_set('UTC');
+            $instant = new DateTimeImmutable('2026-10-31T21:30:00Z');
+            $this->travelTo(\Carbon\Carbon::instance($instant));
+            $actor = $this->actor();
+            $subscriber = $this->subscriber();
+            $writer = app(GatedCashReceiptWriter::class);
+            $post = fn () => $writer->collect($actor, $subscriber->id, '10.25', self::UUID, $instant);
+            $first = $post();
+            $this->assertTrue($first['registry_created']);
+            $this->assertSame('2026-11-01', $first['payment']->payment_date->toDateString());
+            $this->assertStringStartsWith('REC-202611-', $first['payment']->receipt_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'REC', 'period' => '202611', 'last_number' => 1]);
+            $this->assertDatabaseMissing('document_sequences', ['kind' => 'REC', 'period' => '202610']);
+            $again = $post();
+            $this->assertFalse($again['registry_created']);
+            $this->assertSame($first['payment']->id, $again['payment']->id);
+            $this->assertSame($first['payment']->receipt_number, $again['payment']->receipt_number);
+            $this->assertDatabaseHas('document_sequences', ['kind' => 'REC', 'period' => '202611', 'last_number' => 1]);
+            foreach (['payments', 'transactions', 'financial_posting_operations', 'financial_posting_events'] as $table) {
+                $this->assertDatabaseCount($table, 1);
+            }
+            $this->assertSame(1025, $subscriber->fresh()->getAccountBalanceMinor());
+        } finally {
+            $this->travelBack();
+            date_default_timezone_set($originalTimezone);
+        }
     }
 
     public function test_direct_cash_receipt_and_exact_replay_register_only_subscriber_effect(): void

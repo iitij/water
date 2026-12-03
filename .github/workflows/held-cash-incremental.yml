@@ -1,13 +1,13 @@
-name: Prospective refund signed API transport
+name: Final accounting integration candidate
 on:
   pull_request:
-    branches: ['release/prospective-refund-signed-settlement']
+    branches: ['main']
     types: [opened, synchronize, reopened]
 permissions:
   contents: read
 jobs:
   sqlite:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/prospective-refund-signed-api'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -29,6 +29,10 @@ jobs:
           php-version: '8.4'
           extensions: sodium, mbstring, pdo_sqlite, sqlite3, dom, curl, fileinfo, gd, intl, zip, bcmath
           coverage: none
+      - name: Lint Namecheap administrator bootstrap and backup scripts
+        run: |
+          php -l scripts/hosting/bootstrap_admin.php
+          bash -n scripts/hosting/water-backup.sh
       - name: Verify source and install locked dependencies
         run: |
           set -euo pipefail
@@ -39,10 +43,75 @@ jobs:
           mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
           composer install --no-interaction --no-progress --prefer-dist
           git diff --exit-code -- composer.lock
-      - name: Verify signed API transport and renewal
-        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_release_refund_signed_api_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+      - name: Recheck affected integrated cutoff and readiness inventory
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss|test_final_accounting_integrated_registered_cycle_reaches_actual_close_gate|test_close_evidence_actual_coordinator_refuses_incomplete_proof' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+      - name: Verify invoice issuance month at Aden cutoff
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter test_invoice_issuance_sequence_uses_aden_month_at_utc_month_boundary tests/Feature/GatedCashReceiptWriterTest.php
+      - name: Verify direct registry insert protection
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
+      - name: Verify privilege policies, signed evidence and writer inventory
+        run: |
+          set -euo pipefail
+          for suite in RuntimeDatabasePrivilegesTest FinancialCloseWriterPrivilegesTest FinancialReviewWriterPrivilegesTest FinancialPrivilegeEvidenceBundleTest FinancialDirectWriterInventoryTest FinancialPredecessorOpeningReconciliationTest; do
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "tests/Unit/${suite}.php" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::Unit suite failed (${suite}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          done
+      - name: Verify close coordinator, failure rollback and adjacent-period continuity
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialCloseCoordinatorTest.php
+      - name: Verify migration safety, cash sessions, and reading-batch invoice suites
+        run: |
+          set -euo pipefail
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::SQLite suite failed (${label}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          }
+          for suite in LegacyMeterMigrationSafetyTest LegacyRetiredBillingMigrationSafetyTest CashSessionApiTest; do
+            run_checked "$suite" "tests/Feature/${suite}.php"
+          done
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_reading_batch_invoice_|test_release_invoice_projection_db_fence_requires_allocation_and_reversal_evidence|test_release_invoice_model_fence_blocks_direct_document_and_ledger_writes|test_release_invoice_service_fence_preserves_original_and_reversal' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+      - name: Verify manual-invoice legacy suites against current boundary
+        run: |
+          set -euo pipefail
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::SQLite legacy manual-invoice suite failed (${label}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          }
+          for suite in SingleCurrentMeterTest PostedFinancialDocumentTest HistoricalTariffTest MobileConnectivityFixesTest; do
+            run_checked "$suite" "tests/Feature/${suite}.php"
+          done
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_filament_create_and_modals_share_financial_identity|test_release_invoice_api_shares_issue_identity_and_cancellation_reversal' tests/Feature/GatedCashCountAdjustmentWriterTest.php
   mysql:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/prospective-refund-signed-api'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -83,6 +152,10 @@ jobs:
           php-version: '8.4'
           extensions: sodium, pcntl, posix, mbstring, pdo_mysql, pdo_sqlite, sqlite3, dom, curl, fileinfo, gd, intl, zip, bcmath
           coverage: none
+      - name: Lint Namecheap administrator bootstrap and backup scripts
+        run: |
+          php -l scripts/hosting/bootstrap_admin.php
+          bash -n scripts/hosting/water-backup.sh
       - name: Verify source and install locked dependencies
         run: |
           set -euo pipefail
@@ -101,5 +174,77 @@ jobs:
           test -n "$QA_CONTAINER"
           docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1; SELECT @@global.log_bin_trust_function_creators;'
 
-      - name: Verify signed API transport and renewal
-        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_release_refund_signed_api_' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+
+      - name: Provision actual restricted review transport account
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          php artisan migrate:fresh --force
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install();'
+          docker exec -i "$QA_CONTAINER" mysql -uroot -pdisposable_root_password <<'SQL'
+          CREATE USER 'water_review_transport'@'%' IDENTIFIED BY 'disposable_review_transport_qa';
+          CREATE USER 'water_review_close_qa'@'%' IDENTIFIED BY 'disposable_close_transport_qa';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.financial_carry_terms TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.financial_carry_reviews TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_proposals TO 'water_review_transport'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_approvals TO 'water_review_transport'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_review_transport'@'%';
+          SQL
+      - name: Recheck affected integrated cutoff and readiness inventory
+        env:
+          WATER_QA_REVIEW_TRANSPORT_REAL: '1'
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_final_accounting_integrated_cycle_with_shortage_recovery_and_residual_loss|test_final_accounting_integrated_registered_cycle_reaches_actual_close_gate|test_close_evidence_actual_coordinator_refuses_incomplete_proof' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+      - name: Verify invoice issuance month at Aden cutoff
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter test_invoice_issuance_sequence_uses_aden_month_at_utc_month_boundary tests/Feature/GatedCashReceiptWriterTest.php
+      - name: Verify direct registry insert protection
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_registry_rejects_malformed_operation_envelopes|test_registry_rejects_events_outside_original_operation_payload|test_registry_rejects_nonexistent_financial_source_legs|test_registry_protection_rejects_direct_mutation_and_fenced_inserts' tests/Feature/FinancialPostingRegistryTest.php
+      - name: Verify close coordinator on actual MySQL
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite --filter 'test_freeze_prepare_approve_persists_exact_snapshot_and_replays_without_new_effects|test_approval_database_failure_rolls_back_journal_snapshot_and_fence_then_retries|test_permanent_close_missing_protection_and_privileged_reopened_projection_fail_closed|test_round144_offsetting_opening_mismatches_and_corrupt_prior_journal_are_detected|test_round145_equal_total_does_not_hide_reassigned_removed_or_new_carries' tests/Feature/FinancialCloseCoordinatorTest.php
+      - name: Verify migration safety, cash sessions, and reading-batch invoice suites
+        run: |
+          set -euo pipefail
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::MySQL suite failed (${label}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          }
+          for suite in LegacyMeterMigrationSafetyTest LegacyRetiredBillingMigrationSafetyTest CashSessionApiTest; do
+            run_checked "$suite" "tests/Feature/${suite}.php"
+          done
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_reading_batch_invoice_|test_release_invoice_projection_db_fence_requires_allocation_and_reversal_evidence|test_release_invoice_model_fence_blocks_direct_document_and_ledger_writes|test_release_invoice_service_fence_preserves_original_and_reversal' tests/Feature/GatedCashCountAdjustmentWriterTest.php
+      - name: Verify manual-invoice legacy suites against current boundary
+        run: |
+          set -euo pipefail
+          run_checked() {
+            local label="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            if ! vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite "$@" >"$log" 2>&1; then
+              cat "$log"
+              summary="$(grep -A 6 -E 'FAILURES!|ERRORS!|There was|There were|SKIPPED|Error:|Exception:|Failed asserting' "$log" | tr '\n' ' ' | cut -c1-800)"
+              echo "::error::MySQL legacy manual-invoice suite failed (${label}): ${summary:-unknown}"
+              rm -f "$log"
+              exit 1
+            fi
+            cat "$log"
+            rm -f "$log"
+          }
+          for suite in SingleCurrentMeterTest HistoricalTariffTest MobileConnectivityFixesTest; do
+            run_checked "$suite" "tests/Feature/${suite}.php"
+          done
+          run_checked PostedFinancialDocumentTest --filter 'test_posted_invoice_is_immutable_and_server_derives_total|test_posted_receipt_rejects_amount_date_and_owner_changes_but_allows_notes_and_void|test_ledger_rejects_wrong_document_amount_owner_type_and_missing_reference|test_unposted_draft_edit_is_forbidden_and_does_not_create_ledger_entry' tests/Feature/PostedFinancialDocumentTest.php
+          run_checked GatedCashCountAdjustmentWriterTest --filter 'test_release_invoice_filament_create_and_modals_share_financial_identity|test_release_invoice_api_shares_issue_identity_and_cancellation_reversal' tests/Feature/GatedCashCountAdjustmentWriterTest.php

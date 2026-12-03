@@ -114,6 +114,7 @@ class CashSessionsTable
                     ->preload(),
             ])
             ->recordActions([
+                ...CustodyShortageActions::make(),
                 Action::make('record_treasury_handover')
                     ->label('توثيق استلام الخزينة')
                     ->icon('heroicon-o-banknotes')
@@ -150,8 +151,16 @@ class CashSessionsTable
                     ->requiresConfirmation()
                     ->action(function (CashSession $record, array $data): void {
                         try {
-                            app(ProspectiveHandoverEntry::class)->receive(Auth::user(), $record, $data);
-                        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
+                            if (config('database.financial_admin_bridge_worker')===true) {
+                                abort_unless(Auth::user()?->hasRole('super_admin'),403);
+                                app(\App\Services\FinancialAdminBridge::class)->execute('cash_handover',(int)$record->id,[
+                                    'operation_uuid'=>$data['operation_uuid'],'amount'=>(string)$data['amount'],
+                                    'reference'=>$data['reference'],'received_on'=>$data['received_on'],'evidence'=>$data['evidence'],
+                                    'treasury_account_id'=>(int)$data['treasury_account_id']]);
+                            } else {
+                                app(ProspectiveHandoverEntry::class)->receive(Auth::user(), $record, $data);
+                            }
+                        } catch (\DomainException|\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
                             throw \Illuminate\Validation\ValidationException::withMessages(['data' => $error->getMessage()]);
                         }
                         Notification::make()->title('تم توثيق الاستلام الفعلي')->success()->send();
@@ -178,7 +187,8 @@ class CashSessionsTable
                                 ->mapWithKeys(fn ($row) => [$row->id => '#'.$row->id.' | '.$row->subscriber_name.' | '.$row->amount.' | '.$row->payment_method.' | '.$row->payment_date])->all())
                             ->searchable()->required(),
                         \Filament\Forms\Components\Radio::make('decision')
-                            ->label('القرار')->options(['approve' => 'اعتماد', 'reject' => 'رفض'])->required(),
+                            ->label('القرار')->options(fn (): array => config('database.financial_admin_bridge_worker')===true
+                                ?['reject'=>'رفض']:['approve'=>'اعتماد','reject'=>'رفض'])->required(),
                         \Filament\Forms\Components\Select::make('settlement_method')
                             ->label('طريقة الإثبات عند الاعتماد')
                             ->helperText(fn (CashSession $record): string => 'الفائض الأصلي غير المخصص: '.number_format(app(\App\Services\LateReceiptReviewService::class)->countedCashAllocation($record)['available_minor'] / 100, 2, '.', ''))
@@ -193,24 +203,34 @@ class CashSessionsTable
                             ->where('cash_session_id', $record->id)->find((int) $data['review_id']);
                         abort_unless($review, 404);
                         try {
+                            if (config('database.financial_admin_bridge_worker')===true) {
+                                abort_unless($data['decision']==='reject' && Auth::user()?->hasRole('super_admin'),403);
+                                app(\App\Services\FinancialAdminBridge::class)->execute('collection_late_reject',(int)$review->id,[
+                                    'approve'=>false,'evidence'=>$data['evidence']]);
+                            } else {
                             app(ProspectiveSettlementEntry::class)->decide(Auth::user(), (int) $review->id, [
                                 'approve' => $data['decision'] === 'approve',
                                 'evidence' => $data['evidence'],
                                 'evidence_reference' => $data['evidence_reference'] ?? null,
                                 'settlement_method' => $data['settlement_method'] ?? null,
                             ]);
-                        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
+                            }
+                        } catch (\DomainException|\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
                             // Preserve the mounted review and evidence; never fall back.
                             throw \Illuminate\Validation\ValidationException::withMessages(['data' => $error->getMessage()]);
                         }
                         Notification::make()->title('تم تسجيل قرار المراجعة')->success()->send();
                     }),
+                self::signedCashSettlementAction(false,true),
+                self::signedCashSettlementAction(false,false),
+                self::signedCashSettlementAction(true,true),
+                self::signedCashSettlementAction(true,false),
                 Action::make('correct_duplicate')
                     ->label('تصحيح سند مكرر')
                     ->color('warning')
                     ->visible(function (CashSession $record): bool {
                         $user = Auth::user();
-                        return $record->isApproved() && $user
+                        return config('database.financial_admin_bridge_worker')!==true && $record->isApproved() && $user
                             && (int) $record->user_id !== (int) $user->id
                             && ($user->hasRole('super_admin') ||
                                 ($user->can('cash_sessions.approve') && $user->can('payments.void.approve')));
@@ -225,6 +245,7 @@ class CashSessionsTable
                     ])
                     ->requiresConfirmation()
                     ->action(function (CashSession $record, array $data): void {
+                        abort_if(config('database.financial_admin_bridge_worker')===true,403);
                         abort_unless($data['no_second_cash_receipt'] ?? false, 422);
                         $payment = \App\Models\Payment::where('cash_session_id', $record->id)->findOrFail($data['payment_id']);
                         app(\App\Services\ClosedCashCorrectionService::class)->correctDuplicate(
@@ -274,6 +295,62 @@ class CashSessionsTable
             ->toolbarActions([]);
     }
 
+    /** Independent evidence export and settlement on the read-only admin worker. */
+    private static function signedCashSettlementAction(bool $counted,bool $preview): Action
+    {
+        $action=$counted?'collection_counted_':'collection_late_cash_';
+        $name=$action.($preview?'preview':'clear');
+        $label=$counted?'تخصيص فائض النقد المعدود':'استلام النقد المتأخر في الخزينة';
+        $fields=[
+            \Filament\Forms\Components\Select::make('review_id')->label('السند النقدي المؤجل')
+                ->options(fn(CashSession $record):array=>\Illuminate\Support\Facades\DB::table('late_receipt_reviews')
+                    ->where('cash_session_id',$record->id)->where('payment_method','cash')
+                    ->where(function($q) use($counted,$preview){
+                        $q->where('status','pending');
+                        if (!$preview) $q->orWhere(fn($r)=>$r->where('status','approved')
+                            ->where('settlement_method',$counted?'already_counted':'separate_handover')
+                            ->where('decided_by',Auth::id()));
+                    })->orderBy('id')->get()->mapWithKeys(fn($r)=>[$r->id=>'#'.$r->id.' | '.$r->amount.' | '.$r->payment_date])->all())
+                ->searchable()->required(),
+            \Filament\Forms\Components\TextInput::make('evidence_reference')->label('مرجع التسوية المستقل')->required()->minLength(3)->maxLength(150),
+            Textarea::make('evidence')->label('الدليل المستقل')->required()->minLength(10)->maxLength(2000),
+            \Filament\Forms\Components\TextInput::make('settlement_issuer')->label('معرف مصدر الدليل المستقل')
+                ->required()->rules(['regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/']),
+        ];
+        if (!$counted) {
+            $fields[]=\Filament\Forms\Components\Select::make('treasury_account_id')->label('الخزينة المستلمة')
+                ->options(fn()=>\Illuminate\Support\Facades\DB::table('treasury_accounts')->where('channel','cash')
+                    ->orderBy('id')->get()->mapWithKeys(fn($r)=>[$r->id=>$r->code.' — '.$r->name])->all())->searchable()->required();
+            $fields[]=\Filament\Forms\Components\DatePicker::make('received_on')->label('تاريخ الاستلام الفعلي')->required()->maxDate(today());
+        }
+        if (!$preview) $fields[]=Textarea::make('settlement_signature')->label('التوقيع المستقل للوثيقة')->required()->rules(['size:88']);
+        return Action::make($name)->label(($preview?'تصدير وثيقة ':'اعتماد ').$label)
+            ->visible(fn(CashSession $record):bool=>config('database.financial_admin_bridge_worker')===true
+                && $record->isApproved() && (Auth::user()?->hasRole('super_admin')??false)
+                && (int)$record->user_id!==(int)Auth::id())
+            ->form($fields)->requiresConfirmation()
+            ->action(function(CashSession $record,array $data) use($counted,$preview,$name){
+                abort_unless(config('database.financial_admin_bridge_worker')===true && $record->isApproved()
+                    && (Auth::user()?->hasRole('super_admin')??false) && (int)$record->user_id!==(int)Auth::id(),403);
+                $review=\Illuminate\Support\Facades\DB::table('late_receipt_reviews')->where('cash_session_id',$record->id)
+                    ->where('payment_method','cash')->find((int)$data['review_id']);
+                abort_unless($review,404);
+                $payload=['evidence_reference'=>$data['evidence_reference'],'evidence'=>$data['evidence'],
+                    'authorization'=>['issuer'=>$data['settlement_issuer']]];
+                if (!$counted) $payload+=['treasury_account_id'=>(int)$data['treasury_account_id'],'received_on'=>$data['received_on']];
+                if (!$preview) $payload['authorization']['signature']=$data['settlement_signature'];
+                try {
+                    $result=app(\App\Services\FinancialAdminBridge::class)->execute($name,(int)$review->id,$payload);
+                } catch (\DomainException $error) {
+                    throw \Illuminate\Validation\ValidationException::withMessages(['data'=>$error->getMessage()]);
+                }
+                if ($preview) return response()->streamDownload(fn()=>print($result['statement']),
+                    'water-settlement-'.$result['operation_uuid'].'.txt',['Content-Type'=>'text/plain; charset=UTF-8','Cache-Control'=>'no-store']);
+                Notification::make()->title('تم اعتماد التسوية النقدية')->success()->send();
+                return null;
+            });
+    }
+
     private static function canDecide(CashSession $record): bool
     {
         if (! $record->isClosed()) {
@@ -298,7 +375,12 @@ class CashSessionsTable
         }
 
         try {
-            app(CashSessionService::class)->decide($record, $approve, $user, $notes);
+            if (config('database.financial_admin_bridge_worker')===true) {
+                app(\App\Services\FinancialAdminBridge::class)->execute('cash_session_decision',(int)$record->id,[
+                    'approve'=>$approve,'notes'=>$notes]);
+            } else {
+                app(CashSessionService::class)->decide($record, $approve, $user, $notes);
+            }
 
             Notification::make()
                 ->title($approve ? 'تم اعتماد الصندوق' : 'تم رفض الصندوق')

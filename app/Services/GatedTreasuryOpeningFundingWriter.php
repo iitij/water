@@ -17,6 +17,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedTreasuryOpeningFundingWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $authority=null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -31,25 +32,27 @@ final class GatedTreasuryOpeningFundingWriter
         return $this->gate->withinOpenPeriod('water', $data['opening_on'], $now,
             function (array $context) use ($actor, $data, $uuid, $now): array {
                 $this->lock($uuid);
+                $actor = FinancialActorBoundary::lock($actor);
                 $existing = DB::table('treasury_accounts')->where('code', mb_strtoupper(trim($data['code'])))
                     ->lockForUpdate()->first();
                 $this->checkReplay($uuid, 'treasury_opening', 'opening', $existing ? (int) $existing->id : null);
                 $account = $this->mutate(['opening', mb_strtoupper(trim($data['code'])), (int) $actor->id],
-                    fn () => $this->accounts->open($actor, $data, $this));
+                    fn () => $this->accounts->open($actor, $data, $this),$uuid,$data['opening_permit']??null);
                 $leg = $this->evidence->opening((int) $account['id'], $context['effective_on']);
-                return ['account' => $account, 'registry_created' => $this->registry->record($context, $uuid, [$leg], $now)];
+                return ['account'=>$account,'registry_created'=>$this->record($context,$uuid,$leg,$now,$existing===null)];
             });
     }
 
     /** Funding is a physical movement today, not a caller-selected historical date. */
     public function fund(User $collector, User $issuer, int $accountId, string $amount,
         string $reference, string $evidence, string $uuid, DateTimeImmutable $now,
-        ?int $squareId = null, ?string $notes = null): array
+        ?int $squareId = null, ?string $notes = null, ?string $permit=null): array
     {
         $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return $this->gate->withinOpenPeriod('water', $date, $now,
-            function (array $context) use ($collector, $issuer, $accountId, $amount, $reference, $evidence, $uuid, $now, $squareId, $notes): array {
+            function (array $context) use ($collector, $issuer, $accountId, $amount, $reference, $evidence, $uuid, $now, $squareId, $notes,$permit): array {
                 $this->lock($uuid);
+                $issuer = FinancialActorBoundary::lock($issuer);
                 $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
                 $this->need($account !== null, 'gated_funding_account_missing');
                 $opening = $this->evidence->opening($accountId, $account->opening_on);
@@ -69,12 +72,12 @@ final class GatedTreasuryOpeningFundingWriter
                 $this->checkReplay($uuid, 'treasury_posting', 'treasury', $posting ? (int) $posting->id : null);
                 $session = $this->mutate(['funding', $accountId, (int) $collector->id, (int) $issuer->id, mb_strtoupper(trim($reference))],
                     fn () => $this->sessions->openFunded($collector, $issuer, $accountId, $amount,
-                        $reference, $evidence, $squareId, $notes, $this));
+                        $reference, $evidence, $squareId, $notes, $this),$uuid,$permit);
                 $funding = DB::table('cash_session_fundings')->where('cash_session_id', $session->id)->lockForUpdate()->sole();
                 $posting = $this->posting((int) $funding->id);
                 $leg = $this->evidence->funding((int) $posting->id, $context['effective_on']);
                 return ['session' => $session, 'posting_id' => (int) $posting->id,
-                    'registry_created' => $this->registry->record($context, $uuid, [$leg], $now)];
+                    'registry_created' => $this->record($context,$uuid,$leg,$now,$existing===null)];
             });
     }
 
@@ -89,19 +92,39 @@ final class GatedTreasuryOpeningFundingWriter
             && $this->mutationIdentity === ['funding', $accountId, $collectorId, $issuerId, $reference];
     }
 
-    private function mutate(array $identity, callable $action): mixed
+    public function operationAuthority(): array
+    {
+        $this->need($this->mutationIdentity!==null && $this->authority!==null && is_string($this->authority[1])
+            && preg_match('/\A[0-9a-f]{64}\z/',$this->authority[1])===1,'treasury_opening_funding_independent_permit_required');
+        return $this->authority;
+    }
+
+    private function record(array $context,string $uuid,array $leg,DateTimeImmutable $now,bool $new): bool
+    {
+        $created=$this->registry->record($context,$uuid,[$leg],$now);
+        if (FinancialWriteGate::hasBoundWriter()) {
+            $this->need(! $created,'treasury_opening_funding_atomic_registry_missing');
+            return $new;
+        }
+        return $created;
+    }
+
+    private function mutate(array $identity, callable $action,string $uuid,?string $permit): mixed
     {
         $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_opening_funding_mutation_scope');
         $this->mutationIdentity = $identity;
+        $this->authority=[$uuid,$permit];
         try {
             return $action();
         } finally {
             $this->mutationIdentity = null;
+            $this->authority=null;
         }
     }
 
     private function lock(string $uuid): void
     {
+        app(TreasuryFinancialWriteProtection::class)->requireActive();
         $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'posting_uuid');
         $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,

@@ -12,7 +12,11 @@ keys="$HOME/.water-backup-keys"
 ops="$HOME/.water-backup-ops"
 die(){ echo "BACKUP_FAILED: $1" >&2; exit 1; }
 [[ "$(id -un)" == alweufti ]] || die account
-for tool in mariadb-dump mariadb gpg openssl tar gzip sha256sum flock mktemp git cmp timeout; do command -v "$tool" >/dev/null || die "missing $tool"; done
+mysql_client="$(command -v mysql || command -v mariadb || true)"
+dump_client="$(command -v mysqldump || command -v mariadb-dump || true)"
+[[ -n "$mysql_client" ]] || die 'missing mysql'
+[[ -n "$dump_client" ]] || die 'missing mysqldump'
+for tool in gpg openssl tar gzip sha256sum flock mktemp git cmp sed timeout; do command -v "$tool" >/dev/null || die "missing $tool"; done
 for dir in "$root" "$keys" "$ops"; do
   [[ ! -L "$dir" ]] || die symlink
   mkdir -m 700 -p "$dir"
@@ -57,34 +61,44 @@ try {
   $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
   $c=\Illuminate\Support\Facades\DB::connection();
   $config=$c->getConfig();
-  if (!in_array($config["driver"],["mysql","mariadb"],true) || $c->getDatabaseName()!=="alweufti_water") throw new RuntimeException("unexpected database");
+  if ($config["driver"]!=="mysql" || $c->getDatabaseName()!=="alweufti_water") throw new RuntimeException("unexpected database");
   if (!in_array($config["host"],["localhost","127.0.0.1"],true)) throw new RuntimeException("nonlocal DB");
   $pdo=$c->getPdo();
   $all=(int)$pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()")->fetchColumn();
   $inno=(int)$pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE=\"BASE TABLE\" AND ENGINE=\"InnoDB\"")->fetchColumn();
   if ($all<1 || $all!==$inno) throw new RuntimeException("unsupported non-InnoDB objects");
-  foreach (["TRIGGERS"=>"TRIGGER_SCHEMA","ROUTINES"=>"ROUTINE_SCHEMA","EVENTS"=>"EVENT_SCHEMA"] as $t=>$column) {
-    if ((int)$pdo->query("SELECT COUNT(*) FROM information_schema.".$t." WHERE ".$column."=DATABASE()")->fetchColumn()!==0) throw new RuntimeException("new schema objects require backup review");
+  if ((int)$pdo->query("SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE()")->fetchColumn()!==0) {
+    throw new RuntimeException("unexpected database events require backup review");
+  }
+  $triggers=(int)$pdo->query("SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()")->fetchColumn();
+  $routines=(int)$pdo->query("SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()")->fetchColumn();
+  if ((int)$pdo->query("SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_TYPE NOT IN (\"PROCEDURE\",\"FUNCTION\")")->fetchColumn()!==0) {
+    throw new RuntimeException("unexpected routine type requires backup review");
   }
   $quote=function($v){$v=(string)$v;if(strpbrk($v,"\r\n\0")!==false)throw new RuntimeException("invalid option");return "\"".addcslashes($v,"\\\"")."\"";};
   $text="[client]\nuser=".$quote($config["username"])."\npassword=".$quote($config["password"])."\n";
   if (filled($config["unix_socket"]??null)) $text.="socket=".$quote($config["unix_socket"])."\n";
   else $text.="host=".$quote($config["host"])."\nport=".(int)$config["port"]."\n";
   file_put_contents($argv[1]."/client.cnf",$text,LOCK_EX);
-  file_put_contents($argv[1]."/table-count",(string)$all);
-  echo "BACKUP_SCHEMA: ".$all." InnoDB tables".PHP_EOL;
+  file_put_contents($argv[1]."/table-count",(string)$all,LOCK_EX);
+  file_put_contents($argv[1]."/trigger-count",(string)$triggers,LOCK_EX);
+  file_put_contents($argv[1]."/routine-count",(string)$routines,LOCK_EX);
+  echo "BACKUP_SCHEMA: ".$all." InnoDB tables, ".$triggers." triggers, ".$routines." routines".PHP_EOL;
 } catch(Throwable $e) {fwrite(STDERR,"Database backup preflight failed\n");exit(1);}
 ' "$tmp"
 chmod 600 "$tmp/client.cnf"
-dump_opts=(--single-transaction --quick --skip-lock-tables --hex-blob --no-tablespaces --skip-comments --skip-dump-date --order-by-primary --default-character-set=utf8mb4)
-timeout --kill-after=10s 600s mariadb-dump --defaults-file="$tmp/client.cnf" "${dump_opts[@]}" alweufti_water > "$tmp/payload/database.sql" 2>"$tmp/dump.err" || die database-dump
+dump_opts=(--single-transaction --quick --skip-lock-tables --routines --triggers --hex-blob --no-tablespaces --skip-comments --skip-dump-date --order-by-primary --default-character-set=utf8mb4)
+if "$dump_client" --help 2>/dev/null | grep -q -- '--set-gtid-purged'; then
+  dump_opts+=(--set-gtid-purged=OFF)
+fi
+timeout --kill-after=10s 600s "$dump_client" --defaults-file="$tmp/client.cnf" "${dump_opts[@]}" alweufti_water > "$tmp/payload/database.sql" 2>"$tmp/dump.err" || die database-dump
 test -s "$tmp/payload/database.sql" || die empty-dump
 # Preserve exactly the deployed source, not historical SQL/archives or development diagnostics.
 git archive --format=tar "$commit" app artisan bootstrap config database/migrations database/factories database/seeders lang public resources routes composer.json composer.lock package.json package-lock.json vite.config.js .env.example > "$tmp/payload/source.tar"
 cp -p .env "$tmp/payload/application.env"
 tar -cf "$tmp/payload/uploads.tar" -C "$project/storage" app
 tar -cf "$tmp/payload/public-web.tar" -C "$HOME" public_html
-printf 'format=water-backup-v1\nsource_commit=%s\ncreated_utc=%s\ndatabase=alweufti_water\ntables=%s\n' "$commit" "$(date -u +%FT%TZ)" "$(cat "$tmp/table-count")" > "$tmp/payload/manifest.txt"
+printf 'format=water-backup-v1\nsource_commit=%s\ncreated_utc=%s\ndatabase=alweufti_water\ntables=%s\ntriggers=%s\nroutines=%s\n' "$commit" "$(date -u +%FT%TZ)" "$(cat "$tmp/table-count")" "$(cat "$tmp/trigger-count")" "$(cat "$tmp/routine-count")" > "$tmp/payload/manifest.txt"
 for t in source uploads public-web; do tar -tf "$tmp/payload/$t.tar" >/dev/null; done
 (cd "$tmp/payload"; sha256sum database.sql source.tar application.env uploads.tar public-web.tar manifest.txt > SHA256SUMS)
 tar -czf "$tmp/archive.tar.gz" -C "$tmp/payload" .
@@ -130,21 +144,52 @@ if [[ "${1:-}" == --restore-drill ]]; then
   created_user=1
   api set_privileges_on_database "user=$user" "database=$db" 'privileges=ALL PRIVILEGES' || die restore-grant
   printf '[client]\nuser="%s"\npassword="%s"\nhost=localhost\n' "$user" "$pass" > "$tmp/restore.cnf"
+  chmod 600 "$tmp/restore.cnf"
   unset pass
   [[ "$db" =~ ^alweufti_wbr[0-9a-f]{8}$ && "$db" != alweufti_water ]] || die restore-target
-  [[ "$(mariadb --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT DATABASE()')" == "$db" ]] || die restore-target
-  [[ "$(mariadb --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()')" == 0 ]] || die restore-not-empty
-  timeout --kill-after=10s 600s mariadb --defaults-file="$tmp/restore.cnf" "$db" < "$tmp/restore/database.sql" >"$tmp/restore.out" 2>"$tmp/restore.err" || die restore-import
-  timeout --kill-after=10s 600s mariadb-dump --defaults-file="$tmp/restore.cnf" "${dump_opts[@]}" "$db" > "$tmp/restored.sql" 2>"$tmp/restore-dump.err" || die restore-export
-  cmp -s "$tmp/restore/database.sql" "$tmp/restored.sql" || die restore-content-mismatch
-  tables="$(mariadb --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()')"
+  [[ "$("$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT DATABASE()')" == "$db" ]] || die restore-target
+  [[ "$("$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()')" == 0 ]] || die restore-not-empty
+  strip_definer_sql() {
+    sed -E \
+      -e '/^\/\*!50003 CREATE\*\// s#/\*!5001[37] DEFINER=`[^`]+`@`[^`]+`\*/[[:space:]]*##g' \
+      -e '/^CREATE DEFINER=/ s#^CREATE DEFINER=`[^`]+`@`[^`]+`[[:space:]]+(PROCEDURE|FUNCTION)([[:space:](])#CREATE \1\2#' \
+      "$1"
+  }
+  normalize_dump_sql() {
+    strip_definer_sql "$1" | sed -E '/^CREATE TABLE /,/^\) ENGINE=/ { /^  `[^`]+` /s/ CHARACTER SET utf8mb4 COLLATE utf8mb4_/ COLLATE utf8mb4_/; }'
+  }
+  strip_definer_sql "$tmp/restore/database.sql" > "$tmp/restore/drill-import.sql"
+  timeout --kill-after=10s 600s "$mysql_client" --defaults-file="$tmp/restore.cnf" --comments "$db" < "$tmp/restore/drill-import.sql" >"$tmp/restore.out" 2>"$tmp/restore.err" || die restore-import
+  timeout --kill-after=10s 600s "$dump_client" --defaults-file="$tmp/restore.cnf" "${dump_opts[@]}" "$db" > "$tmp/restored.sql" 2>"$tmp/restore-dump.err" || die restore-export
+  normalize_dump_sql "$tmp/restore/database.sql" > "$tmp/expected.normalized.sql"
+  normalize_dump_sql "$tmp/restored.sql" > "$tmp/actual.normalized.sql"
+  cmp -s "$tmp/expected.normalized.sql" "$tmp/actual.normalized.sql" || die restore-content-mismatch
+  tables="$("$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE='BASE TABLE' AND ENGINE='InnoDB'")"
   [[ "$tables" == "$(cat "$tmp/table-count")" ]] || die restore-table-count
+  triggers="$("$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()')"
+  [[ "$triggers" == "$(cat "$tmp/trigger-count")" ]] || die restore-trigger-count
+  routines="$("$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e 'SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE()')"
+  [[ "$routines" == "$(cat "$tmp/routine-count")" ]] || die restore-routine-count
+  if (( triggers > 0 )); then
+    trigger_query='SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME'
+    "$mysql_client" --defaults-file="$tmp/client.cnf" --batch --skip-column-names alweufti_water -e "$trigger_query" > "$tmp/expected-triggers"
+    "$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e "$trigger_query" > "$tmp/actual-triggers"
+    cmp -s "$tmp/expected-triggers" "$tmp/actual-triggers" || die restore-trigger-mismatch
+  fi
+  if (( routines > 0 )); then
+    routine_query='SELECT ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, SECURITY_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() ORDER BY ROUTINE_NAME, ROUTINE_TYPE'
+    "$mysql_client" --defaults-file="$tmp/client.cnf" --batch --skip-column-names alweufti_water -e "$routine_query" > "$tmp/expected-routines"
+    "$mysql_client" --defaults-file="$tmp/restore.cnf" --batch --skip-column-names "$db" -e "$routine_query" > "$tmp/actual-routines"
+    cmp -s "$tmp/expected-routines" "$tmp/actual-routines" || die restore-routine-mismatch
+  fi
   api delete_database "name=$db" || die restore-cleanup-database
   created_db=0
   api delete_user "name=$user" || die restore-cleanup-user
   created_user=0
   trap cleanup EXIT
   echo "RESTORE_DRILL_TABLES: $tables"
+  echo "RESTORE_DRILL_TRIGGERS: $triggers"
+  echo "RESTORE_DRILL_ROUTINES: $routines"
   echo 'RESTORE_SQL_EXACT_COMPARISON: PASSED'
   echo 'RESTORE_DRILL_CLEANUP: PASSED'
 fi

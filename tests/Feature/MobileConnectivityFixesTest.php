@@ -64,32 +64,24 @@ class MobileConnectivityFixesTest extends TestCase
         return [$meter, $meter->subscriber];
     }
 
-    // / إصدار فاتورة استهلاك عبر الـ API نفسه (كما يفعل التطبيق) ثم تحديثها.
-    private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber)
+    // إصدار القراءة عبر API؛ الفاتورة تصدر آلياً من القراءة المعتمدة.
+    private function createMeterInvoiceViaApi(Meter $meter, Subscriber $subscriber): Invoice
     {
         if (! Tariff::where('is_active', true)->exists()) {
-            \App\Models\Tariff::create(['name' => 'Synthetic baseline tariff', 'unit_price' => 600, 'is_active' => true]);
+            Tariff::create(['name' => 'Synthetic baseline tariff', 'unit_price' => 600, 'is_active' => true]);
         }
-        // قراءة حالية قبل إصدار الفاتورة حتى يوجد استهلاك.
-        $this->actingAs($this->admin, 'sanctum')
+        Setting::set('auto_issue_invoice_on_reading', '1');
+        $response = $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/readings', [
                 'meter_id' => $meter->id,
-                'reading_date' => now()->toDateString(),
+                'reading_date' => now('Asia/Aden')->toDateString(),
                 'current_reading' => 15,
             ])
-            ->assertCreated();
+            ->assertCreated()->assertJsonPath('invoice_issued', true);
 
-        $response = $this->actingAs($this->admin, 'sanctum')
-            ->postJson('/api/invoices/generate-meter', [
-                'subscriber_id' => $subscriber->id,
-                'meter_id' => $meter->id,
-            ])
-            ->assertCreated();
-
-        $invoice = Invoice::findOrFail($response->json('invoice.id'));
-        $invoice->refresh();
-
-        return $invoice;
+        $invoice = Invoice::findOrFail((int) $response->json('invoice_data.id'));
+        $this->assertSame($subscriber->id, $invoice->subscriber_id);
+        return $invoice->refresh();
     }
 
     // ─── أعطال القراءة ───────────────────────────────────────────────
@@ -320,12 +312,18 @@ class MobileConnectivityFixesTest extends TestCase
     public function test_reports_include_payments_made_today_after_midnight(): void
     {
         [$meter, $subscriber] = $this->meterFixture();
+        $businessToday = now('Asia/Aden');
 
-        $tariff = Tariff::create(['name' => 'أساسي', 'unit_price' => 100, 'is_active' => true, 'start_date' => now()->subYear()->toDateString()]);
+        $tariff = Tariff::create([
+            'name' => 'أساسي',
+            'unit_price' => 100,
+            'is_active' => true,
+            'start_date' => $businessToday->copy()->subYear()->toDateString(),
+        ]);
         $invoice = $this->createMeterInvoiceViaApi($meter, $subscriber);
         $invoice->refresh();
 
-        // دفع الآن (وقت اليوم الحالي بعد منتصف الليل) — كان يُستبعد من التقرير.
+        // دفع الآن (وقت اليوم التجاري في عدن بعد منتصف الليل).
         $this->actingAs($this->admin, 'sanctum')
             ->postJson("/api/invoices/{$invoice->id}/pay", [
                 'amount' => (float) $invoice->total_amount,
@@ -334,7 +332,7 @@ class MobileConnectivityFixesTest extends TestCase
             ->assertCreated();
 
         $this->actingAs($this->admin, 'sanctum')
-            ->getJson('/api/admin/reports?from_date='.now()->startOfMonth()->toDateString().'&to_date='.now()->toDateString())
+            ->getJson('/api/admin/reports?from_date='.$businessToday->copy()->startOfMonth()->toDateString().'&to_date='.$businessToday->toDateString())
             ->assertOk()
             ->assertJsonPath('summary.collection_total', fn ($value) => abs((float) $value - (float) $invoice->total_amount) < 0.01);
     }

@@ -162,7 +162,7 @@ class LogApiRequests
         $cleaned = [];
         foreach ($data as $key => $value) {
             $lowerKey = strtolower((string) $key);
-            if (in_array($lowerKey, $sensitiveKeys, true)) {
+            if (in_array($lowerKey, $sensitiveKeys, true) || $lowerKey==='permit' || str_ends_with($lowerKey,'_permit') || str_ends_with($lowerKey,'_permits')) {
                 $cleaned[$key] = '******** (مخفي لأسباب أمنية)';
             } elseif (is_array($value)) {
                 $cleaned[$key] = $this->sanitizeData($value);
@@ -192,7 +192,7 @@ class LogApiRequests
         // محاولة فك JSON إذا كان متاحاً
         $json = json_decode($content, true);
         if (json_last_error() === JSON_ERROR_NONE) {
-            return $json;
+            return $this->sanitizeData($json);
         }
 
         if (mb_strlen($content) > 1500) {

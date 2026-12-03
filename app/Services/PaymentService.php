@@ -45,6 +45,13 @@ class PaymentService
         // The optional meter ID is retained for existing callers, but it never
         // scopes money. Only the subscriber is the financial account.
         DB::transaction(function () use ($subscriber): void {
+            // Once the prospective scope exists, allocation replay is a
+            // financial write, not a standalone projection repair. Acquire
+            // the scope before the issuance/account locks.
+            if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                $context = FinancialWriteGate::currentContext();
+                if ($context['scope'] !== 'water') throw new \DomainException('allocation_requires_financial_gate');
+            }
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
             }
@@ -60,8 +67,12 @@ class PaymentService
             // Persist all allocations before deriving any cumulative status.
             foreach ($invoices as $invoice) {
                 $invoice->amount_paid = MoneyBoundary::writeDecimal($paid[$invoice->id], DecimalDomain::D12);
-                if ($invoice->isDirty('amount_paid') && ! $invoice->saveQuietly()) {
-                    throw new \RuntimeException('Invoice allocation was not persisted.');
+                if ($invoice->isDirty('amount_paid')) {
+                    if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                        app(FinancialInvoiceProjectionRoutine::class)->allocation($invoice);
+                    } elseif (! $invoice->saveQuietly()) {
+                        throw new \RuntimeException('Invoice allocation was not persisted.');
+                    }
                 }
             }
             foreach ($invoices as $invoice) {
@@ -69,7 +80,12 @@ class PaymentService
             }
             // Shadow evidence and invoice allocations commit or roll back together.
             app(HeldCashShadowReinstatement::class)->synchronize($subscriber, $revisionId, $createdRevision);
-            app(ActiveHeldCashRelease::class)->afterAllocation($subscriber, $revisionId, $createdRevision);
+            // A restricted writer may still need to append the receipt ledger
+            // and registry evidence after allocation replay. The outer gate
+            // validates active release liquidity after ALL effects, before commit.
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(ActiveHeldCashRelease::class)->afterAllocation($subscriber, $revisionId, $createdRevision);
+            }
         });
     }
 
@@ -241,6 +257,9 @@ class PaymentService
         }
 
         return DB::transaction(function () use ($payment, $reason, $userId, $source, $gatedWriter) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw ValidationException::withMessages(['payment' => 'يجب تنفيذ إلغاء هذا السند عبر المسار المالي المعتمد.']);
+            }
             // Serialize allocation-changing corrections before taking account locks.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
@@ -286,7 +305,8 @@ class PaymentService
                 'void_reason' => $reason,
                 'voided_by' => $userId,
                 'voided_via' => $source,
-            ])->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+            ]);
+            $this->persistVoidTransition($payment, $gatedWriter);
 
             // Preserve the existing unregistered legacy path; the registered
             // path already appended the reversal above.
@@ -303,18 +323,21 @@ class PaymentService
                 $this->recalculateInvoices($payment->subscriber, $payment->meter_id);
             }
 
-            app(\App\Services\AuditLogger::class)->recordRequired('payment.voided', [
-                'entity_type' => Payment::class,
-                'entity_id' => $payment->id,
-                'before' => $before,
-                'after' => [
-                    'voided_at' => optional($payment->voided_at)->toIso8601String(),
-                    'void_reason' => $reason,
-                    'voided_by' => $userId,
-                ],
-                'actor_user_id' => $userId,
-                'source' => $source,
-            ]);
+            if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.voided', [
+                    'entity_type' => Payment::class,
+                    'entity_id' => $payment->id,
+                    'before' => $before,
+                    'after' => [
+                        'voided_at' => optional($payment->voided_at)->toIso8601String(),
+                        'void_reason' => $reason,
+                        'voided_by' => $userId,
+                    ],
+                    'actor_user_id' => $userId,
+                    'source' => $source,
+                ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            }
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
         });
@@ -324,6 +347,16 @@ class PaymentService
      * حدّ الإلغاء المالي: السند الذي يبلغ هذا المبلغ أو يتجاوزه يحتاج اعتماد مشرف.
      * القيمة صفر تعني أن الخاصية معطّلة (سلوك v1 متوافق).
      */
+    private function persistVoidTransition(Payment $payment, ?GatedReceiptVoidWriter $writer): void
+    {
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            if ($writer === null) throw new \DomainException('gated_void_writer_required');
+            app(FinancialReceiptLifecycleRoutine::class)->transition($payment, $writer);
+            return;
+        }
+        $payment->saveQuietly(['financial_receipt_void_writer' => $writer]);
+    }
+
     private function voidApprovalThresholdMinor(): int
     {
         // Only an explicitly valid zero disables approval. A malformed setting
@@ -370,6 +403,9 @@ class PaymentService
         ?GatedReceiptVoidWriter $gatedWriter = null,
     ): array {
         return DB::transaction(function () use ($payment, $reason, $userId, $source, $gatedWriter) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw ValidationException::withMessages(['payment' => 'يجب تنفيذ إلغاء هذا السند عبر المسار المالي المعتمد.']);
+            }
             // Serialize allocation-changing corrections before taking account locks.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
@@ -414,21 +450,24 @@ class PaymentService
                 'void_decided_at' => null,
             ]);
 
-            app(AuditLogger::class)->recordRequired('payment.void_requested', [
-                'entity_type' => Payment::class,
-                'entity_id' => $payment->id,
-                'after' => [
-                    'receipt_number' => $payment->receipt_number,
-                    'requested_at' => $payment->getAttributes()['void_requested_at'],
-                    'amount' => (float) $payment->amount,
-                    'reason' => $reason,
-                    'threshold' => (float) ($thresholdMinor / 100),
-                    'threshold_minor' => $thresholdMinor,
-                ],
-                'actor_user_id' => $userId,
-                'source' => $source,
-            ]);
-            $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+            if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_requested', [
+                    'entity_type' => Payment::class,
+                    'entity_id' => $payment->id,
+                    'after' => [
+                        'receipt_number' => $payment->receipt_number,
+                        'requested_at' => $payment->getAttributes()['void_requested_at'],
+                        'amount' => (float) $payment->amount,
+                        'reason' => $reason,
+                        'threshold' => (float) ($thresholdMinor / 100),
+                        'threshold_minor' => $thresholdMinor,
+                    ],
+                    'actor_user_id' => $userId,
+                    'source' => $source,
+                ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            }
+            $this->persistVoidTransition($payment, $gatedWriter);
 
             return ['payment' => $payment->fresh(), 'pending' => true];
         }, 3);
@@ -449,6 +488,9 @@ class PaymentService
         ?GatedReceiptVoidWriter $gatedWriter = null,
     ): Payment {
         return DB::transaction(function () use ($payment, $approve, $actor, $notes, $source, $gatedWriter) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw ValidationException::withMessages(['payment' => 'يجب تنفيذ إلغاء هذا السند عبر المسار المالي المعتمد.']);
+            }
             // Serialize allocation-changing corrections before taking account locks.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
@@ -486,19 +528,22 @@ class PaymentService
                     'void_decided_at' => now(),
                 ]);
 
-                app(AuditLogger::class)->recordRequired('payment.void_approved', [
-                    'entity_type' => Payment::class,
-                    'entity_id' => $payment->id,
-                    'after' => [
-                        'receipt_number' => $payment->receipt_number,
-                        'decided_at' => $payment->getAttributes()['void_decided_at'],
-                        'reason' => $reason,
-                        'notes' => $notes,
-                    ],
-                    'actor_user_id' => $actor->id,
-                    'source' => $source,
-                ]);
-                $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+                if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                    $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_approved', [
+                        'entity_type' => Payment::class,
+                        'entity_id' => $payment->id,
+                        'after' => [
+                            'receipt_number' => $payment->receipt_number,
+                            'decided_at' => $payment->getAttributes()['void_decided_at'],
+                            'reason' => $reason,
+                            'notes' => $notes,
+                        ],
+                        'actor_user_id' => $actor->id,
+                        'source' => $source,
+                    ]);
+                    if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+                }
+                $this->persistVoidTransition($payment, $gatedWriter);
 
                 return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
             }
@@ -512,18 +557,21 @@ class PaymentService
                 'void_decided_at' => now(),
             ]);
 
-            app(AuditLogger::class)->recordRequired('payment.void_rejected', [
-                'entity_type' => Payment::class,
-                'entity_id' => $payment->id,
-                'after' => [
-                    'receipt_number' => $payment->receipt_number,
-                    'decided_at' => $payment->getAttributes()['void_decided_at'],
-                    'notes' => $notes,
-                ],
-                'actor_user_id' => $actor->id,
-                'source' => $source,
-            ]);
-            $payment->saveQuietly(['financial_receipt_void_writer' => $gatedWriter]);
+            if (! is_string(config('database.financial_runtime_identity')) || config('database.financial_runtime_identity') === '') {
+                $voidAudit = app(AuditLogger::class)->recordRequired('payment.void_rejected', [
+                    'entity_type' => Payment::class,
+                    'entity_id' => $payment->id,
+                    'after' => [
+                        'receipt_number' => $payment->receipt_number,
+                        'decided_at' => $payment->getAttributes()['void_decided_at'],
+                        'notes' => $notes,
+                    ],
+                    'actor_user_id' => $actor->id,
+                    'source' => $source,
+                ]);
+                if ($gatedWriter !== null) FinancialWriteGate::recordReceiptVoidAudit($voidAudit);
+            }
+            $this->persistVoidTransition($payment, $gatedWriter);
 
             return $payment->fresh(['subscriber', 'meter', 'invoice', 'user']);
         }, 3);
@@ -572,6 +620,7 @@ class PaymentService
         bool $clearedClaim = false,
         ?GatedCashReceiptWriter $gatedWriter = null,
         GatedCollectionWriter|GatedCountedCashWriter|null $settlementWriter = null,
+        ?GatedCollectionWriter $noncashSettlementWriter = null,
     ): Payment {
         $syncUuid = $syncUuid === null ? null : strtolower($syncUuid);
         if ($syncUuid !== null && ! \Illuminate\Support\Str::isUuid($syncUuid)) {
@@ -582,7 +631,14 @@ class PaymentService
             throw ValidationException::withMessages(['amount' => 'المبلغ يجب أن يكون موجباً وبحد أقصى منزلتين عشريتين.']);
         }
         $amount = $money->decimal();
-        return DB::transaction(function () use ($subscriber, $amount, $money, $invoiceId, $paymentMethod, $referenceNumber, $notes, $reason, $userId, $paymentDate, $requestedMeterId, $syncUuid, $requestedCashSessionId, $deferred, $lateReviewId, $clearedClaim, $gatedWriter, $settlementWriter) {
+        return DB::transaction(function () use ($subscriber, $amount, $money, $invoiceId, $paymentMethod, $referenceNumber, $notes, $reason, $userId, $paymentDate, $requestedMeterId, $syncUuid, $requestedCashSessionId, $deferred, $lateReviewId, $clearedClaim, $gatedWriter, $settlementWriter, $noncashSettlementWriter) {
+            if ($paymentMethod === 'cash' && $lateReviewId !== null && ! $clearedClaim && $settlementWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_late_cash_writer_required');
+            }
+            if ($paymentMethod === 'cash' && $lateReviewId === null && ! $clearedClaim && $gatedWriter === null
+                && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_cash_writer_required');
+            }
             // Acquire the shared issuance fence before subscriber/business locks.
             // Scope-gated writers already hold it; nested acquisition is reentrant.
             $issuer = DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first();
@@ -700,7 +756,8 @@ class PaymentService
             }
 
             // 1. إنشاء سجل الدفع
-            $issuedAt = now();
+            // Number by actual issuance month in Aden, not the server's UTC month or a backdated receipt date.
+            $issuedAt = now()->setTimezone('Asia/Aden');
             $payment = new Payment([
                 'subscriber_id' => $subscriber->id,
                 'meter_id' => $meterId,
@@ -722,15 +779,26 @@ class PaymentService
             }
             $this->issuingReceipt = $payment;
             try {
-                if (! $payment->save(['financial_receipt_service' => $this])) {
+                if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                    app(FinancialReceiptDocumentRoutine::class)->issue($payment, $this,
+                        $lateReviewId !== null ? 'late' : ($clearedClaim ? 'claim' : 'cash'), $lateReviewId, $money->minor,
+                        ($gatedWriter !== null ? $gatedWriter->cashAuthorization()
+                        : ($settlementWriter instanceof GatedCountedCashWriter ? $settlementWriter->signedAuthorization()
+                            : ($noncashSettlementWriter ?? ($settlementWriter instanceof GatedCollectionWriter ? $settlementWriter : null))?->treasuryAuthorization())));
+                } elseif (! $payment->save(['financial_receipt_service' => $this])) {
                     throw new \RuntimeException('Receipt was not persisted.');
                 }
+                if (! (($gatedWriter !== null || $settlementWriter instanceof GatedCountedCashWriter
+                    || $noncashSettlementWriter !== null
+                    || ($settlementWriter instanceof GatedCollectionWriter && isset($settlementWriter->treasuryAuthorization()['decision_evidence'])))
+                    && FinancialWriteGate::hasBoundWriter())) {
                 $this->distributePayment($payment);
                 (new TransactionService())->recordTransaction(
                     subscriber: $subscriber, type: 'payment', amount: $amount,
                     description: 'سند قبض رقم ' . $payment->receipt_number,
                     reference: $payment, meter: $meter, receiptService: $this
                 );
+                }
             } finally {
                 $this->issuingReceipt = null;
             }
@@ -767,6 +835,9 @@ class PaymentService
         $candidate = DB::table('noncash_collection_claims')->find($id);
         abort_unless($candidate, 404);
         return DB::transaction(function () use ($actor, $id, $statementId, $lineId, $reference, $evidence, $candidate, $gatedWriter): array {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_collection_writer_required');
+            }
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Payment issuance lock missing.');
             }
@@ -795,17 +866,26 @@ class PaymentService
             $payment = $this->postPayment($subscriber, MoneyBoundary::writeDecimal($minor, DecimalDomain::D12),
                 $claim->invoice_id ? (int) $claim->invoice_id : null, $claim->payment_method,
                 $claim->instrument_reference, $claim->notes, null, (int) $claim->submitted_by,
-                $line->booked_on, null, $claim->sync_uuid, null, false, null, true);
+                $line->booked_on, null, $claim->sync_uuid, null, false, null, true, noncashSettlementWriter: $gatedWriter);
             // Link the decision before bank validation so the bank audit can verify
             // the complete chain. The outer transaction rolls it back on any failure.
             $decision = ['status' => 'cleared', 'payment_id' => $payment->id, 'decided_by' => $actor->id,
                 'decision_evidence' => trim($evidence), 'decided_at' => now(), 'updated_at' => now()];
-            DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) {
+                $stored = DB::table('noncash_collection_claims')->where('id', $id)->lockForUpdate()->sole();
+                if ($stored->status !== 'cleared' || (int) $stored->payment_id !== (int) $payment->id
+                    || (int) $stored->decided_by !== (int) $actor->id || $stored->decision_evidence !== trim($evidence)) {
+                    throw new \DomainException('atomic_bank_claim_decision_mismatch');
+                }
+            } else DB::table('noncash_collection_claims')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $reference, $evidence, $gatedWriter);
-            app(TreasuryRegisterService::class)->requiredAudit('noncash_claim.cleared', [
-                'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
-                'after' => $decision + ['bank_collection_id' => $result['collection']['id']],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('noncash_claim.cleared', [
+                    'entity_type' => 'noncash_collection_claim', 'entity_id' => $id, 'actor_user_id' => $actor->id,
+                    'after' => $decision + ['bank_collection_id' => $result['collection']['id']],
+                ]);
+            }
+            FinancialWriteGate::recordCollectionWrite('noncash_collection_claims', $id, 'cleared');
             return ['claim' => (array) DB::table('noncash_collection_claims')->find($id), 'payment_id' => $payment->id, 'bank' => $result];
         }, 3);
     }
@@ -825,6 +905,9 @@ class PaymentService
         $candidate = DB::table('late_receipt_reviews')->find($id);
         abort_unless($candidate, 404);
         return DB::transaction(function () use ($actor, $id, $statementId, $lineId, $reviewReference, $bankReference, $evidence, $candidate, $gatedWriter): array {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_collection_writer_required');
+            }
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Payment issuance lock missing.');
             }
@@ -871,21 +954,32 @@ class PaymentService
             $payment = $this->postPayment($subscriber, MoneyBoundary::writeDecimal($minor, DecimalDomain::D12),
                 $review->invoice_id ? (int) $review->invoice_id : null, $review->payment_method,
                 $review->reference_number, $review->notes, $review->reason, (int) $review->collector_id,
-                $line->booked_on, null, $review->sync_uuid, null, false, $id, true);
+                $line->booked_on, null, $review->sync_uuid, null, false, $id, true, noncashSettlementWriter: $gatedWriter);
             // The bank verifier checks the approved review against the receipt.
             // Both changes remain invisible until the outer transaction commits.
             $decision = ['status' => 'approved', 'payment_id' => $payment->id,
                 'decided_by' => $actor->id, 'decided_at' => now(), 'settlement_method' => 'verified_non_cash',
                 'evidence_reference' => $reviewReference, 'bank_clearance_reference' => $bankReference,
                 'evidence' => $evidence, 'updated_at' => now()];
-            DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
+            if (FinancialCollectionEvidenceRoutine::enabled()) {
+                $stored = DB::table('late_receipt_reviews')->where('id', $id)->lockForUpdate()->sole();
+                if ($stored->status !== 'approved' || (int) $stored->payment_id !== (int) $payment->id
+                    || (int) $stored->decided_by !== (int) $actor->id || $stored->settlement_method !== 'verified_non_cash'
+                    || $stored->evidence_reference !== $reviewReference || $stored->bank_clearance_reference !== $bankReference
+                    || $stored->evidence !== $evidence) {
+                    throw new \DomainException('atomic_late_bank_decision_mismatch');
+                }
+            } else DB::table('late_receipt_reviews')->where('id', $id)->update($decision);
             $result = $bank->confirmCollection($actor, $statementId, $lineId, $payment->id, $bankReference, $evidence, $gatedWriter);
-            app(TreasuryRegisterService::class)->requiredAudit('late_receipt.approved', [
-                'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'actor_user_id' => $actor->id,
-                'before' => (array) $review, 'after' => $decision + [
-                    'new_cash_movement' => false, 'bank_collection_id' => $result['collection']['id'],
-                ],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('late_receipt.approved', [
+                    'entity_type' => 'late_receipt_review', 'entity_id' => $id, 'actor_user_id' => $actor->id,
+                    'before' => (array) $review, 'after' => $decision + [
+                        'new_cash_movement' => false, 'bank_collection_id' => $result['collection']['id'],
+                    ],
+                ]);
+            }
+            FinancialWriteGate::recordCollectionWrite('late_receipt_reviews', $id, 'approved');
             return ['review' => (array) DB::table('late_receipt_reviews')->find($id), 'bank' => $result];
         }, 3);
     }

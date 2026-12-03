@@ -16,6 +16,85 @@ use Illuminate\Validation\ValidationException;
 /** Evidence matching, not permission to alter money or certify a partial treasury register. */
 final class BankReconciliationService
 {
+    /** Evidence writes must serialize with close and cover every month in the statement.
+     * A late statement may be received for an open earlier month, never a closed one.
+     * No posting or accounting balance is created by this transport.
+     */
+    private function evidenceTransaction(User $actor, string $from, string $to, callable $work): array
+    {
+        $candidate = config('database.financial_http_write_worker') === true
+            || config('financial_candidate.bank_evidence') === true;
+        if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
+            return DB::transaction(function () use ($actor, $work): array {
+                if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                    throw new \DomainException('financial_scope_configured_retry');
+                }
+                return $work($actor, false);
+            }, 3);
+        }
+        abort_unless(app()->environment(['testing', 'staging']), 503);
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $to, now()->toDateTimeImmutable(),
+            function () use ($actor, $from, $to, $work): array {
+                if (! app(BankEvidencePeriodProtection::class)->active()
+                    || ! app(BankRangeDestinationProtection::class)->active()) {
+                    throw new \DomainException('bank_evidence_write_protection_missing');
+                }
+                $this->assertEvidenceRangeOpen($from, $to);
+                $this->lock();
+                $current = FinancialActorBoundary::lock($actor);
+                abort_if($current->isDisabled(), 403);
+                $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
+                app(TreasuryRegisterService::class)->authorize($current);
+                return $work($current, true);
+            });
+    }
+
+    public function assertEvidenceRangeOpen(string $from, string $to): void
+    {
+        $context = FinancialWriteGate::currentContext();
+        if ($context['scope'] !== 'water') {
+            throw new \DomainException('bank_evidence_period_range_invalid');
+        }
+        $this->assertLockedEvidenceRange($from, $to);
+    }
+
+    /** An isolated verifier may read the same locked range without acquiring
+     * the runtime posting role. The issuer boundary must already be active. */
+    public function assertVerifierEvidenceRangeOpen(string $from, string $to, int $connection): void
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
+        if (! $scope || $scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null
+            || $scope->currency !== 'YER' || $scope->timezone !== 'Asia/Aden'
+            || (int) $scope->calendar_version !== 1) {
+            throw new \DomainException('bank_evidence_period_range_invalid');
+        }
+        $this->assertLockedEvidenceRange($from, $to);
+    }
+
+    private function assertLockedEvidenceRange(string $from, string $to): void
+    {
+        if ($from > $to) {
+            throw new \DomainException('bank_evidence_period_range_invalid');
+        }
+        $periods = DB::table('financial_periods')->where('scope_key', 'water')
+            ->where('start_on', '<=', $to)->where('next_on', '>', $from)
+            ->orderBy('start_on')->lockForUpdate()->get();
+        $cursor = $from;
+        foreach ($periods as $period) {
+            $expected = app(\App\Support\FinancialClosePolicy::class)->open('water', $period->month, 'Asia/Aden');
+            if ($period->start_on !== $expected['start'] || $period->next_on !== $expected['next']
+                || $period->start_on > $cursor || $period->next_on <= $cursor || $period->state !== 'OPEN'
+                || DB::table('financial_period_closures')->where('period_id', $period->id)->lockForUpdate()->first()
+                || DB::table('financial_close_commands')->where('period_id', $period->id)
+                    ->where('action', 'approve')->lockForUpdate()->first()) {
+                throw new \DomainException('bank_evidence_period_range_not_open');
+            }
+            $cursor = $period->next_on;
+        }
+        if ($cursor <= $to) throw new \DomainException('bank_evidence_period_range_not_open');
+    }
+
     private function lock(): void
     {
         if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -59,7 +138,7 @@ final class BankReconciliationService
     {
         if (! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             $this->reject('date', 'تاريخ كشف البنك غير صالح أو مستقبلي.');
         }
     }
@@ -115,8 +194,36 @@ final class BankReconciliationService
             $this->reject('closing_amount', 'رصيد الإغلاق لا يساوي الافتتاح مضافاً إليه صافي حركات البنك.');
         }
         usort($lines, fn ($a, $b) => strcmp($a['bank_reference'], $b['bank_reference']));
-        $record['content_hash'] = hash('sha256', json_encode([$record, $lines], JSON_THROW_ON_ERROR));
-        return DB::transaction(function () use ($actor, $accountId, $record, $lines, $from, $to): array {
+        $bytes = json_encode([$record, $lines], JSON_THROW_ON_ERROR);
+        $hash = hash('sha256', $bytes);
+        if (config('database.financial_bank_import_worker') === true) {
+            $boundary = app(FinancialBankImportBoundary::class);
+            $boundary->connections();
+            $authenticated = request()->user();
+            abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+                && ! $authenticated->isCurrentlyDisabled(), 403);
+            $account = DB::table('treasury_accounts')->where('id', $accountId)->first();
+            abort_unless($account !== null, 404);
+            if ($account->channel !== 'bank') $this->reject('account', 'المطابقة تخص الحسابات البنكية فقط.');
+            $existing = DB::table('bank_statements')->where('treasury_account_id', $accountId)
+                ->where('reference', $record['reference'])->first();
+            if ($existing) {
+                abort_unless(hash_equals($existing->content_hash, $hash), 409, 'مرجع الكشف مرتبط ببيانات مختلفة.');
+                $id = (int) $existing->id;
+            } else {
+                $id = $boundary->submit($actor, $record, $lines);
+            }
+            // Read-only report after the independent executor committed.
+            return DB::transaction(function () use ($id, $accountId, $hash): array {
+                $statement = DB::table('bank_statements')->where('id', $id)->where('treasury_account_id', $accountId)->sole();
+                $account = DB::table('treasury_accounts')->where('id', $accountId)->sole();
+                $report = $this->report($statement, $account);
+                abort_unless(hash_equals($statement->content_hash, $hash) && $report['statement_integrity_matches'], 409);
+                return $report;
+            });
+        }
+        $record['content_hash'] = $hash;
+        return $this->evidenceTransaction($actor, $from, $to, function (User $actor, bool $gated) use ($accountId, $record, $lines, $from, $to): array {
             $this->lock();
             $account = $this->account($accountId);
             $existing = DB::table('bank_statements')->where('treasury_account_id', $accountId)
@@ -126,6 +233,11 @@ final class BankReconciliationService
                 $report = $this->report($existing, $account);
                 abort_if(! $report['statement_integrity_matches'], 409, 'بيانات الكشف المسجل لا تطابق بصمته الأصلية.');
                 return $report;
+            }
+            // The bound posting identity cannot create bank statements by
+            // this legacy service. Route new imports to the independent process.
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('bank_import_independent_process_required');
             }
             if ($from < $account->opening_on) $this->reject('from_date', 'الفترة تسبق افتتاح الحساب.');
             $statements = DB::table('bank_statements')->where('treasury_account_id', $accountId);
@@ -151,8 +263,9 @@ final class BankReconciliationService
                 'entity_type' => 'bank_statement', 'entity_id' => $id, 'actor_user_id' => $actor->id,
                 'after' => $record + ['line_count' => count($lines)],
             ]);
+            if ($gated) FinancialWriteGate::recordBankEvidenceWrite('statement', (int) $id);
             return $this->report(DB::table('bank_statements')->find($id), $account);
-        }, 3);
+        });
     }
 
     /** Rebuild the original canonical payload; offsetting edits cannot hide behind a zero net. */
@@ -225,10 +338,44 @@ final class BankReconciliationService
         app(TreasuryRegisterService::class)->authorize($actor);
         $evidence = trim($evidence);
         if (mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000) $this->reject('evidence', 'يلزم إثبات المطابقة.');
-        return DB::transaction(function () use ($actor, $id, $lineId, $postingId, $evidence): array {
+        $range = DB::table('bank_statements')->where('id', $id)->first(['from_date', 'to_date']);
+        abort_unless($range, 404);
+        if (config('database.financial_bank_import_worker') === true) {
+            $boundary = app(FinancialBankImportBoundary::class);
+            $boundary->connections();
+            $authenticated = request()->user();
+            abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+                && ! $authenticated->isCurrentlyDisabled(), 403);
+            $statement = DB::table('bank_statements')->where('id', $id)->sole();
+            $account = DB::table('treasury_accounts')->where('id', $statement->treasury_account_id)->sole();
+            abort_if((int) $statement->imported_by === (int) $actor->id, 403);
+            abort_unless($this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $id)->get()), 409);
+            $line = DB::table('bank_statement_lines')->where('bank_statement_id', $id)->find($lineId);
+            $posting = DB::table('treasury_postings')->find($postingId);
+            abort_unless($line && $posting, 404);
+            $record = ['bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                'matched_by' => $actor->id, 'evidence' => $evidence];
+            if (! $this->valid($statement, $line, $posting, (object) $record)) {
+                $this->reject('posting_id', 'الحركة لا تطابق الحساب والفترة والمبلغ والاتجاه.');
+            }
+            $existing = DB::table('bank_statement_matches')->where('bank_statement_line_id', $lineId)->first();
+            if ($existing) {
+                foreach ($record as $field => $value) abort_unless((string) $existing->$field === (string) $value, 409);
+            } else {
+                $boundary->match($actor, $id, $lineId, $postingId, $evidence, $range->to_date);
+            }
+            return DB::transaction(fn () => $this->report(
+                DB::table('bank_statements')->where('id', $id)->sole(),
+                DB::table('treasury_accounts')->where('id', $account->id)->sole()));
+        }
+        return $this->evidenceTransaction($actor, $range->from_date, $range->to_date,
+            function (User $actor, bool $gated) use ($id, $lineId, $postingId, $evidence, $range): array {
             $this->lock();
             $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();
             abort_unless($statement, 404);
+            if ($statement->from_date !== $range->from_date || $statement->to_date !== $range->to_date) {
+                throw new \DomainException('bank_evidence_period_range_changed');
+            }
             $account = $this->account((int) $statement->treasury_account_id);
             abort_if((int) $statement->imported_by === (int) $actor->id, 403, 'يلزم مراجع مستقل عن مدخل الكشف.');
             abort_unless($this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $id)->get()),
@@ -250,13 +397,17 @@ final class BankReconciliationService
             }
             abort_if(DB::table('bank_statement_matches')->where('treasury_posting_id', $postingId)->exists(),
                 409, 'قيد الخزينة مطابق مسبقاً.');
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('bank_match_independent_process_required');
+            }
             $matchId = DB::table('bank_statement_matches')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             app(TreasuryRegisterService::class)->requiredAudit('bank_statement.matched', [
                 'entity_type' => 'bank_statement_match', 'entity_id' => $matchId,
                 'actor_user_id' => $actor->id, 'after' => $record,
             ]);
+            if ($gated) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return $this->report($statement, $account);
-        }, 3);
+        });
     }
 
     /** Verify the independent fee document, its original bank line and exact posting/match. */
@@ -303,13 +454,13 @@ final class BankReconciliationService
         $account = DB::table('treasury_accounts')->find($fee->treasury_account_id);
         $match = DB::table('bank_statement_matches')->where('bank_statement_line_id', $fee->bank_statement_line_id)->first();
         return $line && $statement && $account && $match && $account->channel === 'bank'
-            && $line->booked_on >= $account->opening_on && $line->booked_on <= now()->toDateString()
+            && $line->booked_on >= $account->opening_on && $line->booked_on <= now('Asia/Aden')->toDateString()
             && $this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $statement->id)->get())
             && $this->validFeePosting($posting, $statement, $line, $match, $fee);
     }
 
     /** A bank charge is an already executed outflow, never a balancing plug. */
-    public function recordFee(User $actor, int $id, int $lineId, string $reference, string $reason, string $evidence, ?GatedBankFeeWriter $gatedWriter = null): array
+    public function recordFee(User $actor, int $id, int $lineId, string $reference, string $reason, string $evidence, ?GatedBankFeeWriter $gatedWriter = null, ?string $authorizedUuid = null): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
         $reference = mb_strtoupper(trim($reference));
@@ -321,7 +472,45 @@ final class BankReconciliationService
             $this->reject('fee', 'يلزم مرجع فريد وسبب مستقل ودليل على رسوم البنك الفعلية.');
         }
 
+        if (config('database.financial_bank_import_worker') === true) {
+            $boundary = app(FinancialBankImportBoundary::class);
+            $boundary->connections();
+            $authenticated = request()->user();
+            abort_unless($authenticated instanceof User && (int) $authenticated->id === (int) $actor->id
+                && ! $authenticated->isCurrentlyDisabled(), 403);
+            if (! is_string($authorizedUuid) || ! preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $authorizedUuid)) {
+                throw new \DomainException('posting_uuid');
+            }
+            $statement = DB::table('bank_statements')->find($id);
+            $line = DB::table('bank_statement_lines')->where('bank_statement_id', $id)->find($lineId);
+            abort_unless($statement && $line, 404);
+            $account = DB::table('treasury_accounts')->find($statement->treasury_account_id);
+            abort_unless($account && $account->channel === 'bank', 409);
+            abort_if((int) $statement->imported_by === (int) $actor->id, 403);
+            abort_unless($this->intact($statement, DB::table('bank_statement_lines')->where('bank_statement_id', $id)->get()), 409);
+            if ($this->bankMinor($line->amount_minor) >= 0 || $line->booked_on < $account->opening_on) $this->reject('line_id', 'الرسوم تتطلب حركة خصم بنكية فعلية بعد الافتتاح.');
+            $this->date($line->booked_on);
+            $expected = ['treasury_account_id' => (int) $account->id, 'bank_statement_line_id' => $lineId,
+                'amount_minor' => -$this->bankMinor($line->amount_minor), 'charged_on' => $line->booked_on,
+                'reference' => $reference, 'reason' => $reason, 'evidence' => $evidence, 'approved_by' => $actor->id];
+            $existing = DB::table('treasury_bank_fees')->where('bank_statement_line_id', $lineId)->first();
+            $feeId = $existing ? (int) $existing->id : $boundary->fee($actor, $id, $lineId, $reference, $reason, $evidence, $authorizedUuid, $line->booked_on);
+            return DB::transaction(function () use ($feeId, $expected, $authorizedUuid, $statement, $account): array {
+                $fee = DB::table('treasury_bank_fees')->where('id', $feeId)->sole();
+                foreach ($expected as $key => $value) abort_unless((string) $fee->$key === (string) $value, 409);
+                $posting = DB::table('treasury_postings')->where('treasury_bank_fee_id', $feeId)->sole();
+                abort_unless($this->checkFeePosting($posting), 409);
+                $event = DB::table('financial_posting_events')->where('scope_key', 'water')
+                    ->where('source_type', 'treasury_posting')->where('source_id', (string) $posting->id)->where('leg', 'treasury')->sole();
+                abort_unless($event->operation_uuid === $authorizedUuid, 409);
+                return ['fee' => (array) $fee, 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];
+            });
+        }
         return DB::transaction(function () use ($actor, $id, $lineId, $reference, $reason, $evidence, $gatedWriter): array {
+            $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
+            if ($scope && ! ($gatedWriter !== null && $gatedWriter->allowsMutation($id, $lineId, (int) $actor->id))) {
+                throw new \DomainException('gated_bank_fee_writer_required');
+            }
             $this->lock();
             $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();
             abort_unless($statement, 404);
@@ -346,7 +535,8 @@ final class BankReconciliationService
                 ->where('scope_key', 'water')->where('source_type', 'treasury_posting')->where('leg', 'treasury')
                 ->where('source_id', (string) $postingId)->exists();
             if (! ($gatedWriter !== null && $gatedWriter->allowsMutation($id, $lineId, (int) $actor->id))
-                && ($gatedWriter !== null || $registered || config('financial_candidate.bank_fees') === true)) {
+                && ($gatedWriter !== null || $registered || config('financial_candidate.bank_fees') === true
+                    || config('financial_candidate.bank_evidence') === true)) {
                 throw new \DomainException('gated_bank_fee_writer_required');
             }
             if ($existing) {
@@ -373,22 +563,28 @@ final class BankReconciliationService
                 ->whereNotIn('id', DB::table('bank_statement_matches')->select('treasury_posting_id'))->exists(),
                 409, 'توجد حركة خصم غير مطابقة بالمبلغ نفسه؛ يجب مراجعتها قبل تسجيل رسوم جديدة.');
 
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('bank_fee_independent_process_required');
+            }
             $feeId = DB::table('treasury_bank_fees')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
             $postingId = DB::table('treasury_postings')->insertGetId([
                 'treasury_account_id' => $account->id, 'treasury_bank_fee_id' => $feeId,
                 'kind' => 'bank_fee', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
                 'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
             ]);
-            $matchId = DB::table('bank_statement_matches')->insertGetId([
-                'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
-                'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            $matchId = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialBankMatchRoutine::class)->automatic($lineId, $postingId, (int) $actor->id, $evidence)
+                : DB::table('bank_statement_matches')->insertGetId([
+                    'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                    'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
+                ]);
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkFeePosting($posting)) throw new \LogicException('Bank fee posting is inconsistent.');
             app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_fee_recorded', [
                 'entity_type' => 'treasury_bank_fee', 'entity_id' => $feeId, 'actor_user_id' => $actor->id,
                 'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
             ]);
+            if ($gatedWriter !== null) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return ['fee' => (array) DB::table('treasury_bank_fees')->find($feeId), 'posting' => (array) $posting,
                 'reconciliation' => $this->report($statement, $account)];
         }, 3);
@@ -510,7 +706,7 @@ final class BankReconciliationService
             && MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12) > 0 && MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12) === $this->receiptMinor($payment->getRawOriginal('amount'))
             && $this->bankMinor($line->amount_minor) === MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12) && SignedMinor::parse($posting->amount_minor) === MoneyBoundary::readMinor($doc->amount_minor, true, DecimalDomain::D12)
             && $doc->cleared_on === $line->booked_on && $posting->effective_on === $line->booked_on
-            && $line->booked_on >= $account->opening_on && $line->booked_on <= today()->toDateString()
+            && $line->booked_on >= $account->opening_on && $line->booked_on <= today('Asia/Aden')->toDateString()
             && (int) $doc->approved_by !== (int) $statement->imported_by
             && (int) $doc->approved_by !== (int) $payment->user_id
             && (int) $posting->posted_by === (int) $doc->approved_by && (int) $match->matched_by === (int) $doc->approved_by
@@ -537,7 +733,8 @@ final class BankReconciliationService
         }
         $registered = is_string($uuid) && DB::table('financial_posting_operations')
             ->where('scope_key', 'water')->where('operation_uuid', $uuid)->exists();
-        if ($writer !== null || $registered || config('financial_candidate.noncash_settlements') === true) {
+        if ($writer !== null || $registered || config('financial_candidate.noncash_settlements') === true
+            || config('financial_candidate.bank_evidence') === true) {
             throw new \DomainException('gated_bank_collection_writer_required');
         }
     }
@@ -552,6 +749,9 @@ final class BankReconciliationService
         }
         $candidate = Payment::findOrFail($paymentId);
         return DB::transaction(function () use ($actor, $id, $lineId, $paymentId, $reference, $evidence, $candidate, $gatedWriter): array {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_bank_collection_writer_required');
+            }
             // Issuance -> subscriber -> payment -> statement/account. The shared
             // fence serializes these writers before any business-resource lock.
             $this->lock();
@@ -588,6 +788,12 @@ final class BankReconciliationService
                 }
                 $posting = DB::table('treasury_postings')->where('treasury_bank_collection_id', $existing->id)->first();
                 abort_unless($posting && $this->checkCollectionPosting($posting), 409, 'إثبات التحصيل السابق غير متطابق.');
+                if ($gatedWriter !== null && FinancialWriteGate::hasBoundWriter()
+                    && $gatedWriter->treasuryAuthorization() !== null) {
+                    $match = DB::table('bank_statement_matches')->where('bank_statement_line_id', $lineId)
+                        ->where('treasury_posting_id', $posting->id)->lockForUpdate()->sole();
+                    FinancialWriteGate::recordBankEvidenceWrite('match', (int) $match->id);
+                }
                 return ['collection' => (array) $existing, 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];
             }
             abort_if(DB::table('treasury_bank_collections')->where('bank_statement_line_id', $lineId)->exists()
@@ -604,25 +810,90 @@ final class BankReconciliationService
                 ->where('amount_minor', $line->amount_minor)
                 ->whereNotIn('id', DB::table('bank_statement_matches')->select('treasury_posting_id'))->exists(),
                 409, 'يوجد إيداع غير مطابق بالقيمة نفسها؛ يلزم مراجعة احتمال الازدواجية.');
-            $collectionId = DB::table('treasury_bank_collections')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
-            $postingId = DB::table('treasury_postings')->insertGetId([
-                'treasury_account_id' => $account->id, 'treasury_bank_collection_id' => $collectionId,
-                'kind' => 'bank_collection', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
-                'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
-            $matchId = DB::table('bank_statement_matches')->insertGetId([
-                'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
-                'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                throw new \DomainException('atomic_bank_collection_missing');
+            } else {
+                $collectionId = DB::table('treasury_bank_collections')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+                $postingId = DB::table('treasury_postings')->insertGetId([
+                    'treasury_account_id' => $account->id, 'treasury_bank_collection_id' => $collectionId,
+                    'kind' => 'bank_collection', 'amount_minor' => $this->bankMinor($line->amount_minor), 'effective_on' => $line->booked_on,
+                    'evidence_reference' => $reference, 'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+                $matchId = DB::table('bank_statement_matches')->insertGetId([
+                        'bank_statement_line_id' => $lineId, 'treasury_posting_id' => $postingId,
+                        'matched_by' => $actor->id, 'evidence' => $evidence, 'created_at' => now(), 'updated_at' => now(),
+                    ]);
+            }
             $posting = DB::table('treasury_postings')->find($postingId);
             if (! $this->checkCollectionPosting($posting)) throw new \LogicException('Bank collection proof inconsistent.');
-            app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_collection_confirmed', [
-                'entity_type' => 'treasury_bank_collection', 'entity_id' => $collectionId, 'actor_user_id' => $actor->id,
-                'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
-            ]);
+            if (! FinancialCollectionEvidenceRoutine::enabled()) {
+                app(TreasuryRegisterService::class)->requiredAudit('treasury.bank_collection_confirmed', [
+                    'entity_type' => 'treasury_bank_collection', 'entity_id' => $collectionId, 'actor_user_id' => $actor->id,
+                    'after' => $record + ['posting_id' => $postingId, 'match_id' => $matchId, 'subscriber_posting_created' => false],
+                ]);
+            }
+            if ($gatedWriter !== null) FinancialWriteGate::recordBankEvidenceWrite('match', (int) $matchId);
             return ['collection' => (array) DB::table('treasury_bank_collections')->find($collectionId),
                 'posting' => (array) $posting, 'reconciliation' => $this->report($statement, $account)];
         }, 3);
+    }
+
+    /** Reconstruct newly tracked evidence before the outer gate commits. */
+    public function verifyNewEvidence(string $kind, int $id, array $context, int $priorLineId): int
+    {
+        $fail = static fn () => throw new \DomainException('financial_gate_bank_evidence_mismatch');
+        if (FinancialWriteGate::currentContext() !== $context) $fail();
+        if ($kind === 'statement') {
+            $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();
+            if (! $statement || $statement->to_date !== $context['effective_on']) $fail();
+            $lines = DB::table('bank_statement_lines')->where('bank_statement_id', $id)->lockForUpdate()->get();
+            if (! $this->intact($statement, $lines)
+                || $this->sumRows($lines, true, $this->bankMinor($statement->opening_minor)) !== $this->bankMinor($statement->closing_minor)
+                || $lines->contains(fn ($line) => (int) $line->id <= $priorLineId)) $fail();
+            $event = 'bank_statement.imported';
+            $type = 'bank_statement';
+            $actor = (int) $statement->imported_by;
+            $expected = ['content_hash' => $statement->content_hash, 'line_count' => $lines->count(),
+                'treasury_account_id' => (int) $statement->treasury_account_id,
+                'imported_by' => $actor, 'reference' => $statement->reference,
+                'from_date' => $statement->from_date, 'to_date' => $statement->to_date,
+                'opening_minor' => $this->bankMinor($statement->opening_minor),
+                'closing_minor' => $this->bankMinor($statement->closing_minor), 'evidence' => $statement->evidence];
+            $auditId = $id;
+            $count = $lines->count();
+        } else {
+            $match = DB::table('bank_statement_matches')->where('id', $id)->lockForUpdate()->first();
+            $line = $match ? DB::table('bank_statement_lines')->where('id', $match->bank_statement_line_id)->lockForUpdate()->first() : null;
+            $posting = $match ? DB::table('treasury_postings')->where('id', $match->treasury_posting_id)->lockForUpdate()->first() : null;
+            $statement = $line ? DB::table('bank_statements')->where('id', $line->bank_statement_id)->lockForUpdate()->first() : null;
+            if (! $match || ! $line || ! $posting || ! $statement
+                || ! $this->valid($statement, $line, $posting, $match)) $fail();
+            $actor = (int) $match->matched_by;
+            $expected = ['bank_statement_line_id' => (int) $line->id, 'evidence' => $match->evidence];
+            if (in_array($posting->kind, ['bank_fee', 'bank_collection'], true)) {
+                if ($posting->effective_on !== $context['effective_on']) $fail();
+                $type = $posting->kind === 'bank_fee' ? 'treasury_bank_fee' : 'treasury_bank_collection';
+                $event = $posting->kind === 'bank_fee' ? 'treasury.bank_fee_recorded' : 'treasury.bank_collection_confirmed';
+                $auditId = $posting->{$type.'_id'};
+                $expected += ['match_id' => $id, 'posting_id' => (int) $posting->id, 'approved_by' => $actor];
+            } else {
+                if ($statement->to_date !== $context['effective_on']) $fail();
+                $type = 'bank_statement_match';
+                $event = 'bank_statement.matched';
+                $auditId = $id;
+                $expected += ['treasury_posting_id' => (int) $posting->id, 'matched_by' => $actor];
+            }
+            $count = 0;
+        }
+        $audits = \App\Models\AuditEvent::query()->where('event', $event)->where('entity_type', $type)
+            ->where('entity_id', (string) $auditId)->lockForUpdate()->get();
+        if ($audits->count() !== 1 || (int) $audits->first()->actor_user_id !== $actor) $fail();
+        $data = $audits->first()->after;
+        if (! is_array($data)) $fail();
+        foreach ($expected as $key => $value) {
+            if (! array_key_exists($key, $data) || $data[$key] !== $value) $fail();
+        }
+        return $count;
     }
 
     private function report(object $statement, object $account): array
@@ -682,6 +953,19 @@ final class BankReconciliationService
     public function inspect(User $actor, int $id): array
     {
         app(TreasuryRegisterService::class)->authorize($actor);
+        if (config('database.financial_admin_bridge_worker')===true) {
+            app(FinancialAdminBridgeBoundaryService::class)->verify();
+            // The reader never takes a write lock or switches identity.
+            // This report is a consistent, provisional read-only snapshot.
+            DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+            return DB::transaction(function () use ($id):array {
+                $statement=DB::table('bank_statements')->find($id);
+                abort_unless($statement,404);
+                $account=DB::table('treasury_accounts')->find($statement->treasury_account_id);
+                abort_unless($account && $account->channel==='bank',409);
+                return $this->report($statement,$account);
+            });
+        }
         return DB::transaction(function () use ($id): array {
             $this->lock();
             $statement = DB::table('bank_statements')->where('id', $id)->lockForUpdate()->first();

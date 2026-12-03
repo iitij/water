@@ -70,9 +70,21 @@ class SubscriberController extends ApiController
             'status' => ['sometimes', 'in:active,inactive,suspended'],
             'subscription_start_date' => ['nullable', 'date'],
             'address' => ['nullable', 'string'],
+            'subscriber_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
+            'sync_uuid'=>['sometimes','required','uuid'],
         ]);
+        $permit=$data['subscriber_permit']??null;
+        unset($data['subscriber_permit']);
         $data['status'] ??= 'active';
-        $subscriber = Subscriber::create($data)->load('square');
+        $bound = config('database.financial_runtime_identity');
+        try {
+            $subscriber = ($bound !== null && $bound !== '') || config('database.financial_http_write_worker') === true
+                ? app(\App\Services\FinancialSubscriberBirthRoutine::class)->create($data, $request->user(),$permit)
+                : Subscriber::create(\Illuminate\Support\Arr::except($data,['sync_uuid']));
+        } catch (\DomainException $error) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+        }
+        $subscriber->load('square');
 
         return response()->json(['message' => 'تم إضافة المشترك بنجاح.', 'subscriber' => $subscriber], 201);
     }
@@ -287,6 +299,7 @@ class SubscriberController extends ApiController
             'sync_uuid' => ['nullable', 'uuid'],
             'cash_session_id' => ['nullable', 'integer', 'min:1'],
             'deferred_sync' => ['sometimes', 'boolean'],
+            'cash_permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
         if (! empty($data['invoice_id']) && ! Invoice::where('id', $data['invoice_id'])->where('subscriber_id', $subscriber->id)->exists()) {
             return response()->json(['message' => 'الفاتورة المحددة لا تتبع هذا المشترك.'], 422);

@@ -26,6 +26,7 @@ final class LateReceiptReviewController extends ApiController
             'reference_number' => ['nullable', 'string', 'max:255'],
             'reason' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string', 'max:2000'],
+            'evidence_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return response()->json(['review' => $service->submit($request->user(), $data)]);
     }
@@ -46,6 +47,10 @@ final class LateReceiptReviewController extends ApiController
             'evidence_reference' => ['required', 'string', 'max:150'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'amount' => ['prohibited'],
+            'authorization' => ['sometimes', 'required', 'array:permit,issuer,signature'],
+            'authorization.permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
+            'authorization.issuer' => ['required_with:authorization', 'string', 'regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+            'authorization.signature' => ['required_with:authorization', 'string', 'size:88'],
         ]);
         return response()->json($service->clearCash($request->user(), $id, $data));
     }
@@ -59,6 +64,10 @@ final class LateReceiptReviewController extends ApiController
             'evidence_reference' => ['required', 'string', 'max:150'],
             'bank_clearance_reference' => ['required', 'string', 'max:150'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
+            'authorization' => ['sometimes', 'required', 'array:permit,issuer,signature'],
+            'authorization.permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
+            'authorization.issuer' => ['required_with:authorization', 'string', 'regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+            'authorization.signature' => ['required_with:authorization', 'string', 'size:88'],
         ]);
         return response()->json($service->clearBank($request->user(), $id, $data));
     }
@@ -68,9 +77,14 @@ final class LateReceiptReviewController extends ApiController
         abort_unless($service->canDecide($request->user()), 403);
         $data = $request->validate([
             'approve' => ['required', 'boolean'],
+            'evidence_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'evidence_reference' => ['required_if:approve,true', 'nullable', 'string', 'min:3', 'max:150'],
             'settlement_method' => ['required_if:approve,true', 'nullable', 'in:separate_handover,verified_non_cash,already_counted'],
+            'authorization' => ['sometimes', 'required', 'array:permit,issuer,signature'],
+            'authorization.permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
+            'authorization.issuer' => ['required_with:authorization', 'string', 'regex:/\A[a-z0-9][a-z0-9_-]{2,63}\z/'],
+            'authorization.signature' => ['required_with:authorization', 'string', 'size:88'],
         ]);
         return response()->json(app(ProspectiveSettlementEntry::class)->decide($request->user(), $id, $data));
     }

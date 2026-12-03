@@ -16,7 +16,6 @@ import '../../data/models/invoice_query.dart';
 import '../../domain/repositories/invoices_repository.dart';
 import '../cubit/invoices_cubit.dart';
 import '../cubit/invoices_state.dart';
-import '../sheets/generate_invoice_sheets.dart';
 import '../widgets/invoice_actions.dart';
 import '../widgets/invoice_card.dart';
 import '../widgets/invoice_filters_sheet.dart';
@@ -155,7 +154,6 @@ class _InvoicesListScreenState extends State<InvoicesListScreen> {
           ),
         ],
       ),
-      floatingActionButton: const _GenerateInvoiceFab(),
       body: BlocBuilder<InvoicesCubit, InvoicesState>(
         builder: (context, state) {
           final cubit = context.read<InvoicesCubit>();
@@ -327,7 +325,7 @@ class _InvoicesListScreenState extends State<InvoicesListScreen> {
     if (state.isEmpty) {
       return const EmptyStateWidget(
         title: 'لا توجد فواتير مطابقة',
-        message: 'جرّب تعديل الفلاتر أو أصدر فاتورة جديدة من الزر الأسفل.',
+        message: 'ستظهر الفاتورة تلقائياً هنا بعد اعتماد قراءة المشترك.',
         icon: Icons.receipt_long_outlined,
       );
     }
@@ -442,7 +440,7 @@ class _InvoicesListScreenState extends State<InvoicesListScreen> {
   };
 }
 
-/// شريط الإجراءات الجماعية: `bulk-recalculate` + `bulk-restore` + `bulk-delete` + `bulk-force-delete`.
+/// شريط الإجراءات الجماعية المسموح بها للمستندات المؤرشفة.
 class _BulkActionsBar extends StatelessWidget {
   const _BulkActionsBar({required this.cubit, required this.state});
 
@@ -497,19 +495,6 @@ class _BulkActionsBar extends StatelessWidget {
               else ...<Widget>[
                 if (onlyDrafts)
                   TextButton.icon(
-                    onPressed: () => _bulkRecalculate(context),
-                    icon: const Icon(
-                      Icons.refresh,
-                      size: 18,
-                      color: Colors.white,
-                    ),
-                    label: const Text(
-                      'إعادة احتساب',
-                      style: TextStyle(color: Colors.white),
-                    ),
-                  ),
-                if (onlyDrafts)
-                  TextButton.icon(
                     onPressed: () => _bulkDelete(context),
                     icon: const Icon(Icons.delete_outline, size: 18, color: AppColors.onPanelSoft),
                     label: const Text('حذف المسودات', style: TextStyle(color: AppColors.onPanelSoft)),
@@ -519,31 +504,6 @@ class _BulkActionsBar extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-
-  Future<void> _bulkRecalculate(BuildContext context) async {
-    final ok = await ConfirmDialog.show(
-      context,
-      title: 'إعادة احتساب جماعية',
-      message:
-          'سيُعاد احتساب ${state.selectedIds.length} مسودة دون ترحيل أي حركة مالية.',
-      confirmLabel: 'إعادة الاحتساب',
-    );
-    if (!ok) return;
-    final result = await cubit.bulkRecalculate();
-    if (!context.mounted) return;
-    if (result == null) {
-      AppFeedback.error(
-        context,
-        state.errorMessage ?? 'تعذّرت إعادة الاحتساب.',
-      );
-      return;
-    }
-    AppFeedback.success(
-      context,
-      'أُعيد احتساب ${result.processed} فاتورة'
-      '${result.failed > 0 ? ' — تعذّر ${result.failed}' : ''}',
     );
   }
 
@@ -685,22 +645,6 @@ class _MasterDetailListState extends State<_MasterDetailList> {
           ],
         );
       },
-    );
-  }
-}
-
-/// زر الإصدار الثلاثي + الإنشاء اليدوي (مطابق لـ Header Actions في `InvoiceResource`).
-class _GenerateInvoiceFab extends StatelessWidget {
-  const _GenerateInvoiceFab();
-
-  @override
-  Widget build(BuildContext context) {
-    return FloatingActionButton.extended(
-      onPressed: () => showGenerateInvoicePicker(context),
-      backgroundColor: AppColors.primary,
-      foregroundColor: Colors.white,
-      icon: const Icon(Icons.add),
-      label: const Text('إصدار فاتورة'),
     );
   }
 }

@@ -21,8 +21,11 @@ void main() {
     final router = AppRouter(session: session).router;
     addTearDown(router.dispose);
     for (final entry in WorkspaceCatalog.entries) {
-      expect(router.configuration.findMatch(Uri.parse(entry.route)).isError,
-        isFalse, reason: 'Missing route for ${entry.title}: ${entry.route}');
+      expect(
+        router.configuration.findMatch(Uri.parse(entry.route)).isError,
+        isFalse,
+        reason: 'Missing route for ${entry.title}: ${entry.route}',
+      );
     }
     expect(router.configuration.findMatch(Uri.parse('/users')).isError, isTrue);
     expect(router.configuration.findMatch(Uri.parse('/roles')).isError, isTrue);
@@ -38,10 +41,14 @@ void main() {
     expect(router.configuration.findMatch(Uri.parse('/roles')).isError, isTrue);
   });
 
-  testWidgets('settings route passes the section query to its screen builder', (tester) async {
+  testWidgets('settings route passes the section query to its screen builder', (
+    tester,
+  ) async {
     final router = GoRouter(
       initialLocation: '/settings?section=reading',
-      routes: SettingsRoutes.routes(sectionBuilder: (section) => Scaffold(body: Text('section:$section'))),
+      routes: SettingsRoutes.routes(
+        sectionBuilder: (section) => Scaffold(body: Text('section:$section')),
+      ),
     );
     addTearDown(router.dispose);
     await tester.pumpWidget(MaterialApp.router(routerConfig: router));
@@ -52,29 +59,33 @@ void main() {
     expect(find.text('section:invoice'), findsOneWidget);
   });
 
-  for (final choice in {
-    'فاتورة عداد': FinanceRouteNames.invoiceGenerateMeter,
-    'فاتورة يدوية': FinanceRouteNames.invoiceCreate,
-  }.entries) {
-    testWidgets('invoice choice ${choice.key} opens its existing engine', (tester) async {
+  testWidgets(
+    'invoice issue screen shows automatic-only notice without manual choices',
+    (tester) async {
       final router = GoRouter(
         initialLocation: FinanceRouteNames.invoiceIssue,
         routes: [
-          GoRoute(path: FinanceRouteNames.invoiceIssue, builder: (_, __) => const InvoiceIssueScreen()),
-          GoRoute(path: choice.value, builder: (_, __) => Scaffold(body: Text('opened:${choice.value}'))),
+          GoRoute(
+            path: FinanceRouteNames.invoiceIssue,
+            builder: (_, __) => const InvoiceIssueScreen(),
+          ),
         ],
       );
       addTearDown(router.dispose);
       await tester.pumpWidget(MaterialApp.router(routerConfig: router));
       await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text(choice.key));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text(choice.key));
-      await tester.pumpAndSettle();
-      expect(find.text('opened:${choice.value}'), findsOneWidget);
-      router.pop();
-      await tester.pumpAndSettle();
-      expect(find.text('اختر نوع الفاتورة'), findsOneWidget);
-    });
-  }
+      expect(find.text('إصدار الفواتير'), findsOneWidget);
+      expect(find.text('الإصدار اليدوي غير متاح'), findsOneWidget);
+      expect(
+        find.text(
+          'تُصدر فاتورة الاستهلاك تلقائياً من القراءة بعد اعتمادها. '
+          'لا تنشئ فاتورة أو تعدّلها من هذه الشاشة.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('اختر نوع الفاتورة'), findsNothing);
+      expect(find.text('فاتورة عداد'), findsNothing);
+      expect(find.text('فاتورة يدوية'), findsNothing);
+    },
+  );
 }

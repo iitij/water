@@ -15,6 +15,7 @@ abstract interface class InvoicesRepository {
   Future<InvoiceModel> byId(int id);
 
   Future<InvoiceModel> createManual(Map<String, dynamic> payload);
+
   Future<InvoiceModel> update(int id, Map<String, dynamic> payload);
 
   Future<InvoiceModel> generateMeter(GenerateMeterInvoiceRequest request);
@@ -27,6 +28,7 @@ abstract interface class InvoicesRepository {
   Future<BulkActionResult> bulkForceDelete(List<int> ids);
 
   Future<InvoiceModel> recalculate(int id);
+
   Future<BulkActionResult> bulkRecalculate(List<int> ids);
 
   /// مسارات الملفات (PDF/واتساب) تُمرَّر كما هي إلى خدمات النواة.

@@ -120,6 +120,12 @@ class TransactionService
     ): Transaction {
         $amount = FinancialAmount::validated($amount, 'transaction')->decimal();
         return \Illuminate\Support\Facades\DB::transaction(function () use ($subscriber, $type, $amount, $description, $reference, $meter, $invoiceWriter, $receiptService, $reversalWriter, $correctionWriter, $heldCreditWriter) {
+            $scope = \Illuminate\Support\Facades\DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
+            if ($scope !== null && ! ($reference instanceof Invoice || $reference instanceof Payment
+                || $reference instanceof PaymentAccountTransfer || $reference instanceof PaymentRefund
+                || $reference instanceof TreasuryHeldCashCredit)) {
+                throw new \DomainException('unsupported_financial_ledger_document');
+            }
             if ($reference instanceof Invoice || in_array($type, ['invoice', 'invoice_reversal', 'payment', 'payment_reversal', 'payment_refund', 'payment_transfer_in', 'held_cash_credit'], true)) {
                 if (! \Illuminate\Support\Facades\DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                     throw new \LogicException('Financial issuance lock is missing.');
@@ -188,7 +194,11 @@ class TransactionService
             if ($reference instanceof Invoice || $reference instanceof Payment) {
                 $transaction->forceFill(['retired_meter_id' => $reference->retired_meter_id, 'retired_meter_code' => $reference->retired_meter_code]);
             }
-            if (! $transaction->save(['financial_invoice_writer' => $invoiceWriter, 'financial_receipt_service' => $receiptService, 'financial_receipt_reversal_writer' => $reversalWriter, 'financial_correction_writer' => $correctionWriter, 'financial_held_credit_writer' => $heldCreditWriter]) || ! $transaction->exists || $transaction->getKey() === null) {
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                // Bound monetary operations create their ledger entries inside the atomic
+                // SQL parent. A missing entry must fail rather than invoke a separate writer.
+                throw new \DomainException('financial_atomic_source_ledger_required');
+            } elseif (! $transaction->save(['financial_invoice_writer' => $invoiceWriter, 'financial_receipt_service' => $receiptService, 'financial_receipt_reversal_writer' => $reversalWriter, 'financial_correction_writer' => $correctionWriter, 'financial_held_credit_writer' => $heldCreditWriter]) || ! $transaction->exists || $transaction->getKey() === null) {
                 throw new \RuntimeException('Ledger posting was not persisted.');
             }
 
@@ -213,6 +223,7 @@ class TransactionService
             throw new \InvalidArgumentException('Unsupported reversal type.');
         }
         return \Illuminate\Support\Facades\DB::transaction(function () use ($subscriber, $reference, $originalType, $invoiceWriter, $reversalWriter) {
+            \Illuminate\Support\Facades\DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first();
             if ($reference instanceof Invoice || $reference instanceof Payment) {
                 if (! \Illuminate\Support\Facades\DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                     throw new \LogicException('Financial issuance lock is missing.');
@@ -270,11 +281,16 @@ class TransactionService
      */
     public function updateSubscriberBalance(Subscriber $subscriber): void
     {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $totalBalance = FinancialAmount::storageDecimal(
             $this->ledgerMinor(Transaction::where('subscriber_id', $subscriber->id)->whereNull('meter_id')),
             'subscriber_balance'
         );
         
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            app(FinancialSubscriberBalanceRoutine::class)->refresh($subscriber, $totalBalance);
+            return;
+        }
         if (! $subscriber->updateQuietly(['balance' => $totalBalance])) {
             throw new \RuntimeException('Subscriber balance cache was not persisted.');
         }
@@ -285,12 +301,17 @@ class TransactionService
      */
     public function updateMeterBalance(\App\Models\Meter $meter): void
     {
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $totalBalance = FinancialAmount::storageDecimal(
             $this->ledgerMinor(Transaction::where('meter_id', $meter->id)),
             'meter_balance',
             FinancialAmount::METER_BALANCE_MAX
         );
         
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            app(FinancialMeterBalanceRoutine::class)->refresh($meter, $totalBalance);
+            return;
+        }
         if (! $meter->updateQuietly(['balance' => $totalBalance])) {
             throw new \RuntimeException('Meter balance cache was not persisted.');
         }

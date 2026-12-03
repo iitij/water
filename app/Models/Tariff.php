@@ -40,7 +40,12 @@ class Tariff extends Model
         if ($connection->transactionLevel() === 0) {
             throw new \LogicException('Tariff catalog lock requires a transaction.');
         }
-        $connection->table('tariff_catalog_locks')->where('id', 1)->update(['marker' => 0]);
+        // SQLite needs a write reservation; MySQL/InnoDB obtains the same
+        // exclusive row lock with FOR UPDATE, without granting catalog DML
+        // to a process that only quotes invoices.
+        if ($connection->getDriverName() === 'sqlite') {
+            $connection->table('tariff_catalog_locks')->where('id', 1)->update(['marker' => 0]);
+        }
         if (! $connection->table('tariff_catalog_locks')->where('id', 1)->lockForUpdate()->first()) {
             throw new \LogicException('Tariff catalog lock row is missing.');
         }

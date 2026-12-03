@@ -23,58 +23,54 @@ void main() {
   setUp(() async => GetIt.I.reset());
   tearDown(() async => GetIt.I.reset());
   for (final dark in [false, true]) {
-    testWidgets('meter invoice sheet opens, toggles reading inclusion and closes (dark: $dark)', (
-      tester,
-    ) async {
-      final invRepo = MockInvoicesRepository();
-      final invSrc = MockInvoicesRemoteDataSource();
-      final refs = MockReferencesRemoteDataSource();
-      final tariffs = MockTariffsRepository();
+    testWidgets(
+      'meter invoice sheet renders automatic-only notice without side effects and dismisses (dark: $dark)',
+      (tester) async {
+        final invRepo = MockInvoicesRepository();
+        final invSrc = MockInvoicesRemoteDataSource();
+        final refs = MockReferencesRemoteDataSource();
+        final tariffs = MockTariffsRepository();
 
-      when(() => refs.squares()).thenAnswer((_) async => []);
-      when(
-        () => refs.subscribers(
-          status: any(named: 'status'),
-          limit: any(named: 'limit'),
-        ),
-      ).thenAnswer((_) async => []);
-      when(() => tariffs.activePrice()).thenThrow(StateError('No currently approved tariff'));
+        GetIt.I.registerSingleton<InvoicesRepository>(invRepo);
+        GetIt.I.registerSingleton<InvoicesRemoteDataSource>(invSrc);
+        GetIt.I.registerSingleton<ReferencesRemoteDataSource>(refs);
+        GetIt.I.registerSingleton<TariffsRepository>(tariffs);
 
-      GetIt.I.registerSingleton<InvoicesRepository>(invRepo);
-      GetIt.I.registerSingleton<InvoicesRemoteDataSource>(invSrc);
-      GetIt.I.registerSingleton<ReferencesRemoteDataSource>(refs);
-      GetIt.I.registerSingleton<TariffsRepository>(tariffs);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: dark ? AppTheme.dark : AppTheme.light,
-          home: Builder(
-            builder: (context) => ElevatedButton(
-              onPressed: () => GenerateMeterInvoiceSheet.show(context),
-              child: const Text('Open'),
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: dark ? AppTheme.dark : AppTheme.light,
+            home: Builder(
+              builder: (context) => ElevatedButton(
+                onPressed: () => GenerateMeterInvoiceSheet.show(context),
+                child: const Text('Open'),
+              ),
             ),
           ),
-        ),
-      );
+        );
 
-      await tester.tap(find.text('Open'));
-      await tester.pump();
-      await tester.pump(const Duration(seconds: 1));
-      expect(tester.takeException(), isNull);
-      verifyNever(() => tariffs.activePrice());
-      expect(find.byType(SwitchListTile), findsOneWidget);
-      await tester.tap(find.byType(SwitchListTile).first);
-      await tester.pump();
-      expect(
-        tester.widget<SwitchListTile>(find.byType(SwitchListTile).first).value,
-        isFalse,
-      );
-      expect(tester.takeException(), isNull);
-      await tester.tap(find.byTooltip('إغلاق'));
-      await tester.pumpAndSettle();
-      expect(find.byType(GenerateMeterInvoiceSheet), findsNothing);
-      expect(find.byType(SwitchListTile), findsNothing);
-      expect(tester.takeException(), isNull);
-    });
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('الإصدار اليدوي غير متاح'), findsOneWidget);
+        expect(
+          find.text(
+            'تُصدر الفاتورة تلقائياً من القراءة بعد اعتمادها. '
+            'لا يمكن بدء إصدار يدوي من هذه الشاشة.',
+          ),
+          findsOneWidget,
+        );
+        expect(find.byType(SwitchListTile), findsNothing);
+        verifyNever(() => tariffs.activePrice());
+        verifyZeroInteractions(invRepo);
+        verifyZeroInteractions(invSrc);
+        verifyZeroInteractions(refs);
+
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+        expect(find.text('الإصدار اليدوي غير متاح'), findsNothing);
+        expect(find.byType(SwitchListTile), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
   }
 }

@@ -51,6 +51,10 @@ class VoidRequestResource extends Resource
 
     public static function canViewAny(): bool
     {
+        if (config('database.financial_admin_bridge_worker') === true) {
+            return false;
+        }
+
         $user = Auth::user();
 
         return $user !== null && (

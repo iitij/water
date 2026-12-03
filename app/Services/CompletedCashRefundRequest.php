@@ -26,12 +26,20 @@ final class CompletedCashRefundRequest
     public const SOURCE_ATTESTED = 'financial.completed_cash_refund_source_attested';
     public const RESOLUTION_APPROVED = 'financial.completed_cash_refund_resolution_approved';
 
+    private function recordDocument(string $event, array $context): AuditEvent
+    {
+        $row = app(AuditLogger::class)->recordRequired($event, $context);
+        FinancialWriteGate::recordRefundDocument($row);
+        return $row;
+    }
+
     /** Unsigned historical algorithms remain exercisable only in isolated synthetic QA.
      * Neither deployment configuration nor a caller may enable them in staging.
      */
     public static function requireSignedNewSettlement(): void
     {
         if (app()->environment('testing')
+            && ! FinancialCashControlRoutine::enabled()
             && config('financial_candidate.qa_legacy_unsigned_refund_fixture') === true
             && ((DB::getDriverName() === 'sqlite' && DB::getDatabaseName() === ':memory:')
                 || (DB::getDriverName() === 'mysql' && DB::getDatabaseName() === 'water_test'))) {
@@ -68,14 +76,70 @@ final class CompletedCashRefundRequest
             'operation_uuid' => $uuid, 'requested_by' => $actorId];
     }
 
-    public function submit(User $actor, array $intent, DateTimeImmutable $now): array
+    public function submit(User $actor,array $intent,DateTimeImmutable $now,?string $permit=null): array
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !$this->find($intent['operation_uuid'],false)) {
+            $permit=$client->financialOperation($actor,'refund_doc_request',[
+                'uuid'=>$intent['operation_uuid'],'payment_id'=>(int)$intent['payment_id'],'account_id'=>(int)$intent['account_id'],
+                'amount'=>$intent['amount'],'reference'=>$intent['reference'],'day'=>$intent['date'],
+                'reason'=>$intent['reason'],'evidence'=>$intent['evidence']]);
+        }
+        return $this->submitProcess($actor,$intent,$now,$permit,null);
+    }
+
+    public function prepareSubmission(User $actor,array $intent,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->submitProcess($actor,$intent,$now,null,$connection)['permit'];
+    }
+
+    private function permitGate(string $date,DateTimeImmutable $now,?int $verifier,callable $work): array
+    {
+        if ($verifier!==null && DB::transactionLevel()===1) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            $context=FinancialWriteGate::currentContext();
+            if ($context['scope']!=='water' || $context['effective_on']!==$date) throw new DomainException('settlement_permit_context');
+            return $work($context);
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$work);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $a,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        $now=now()->toDateTimeImmutable();
+        if ($operation==='refund_source_attestation') return $this->sourcePermit($actor,$a['uuid'],$a['proposal_id'],$a['document_id'],
+            $a['issuer'],$a['source_reference'],$a['signature'],$a['substantive_review'],$now,$connection);
+        if ($operation==='refund_batch_approval') return $this->mixedPermit($actor,$a['account_id'],$a['proposal_ids'],$a['attestation_ids'],
+            $a['confirmation'],$now,$connection);
+        $result=match($operation) {
+            'refund_doc_revise_group'=>$this->renewGroupProcess($actor,$a['account_id'],$a['predecessors'],$a['count_id'],$a['evidence'],$now,null,$connection),
+            'refund_doc_record_doc'=>$this->recordDocumentProcess($actor,$a['uuid'],$a['proposal_id'],$a['reference'],$a['bytes'],$now,null,$connection),
+            'refund_doc_review_doc'=>$this->reviewDocumentProcess($actor,$a['uuid'],$a['proposal_id'],$a['document_id'],$a['reference'],
+                $a['bytes'],$a['confirmation'],$now,null,$connection),
+            'refund_doc_request'=>$this->submitProcess($actor,[
+                'payment_id'=>$a['payment_id'],'account_id'=>$a['account_id'],'amount'=>$a['amount'],
+                'reference'=>$a['reference'],'date'=>$a['day'],'reason'=>$a['reason'],'evidence'=>$a['evidence'],
+                'operation_uuid'=>$a['uuid']],$now,null,$connection),
+            'refund_doc_close_request'=>$this->closeProcess($actor,$a['uuid'],$a['decision'],$a['reason'],$now,null,$connection),
+            'refund_doc_propose','refund_doc_revise'=>$this->proposalProcess($actor,$a['uuid'],$a['count_id'],
+                $a['classification'],$a['evidence'],$now,$a['supersedes_id']??null,null,$connection),
+            default=>throw new DomainException('refund_document_permit_operation'),
+        };
+        return $result['permit']??throw new DomainException('refund_document_permit_source_exists');
+    }
+
+    private function submitProcess(User $actor,array $intent,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         if (config('financial_candidate.completed_cash_refund') !== true) throw new DomainException('completed_cash_refund_disabled');
         $intent = self::intent($intent['payment_id'], $intent['account_id'], $intent['amount'], $intent['reference'],
             $intent['date'], $intent['reason'], $intent['evidence'], $intent['operation_uuid'], (int) $actor->id);
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $intent['date'], $now, function () use ($actor, $intent): array {
+        return $this->permitGate($intent['date'],$now,$verifier, function () use ($actor, $intent,$permit,$verifier): array {
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new DomainException('gated_refund_issuance_lock');
             }
@@ -92,6 +156,7 @@ final class CompletedCashRefundRequest
             }
             $existing = $this->find($intent['operation_uuid'], true);
             if ($existing !== null) {
+                if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                 $this->assertIntent($existing, $intent);
                 return ['operation_uuid' => $intent['operation_uuid'], 'created' => false]
                     + $this->status($existing);
@@ -101,9 +166,21 @@ final class CompletedCashRefundRequest
                 || DB::table('financial_posting_operations')->where('operation_uuid', $intent['operation_uuid'])->exists()) {
                 throw new DomainException('completed_cash_refund_request_conflict');
             }
-            app(AuditLogger::class)->recordRequired(self::EVENT, [
-                'entity_type' => 'completed_cash_refund_request', 'entity_id' => $intent['operation_uuid'],
-                'actor_user_id' => $actor->id, 'after' => $intent, 'source' => 'internal']);
+            $authority=null;
+            if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                $authority=FinancialReceiptCorrectionRoutine::documentAuthority('request',(int)$actor->id,$intent['payment_id'],
+                    $intent['reason'],$intent,$permit,$verifier);
+                if ($verifier!==null) return ['permit'=>$authority];
+            }
+            if (FinancialCashControlRoutine::enabled()) {
+                $row = app(FinancialReceiptCorrectionRoutine::class)->requestCompletedRefund($intent,$authority);
+                $this->assertIntent($row, $intent);
+                FinancialWriteGate::recordRefundDocument($row);
+            } else {
+                $this->recordDocument(self::EVENT, [
+                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $intent['operation_uuid'],
+                    'actor_user_id' => $actor->id, 'after' => $intent, 'source' => 'internal']);
+            }
             return ['operation_uuid' => $intent['operation_uuid'], 'created' => true,
                 'status' => 'pending', 'incident_unresolved' => true];
         });
@@ -133,7 +210,25 @@ final class CompletedCashRefundRequest
      * did not move. Rejected/withdrawn assertions remain unresolved incidents.
      * A separate independently reviewed correction workflow is required.
      */
-    public function close(User $actor, string $uuid, string $decision, string $reason, DateTimeImmutable $now): array
+    public function close(User $actor,string $uuid,string $decision,string $reason,DateTimeImmutable $now,?string $permit=null): array
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::CLOSED)
+            ->where('entity_id',$uuid)->exists()) {
+            $permit=$client->financialOperation($actor,'refund_doc_close_request',['uuid'=>$uuid,'decision'=>$decision,'reason'=>$reason]);
+        }
+        return $this->closeProcess($actor,$uuid,$decision,$reason,$now,$permit,null);
+    }
+
+    public function prepareClosure(User $actor,string $uuid,string $decision,string $reason,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->closeProcess($actor,$uuid,$decision,$reason,$now,null,$connection)['permit'];
+    }
+
+    private function closeProcess(User $actor,string $uuid,string $decision,string $reason,DateTimeImmutable $now,
+        ?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -146,8 +241,8 @@ final class CompletedCashRefundRequest
         abort_unless($request !== null, 404);
         // A review decision is dated today, not backdated to the asserted cash event.
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function () use ($actor, $uuid, $decision, $reason, $date): array {
+        return $this->permitGate($date,$now,$verifier,
+            function () use ($actor, $uuid, $decision, $reason, $date,$permit,$verifier): array {
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                     throw new DomainException('gated_refund_issuance_lock');
                 }
@@ -176,26 +271,66 @@ final class CompletedCashRefundRequest
                 if ($status['operation_exists']) throw new DomainException('completed_cash_refund_already_posted');
                 $existing = $this->decision($row);
                 if ($existing !== null) {
+                    if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                     if ((int) $existing->actor_user_id !== (int) $actor->id
                         || $existing->after['decision'] !== $decision || $existing->after['reason'] !== $reason) {
                         throw new DomainException('completed_cash_refund_decision_conflict');
                     }
                     return ['created' => false] + $status;
                 }
-                app(AuditLogger::class)->recordRequired(self::CLOSED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
-                    'actor_user_id' => $actor->id, 'source' => 'internal',
-                    'after' => ['request_id' => (int) $row->id, 'operation_uuid' => $uuid,
-                        'decision' => $decision, 'reason' => $reason, 'decided_on' => $date,
-                        'incident_unresolved' => true],
-                ]);
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $proof=['request_id'=>(int)$row->id,'operation_uuid'=>$uuid,'decision'=>$decision,'reason'=>$reason,
+                        'decided_on'=>$date,'incident_unresolved'=>true];
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('close_request',(int)$actor->id,(int)$row->id,
+                        'Completed refund decision',$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
+                if (FinancialCashControlRoutine::enabled()) {
+                    $closed = app(FinancialReceiptCorrectionRoutine::class)->closeCompletedRefund(
+                        (int) $row->id, $uuid, (int) $actor->id, $decision, $reason,$authority);
+                    if ((int) $this->decision($row)?->id !== (int) $closed->id) {
+                        throw new DomainException('completed_cash_refund_decision_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($closed);
+                } else {
+                    $this->recordDocument(self::CLOSED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
+                        'actor_user_id' => $actor->id, 'source' => 'internal',
+                        'after' => ['request_id' => (int) $row->id, 'operation_uuid' => $uuid,
+                            'decision' => $decision, 'reason' => $reason, 'decided_on' => $date,
+                            'incident_unresolved' => true],
+                    ]);
+                }
                 return ['created' => true] + $this->status($row);
             });
     }
 
     /** Record a non-operative investigation proposal; never release cash here. */
     public function proposeResolution(User $actor, string $uuid, int $countId, string $classification,
-        string $evidence, DateTimeImmutable $now, ?int $supersedesId = null): array
+        string $evidence, DateTimeImmutable $now, ?int $supersedesId = null,?string $permit=null): array
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available()) {
+            $exists=$supersedesId===null
+                ?AuditEvent::query()->where('event',self::RESOLUTION_PROPOSED)->where('entity_id',$uuid)->exists()
+                :AuditEvent::query()->where('event',self::RESOLUTION_REVISED)->where('entity_id','like',$uuid.':%')
+                    ->where('after->supersedes_id',$supersedesId)->exists();
+            if (!$exists) $permit=$client->financialOperation($actor,$supersedesId===null?'refund_doc_propose':'refund_doc_revise',[
+                'uuid'=>$uuid,'count_id'=>$countId,'classification'=>$classification,'evidence'=>$evidence,'supersedes_id'=>$supersedesId]);
+        }
+        return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,$supersedesId,$permit,null);
+    }
+
+    public function prepareProposal(User $actor,string $uuid,int $countId,string $classification,string $evidence,DateTimeImmutable $now,?int $supersedesId=null): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->proposalProcess($actor,$uuid,$countId,$classification,$evidence,$now,$supersedesId,null,$connection)['permit'];
+    }
+
+    private function proposalProcess(User $actor,string $uuid,int $countId,string $classification,string $evidence,
+        DateTimeImmutable $now,?int $supersedesId,?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -205,13 +340,14 @@ final class CompletedCashRefundRequest
             throw new DomainException('completed_refund_resolution_input');
         }
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            fn () => $this->proposeResolutionLocked($actor, $uuid, $countId, $classification, $evidence, $date, $supersedesId));
+        return $this->permitGate($date,$now,$verifier,
+            fn () => $this->proposeResolutionLocked($actor, $uuid, $countId, $classification, $evidence, $date, $supersedesId,
+                null,null,$permit,$verifier));
     }
 
     /** Private only: aggregate variance may be supplied solely by the complete group writer. */
     private function proposeResolutionLocked(User $actor, string $uuid, int $countId, string $classification,
-        string $evidence, string $date, ?int $supersedesId, ?int $aggregateVariance = null, ?string $groupRevisionHash = null): array
+        string $evidence, string $date, ?int $supersedesId, ?int $aggregateVariance = null, ?string $groupRevisionHash = null,?string $permit=null,?int $verifier=null,bool $planOnly=false): array
     {
         FinancialWriteGate::currentContext();
         if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -319,15 +455,42 @@ final class CompletedCashRefundRequest
                 if ($variance !== $expected || app(HeldCashRecordedLiquidityEvidence::class)->balance($p['account_id'], $date) !== $recorded) {
                     throw new DomainException('completed_refund_resolution_stale_count');
                 }
-                $revision = app(AuditLogger::class)->recordRequired(self::RESOLUTION_REVISED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid.':'.$countId,
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                $binding=FinancialReceiptCorrectionRoutine::revisionBinding($previous,$groupRevisionHash);
+                if ($planOnly) return ['binding'=>$binding,'proof'=>$proof];
+                if ($groupRevisionHash!==null && FinancialCashControlRoutine::enabled()) {
+                    throw new DomainException('completed_refund_group_revision_required');
+                }
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('revise',(int)$actor->id,(int)$row->id,
+                        $binding,$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
+                if (FinancialCashControlRoutine::enabled()) {
+                    $revision = app(FinancialReceiptCorrectionRoutine::class)->reviseCompletedRefund(
+                        (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence,$previous,$authority);
+                    $actual = $revision->after;
+                    if (! is_array($actual) || count($actual) !== count($proof)) {
+                        throw new DomainException('completed_refund_resolution_conflict');
+                    }
+                    foreach ($proof as $key => $value) {
+                        if (! array_key_exists($key, $actual) || $actual[$key] !== $value) {
+                            throw new DomainException('completed_refund_resolution_conflict');
+                        }
+                    }
+                    FinancialWriteGate::recordRefundDocument($revision);
+                } else {
+                    $revision = $this->recordDocument(self::RESOLUTION_REVISED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid.':'.$countId,
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 $this->proposalChain($row, $decision);
                 return ['created' => true, 'proposal_id' => (int) $revision->id,
                     'resolution_proposal' => $proof, 'incident_unresolved' => true];
             }
         }
         if ($old !== null) {
+            if ($verifier!==null) throw new DomainException('refund_document_permit_source');
             $actual = $old->after;
             if ((int) $old->actor_user_id !== (int) $actor->id || $old->entity_type !== 'completed_cash_refund_request'
                 || $old->source !== 'internal' || ! is_array($actual) || count($actual) !== count($proof)) {
@@ -342,9 +505,30 @@ final class CompletedCashRefundRequest
             }
             return ['created' => false, 'proposal_id' => (int) $old->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
         }
-        $created = app(AuditLogger::class)->recordRequired(self::RESOLUTION_PROPOSED, [
-            'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
-            'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+        $authority=null;
+        if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+            $authority=FinancialReceiptCorrectionRoutine::documentAuthority('propose',(int)$actor->id,(int)$row->id,
+                'Completed refund proposal',$proof,$permit,$verifier);
+            if ($verifier!==null) return ['permit'=>$authority];
+        }
+        if (FinancialCashControlRoutine::enabled()) {
+            $created = app(FinancialReceiptCorrectionRoutine::class)->proposeCompletedRefund(
+                (int) $row->id, $uuid, (int) $actor->id, $countId, $classification, $evidence,$authority);
+            $actual = $created->after;
+            if (! is_array($actual) || count($actual) !== count($proof)) {
+                throw new DomainException('completed_refund_resolution_conflict');
+            }
+            foreach ($proof as $key => $value) {
+                if (! array_key_exists($key, $actual) || $actual[$key] !== $value) {
+                    throw new DomainException('completed_refund_resolution_conflict');
+                }
+            }
+            FinancialWriteGate::recordRefundDocument($created);
+        } else {
+            $created = $this->recordDocument(self::RESOLUTION_PROPOSED, [
+                'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
+                'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+        }
         return ['created' => true, 'proposal_id' => (int) $created->id, 'resolution_proposal' => $proof, 'incident_unresolved' => true];
     }
 
@@ -354,7 +538,30 @@ final class CompletedCashRefundRequest
      * reviewed workflow. No financial posting or release is performed here.
      */
     public function renewResolutionGroup(User $actor, int $accountId, array $predecessors, int $countId,
-        string $evidence, DateTimeImmutable $now): array
+        string $evidence, DateTimeImmutable $now,?string $permit=null): array
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available()) {
+            $first=array_key_first($predecessors);
+            $replay=$first!==null && AuditEvent::query()->where('event',self::RESOLUTION_REVISED)
+                ->where('entity_id','like',$first.':%')->where('after->supersedes_id',$predecessors[$first])->exists();
+            if (!$replay) $permit=$client->evidenceOperation($actor,'refund_doc_revise_group',[
+                'account_id'=>$accountId,'predecessors'=>$predecessors,'count_id'=>$countId,'evidence'=>$evidence],
+                (string)$countId,null);
+        }
+        return $this->renewGroupProcess($actor,$accountId,$predecessors,$countId,$evidence,$now,$permit,null);
+    }
+
+    public function prepareGroupRenewal(User $actor,int $accountId,array $predecessors,int $countId,
+        string $evidence,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->renewGroupProcess($actor,$accountId,$predecessors,$countId,$evidence,$now,null,$connection)['permit'];
+    }
+
+    private function renewGroupProcess(User $actor,int $accountId,array $predecessors,int $countId,
+        string $evidence,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -369,8 +576,8 @@ final class CompletedCashRefundRequest
         if (count(array_unique(array_values($predecessors))) !== count($predecessors)) throw new DomainException($fail);
         ksort($predecessors);
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
-            function () use ($actor, $accountId, $predecessors, $countId, $evidence, $date, $fail): array {
+        return $this->permitGate($date,$now,$verifier,
+            function () use ($actor, $accountId, $predecessors, $countId, $evidence, $date, $fail,$permit,$verifier): array {
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                     throw new DomainException('gated_refund_issuance_lock');
@@ -448,11 +655,24 @@ final class CompletedCashRefundRequest
                 }
                 $groupHash = $this->proposalHash($binding);
                 $ids = [];
-                foreach ($members as $uuid => [$request, $closed, $classification, $previous]) {
-                    $result = $this->proposeResolutionLocked($actor, $uuid, $countId, $classification,
-                        $evidence, $date, $predecessors[$uuid], -$posting, $groupHash);
-                    if ($result['created'] === $replay) throw new DomainException($fail);
-                    $ids[$uuid] = $result['proposal_id'];
+                if ($verifier!==null && $replay) throw new DomainException('refund_document_permit_source');
+                if (! $replay && ($verifier!==null || FinancialCashControlRoutine::enabled())) {
+                    $plans=[];
+                    foreach ($members as $uuid => [$request,$closed,$classification,$previous]) {
+                        $plans[]=$this->proposeResolutionLocked($actor,$uuid,$countId,$classification,$evidence,$date,
+                            $predecessors[$uuid],-$posting,$groupHash,null,null,true);
+                    }
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('revise_group',(int)$actor->id,$accountId,
+                        'Completed refund group revision',['count_id'=>$countId,'members'=>$plans],$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                    $ids=app(FinancialReceiptCorrectionRoutine::class)->reviseCompletedRefundGroup($accountId,(int)$actor->id,$countId,$authority,$plans);
+                } else {
+                    foreach ($members as $uuid => [$request, $closed, $classification, $previous]) {
+                        $result = $this->proposeResolutionLocked($actor, $uuid, $countId, $classification,
+                            $evidence, $date, $predecessors[$uuid], -$posting, $groupHash);
+                        if ($result['created'] === $replay) throw new DomainException($fail);
+                        $ids[$uuid] = $result['proposal_id'];
+                    }
                 }
                 $this->verifyGroupRevisionMembership($accountId, $countId, $ids, true);
                 return ['created' => ! $replay, 'proposal_ids' => $ids, 'count_id' => $countId,
@@ -514,7 +734,7 @@ final class CompletedCashRefundRequest
                 }
                 self::requireSignedNewSettlement();
                 $proof = $sources['identity'] + ['approved_on' => $date, 'confirmation' => $confirmation];
-                app(AuditLogger::class)->recordRequired(self::RESOLUTION_APPROVED, [
+                $this->recordDocument(self::RESOLUTION_APPROVED, [
                     'entity_type' => 'completed_cash_refund_request', 'entity_id' => $uuid,
                     'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
                 if ($this->verifiedResolution($request, $closed) === null) {
@@ -751,7 +971,14 @@ final class CompletedCashRefundRequest
 
     public function mixedSourcePlanLocked(User $actor, int $accountId, array $proposalIds, array $attestationIds, string $date): array
     {
-        $plan = $this->mixedResolutionPlanLocked($actor, $accountId, $proposalIds, $date, true);
+        FinancialWriteGate::currentContext();
+        return $this->signedPlanLocked($actor, $accountId, $proposalIds, $attestationIds, $date);
+    }
+
+    private function signedPlanLocked(User $actor, int $accountId, array $proposalIds, array $attestationIds,
+        string $date, ?int $verifierConnection = null): array
+    {
+        $plan = $this->mixedResolutionPlanLocked($actor, $accountId, $proposalIds, $date, true, $verifierConnection);
         ksort($proposalIds);
         ksort($attestationIds);
         if (array_keys($proposalIds) !== array_keys($attestationIds)) {
@@ -767,11 +994,14 @@ final class CompletedCashRefundRequest
         foreach ($plan['items'] as $item) {
             $uuid = $item['operation_uuid'];
             $id = $attestationIds[$uuid];
-            $proof = $this->withDocumentContextLocked($actor, $uuid, $item['proposal_id'], $date,
-                function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                    use ($id): array {
-                    return $this->revalidateSourceProofLocked($actor, $request, $closed, $proposal, $excluded, $date, $id);
-                });
+            $check = function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
+                use ($id, $verifierConnection): array {
+                return $this->revalidateSourceProofLocked($actor, $request, $closed, $proposal, $excluded, $date, $id,
+                    false, null, $verifierConnection);
+            };
+            $proof = $verifierConnection === null
+                ? $this->withDocumentContextLocked($actor, $uuid, $item['proposal_id'], $date, $check)
+                : $this->documentContext($actor, $uuid, $item['proposal_id'], $date, $check);
             $evidence[] = ['operation_uuid' => $uuid, 'proposal_id' => $item['proposal_id'],
                 'proposal_hash' => $item['proposal_hash'], 'classification' => $item['classification'],
                 'claimed_minor' => $item['claimed_minor'], 'attestation_id' => $id,
@@ -792,15 +1022,23 @@ final class CompletedCashRefundRequest
     }
 
     /** Read-only mixed arithmetic review; not an operative writer. */
-    private function mixedResolutionPlanLocked(User $actor, int $accountId, array $proposalIds, string $date, bool $signed = false): array
+    private function mixedResolutionPlanLocked(User $actor, int $accountId, array $proposalIds, string $date,
+        bool $signed = false, ?int $verifierConnection = null): array
     {
-        $context = FinancialWriteGate::currentContext();
+        if ($verifierConnection === null) {
+            $context = FinancialWriteGate::currentContext();
+            if ($context['scope'] !== 'water' || $context['effective_on'] !== $date) {
+                throw new DomainException('completed_refund_batch_selection');
+            }
+        } else {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifierConnection);
+            if (! $signed) throw new DomainException('completed_refund_source_permit_context');
+        }
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         app(TreasuryRegisterService::class)->authorize($actor);
         $this->guard();
-        if ($context['scope'] !== 'water' || $context['effective_on'] !== $date
-            || $accountId <= 0 || count($proposalIds) < ($signed ? 1 : 2) || count($proposalIds) > 50) {
+        if ($accountId <= 0 || count($proposalIds) < ($signed ? 1 : 2) || count($proposalIds) > 50) {
             throw new DomainException('completed_refund_batch_selection');
         }
         foreach ($proposalIds as $uuid => $id) {
@@ -933,14 +1171,74 @@ final class CompletedCashRefundRequest
             $reviewer, $accountId, $proposalIds, $confirmation, $now);
     }
 
+    /** The isolated process reviews the entire group before issuing a capability.
+     * No public request is permitted to choose the verifier connection or supply its key material. */
+    public function prepareMixedResolutionPermit(User $reviewer, int $accountId, array $proposalIds,
+        array $attestationIds, string $confirmation, DateTimeImmutable $now): string
+    {
+        self::authenticated($reviewer);
+        $boundary = app(RefundSourcePermitIssuer::class);
+        $connection = $boundary->enter();
+        return $this->mixedPermit($reviewer,$accountId,$proposalIds,$attestationIds,$confirmation,$now,$connection);
+    }
+
+    private function mixedPermit(User $reviewer,int $accountId,array $proposalIds,array $attestationIds,string $confirmation,
+        DateTimeImmutable $now,int $connection): string
+    {
+        $boundary=app(RefundSourcePermitIssuer::class);
+        $confirmation = trim($confirmation);
+        if (mb_strlen($confirmation) < 20 || mb_strlen($confirmation) > 2000
+            || config('financial_candidate.completed_cash_refund') !== true) {
+            throw new DomainException('completed_cash_refund_confirmation');
+        }
+        $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        $work=function () use ($boundary, $connection, $reviewer, $accountId, $proposalIds,
+            $attestationIds, $confirmation, $date): string {
+            $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
+            if ($scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null || $scope->currency !== 'YER'
+                || $scope->timezone !== 'Asia/Aden' || (int) $scope->calendar_version !== 1) {
+                throw new DomainException('completed_refund_source_permit_scope');
+            }
+            $periods = DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
+            $period = $periods->first(fn ($p) => $p->state === 'OPEN' && $p->start_on <= $date && $date < $p->next_on);
+            if (! $period || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+                throw new DomainException('completed_refund_source_permit_period');
+            }
+            $reviewer = User::query()->lockForUpdate()->findOrFail($reviewer->id);
+            $plan = $this->signedPlanLocked($reviewer, $accountId, $proposalIds, $attestationIds, $date, $connection);
+            $payload = FinancialReceiptCorrectionRoutine::signedBatchPayload($accountId, $plan['count_id'],
+                $proposalIds, $plan['source_binding'], $confirmation, $date,
+                FinancialReceiptCorrectionRoutine::signedBatchState($plan['source_binding']));
+            return $boundary->issueLocked($connection, (int) $reviewer->id, (int) $period->id,
+                $payload, 'refund_batch_approval');
+        };
+        if (DB::transactionLevel()===1) {
+            $boundary->assertLocked($connection);
+            if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new DomainException('completed_refund_source_permit_context');
+            return $work();
+        }
+        return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$work);
+    }
+
     /** Internal staging/test candidate; the writer repeats all checks under its gate. */
     public function postMixedResolution(User $reviewer, int $accountId, array $proposalIds, array $attestationIds,
-        string $confirmation, DateTimeImmutable $now): array
+        string $confirmation, DateTimeImmutable $now, ?string $permit = null): array
     {
         self::authenticated($reviewer);
         abort_unless(app()->environment(['testing', 'staging']), 503);
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available()) {
+            $first=reset($proposalIds);
+            $proposal=$first===false?null:AuditEvent::query()->find($first);
+            $countId=$proposal?->after['count_id']??null;
+            $replay=$countId!==null && AuditEvent::query()->where('event',self::BATCH_APPROVED)
+                ->where('entity_id',(string)$countId)->exists();
+            if (!$replay) $permit=$client->evidenceOperation($reviewer,'refund_batch_approval',[
+                'account_id'=>$accountId,'proposal_ids'=>$proposalIds,'attestation_ids'=>$attestationIds,'confirmation'=>$confirmation],
+                (string)$accountId,null);
+        }
         return app(GatedRefundWriter::class)->recordBatchResolvedCashRefund(
-            $reviewer, $accountId, $proposalIds, $confirmation, $now, $attestationIds);
+            $reviewer, $accountId, $proposalIds, $confirmation, $now, $attestationIds, $permit);
     }
 
     private function batchAuditForCount(int $countId): ?AuditEvent
@@ -992,7 +1290,8 @@ final class CompletedCashRefundRequest
     }
 
     /** Group completion is callable only while the writer owns the exact plan. */
-    public function completeBatchPostingLocked(GatedRefundWriter $writer, User $reviewer, array $plan, string $confirmation): array
+    public function completeBatchPostingLocked(GatedRefundWriter $writer, User $reviewer, array $plan, string $confirmation,
+        ?string $permit = null): array
     {
         $context = FinancialWriteGate::currentContext();
         self::authenticated($reviewer);
@@ -1001,7 +1300,7 @@ final class CompletedCashRefundRequest
             || $context['scope'] !== 'water') {
             throw new DomainException('completed_refund_batch_writer_required');
         }
-        if (isset($plan['source_binding'])) return $this->completeMixedPostingLocked($reviewer, $plan, $confirmation);
+        if (isset($plan['source_binding'])) return $this->completeMixedPostingLocked($reviewer, $plan, $confirmation, $permit);
         $accountId = $plan['account_id'];
         $countId = $plan['count_id'];
         $total = $plan['total_claimed_minor'];
@@ -1037,7 +1336,7 @@ final class CompletedCashRefundRequest
             'source_hashes_json' => json_encode($hashes, JSON_THROW_ON_ERROR),
             'approved_on' => $context['effective_on'], 'confirmation' => $confirmation,
             'financial_posting_created' => true];
-        $group = app(AuditLogger::class)->recordRequired(self::BATCH_APPROVED, [
+        $group = $this->recordDocument(self::BATCH_APPROVED, [
             'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
             'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
         foreach (array_keys($ids) as $uuid) {
@@ -1106,7 +1405,7 @@ final class CompletedCashRefundRequest
         return $group;
     }
 
-    private function completeMixedPostingLocked(User $reviewer, array $plan, string $confirmation): array
+    private function completeMixedPostingLocked(User $reviewer, array $plan, string $confirmation, ?string $permit): array
     {
         $context = FinancialWriteGate::currentContext();
         $binding = $plan['source_binding'];
@@ -1116,7 +1415,8 @@ final class CompletedCashRefundRequest
         $ids = [];
         foreach ($plan['items'] as $item) $ids[$item['operation_uuid']] = $item['proposal_id'];
         ksort($ids);
-        if (app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId, $context['effective_on'])
+        if (! FinancialCashControlRoutine::enabled() &&
+            app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId, $context['effective_on'])
             !== $plan['observed_balance_minor']) {
             throw new DomainException('completed_refund_resolution_posting_balance');
         }
@@ -1130,9 +1430,22 @@ final class CompletedCashRefundRequest
             'source_binding_sha256' => $plan['source_binding_sha256'],
             'approved_on' => $context['effective_on'], 'confirmation' => $confirmation,
             'financial_posting_created' => $plan['posting_required_minor'] > 0];
-        $group = app(AuditLogger::class)->recordRequired(self::BATCH_APPROVED, [
-            'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
-            'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
+        if (FinancialCashControlRoutine::enabled()) {
+            $group = app(FinancialReceiptCorrectionRoutine::class)->approveSignedRefundBatch(
+                $accountId, $countId, (int) $reviewer->id, $ids, $binding, $confirmation, $permit);
+            if ($this->proposalHash($group->after) !== $this->proposalHash($proof)) {
+                throw new DomainException('completed_refund_batch_conflict');
+            }
+            FinancialWriteGate::recordRefundDocument($group);
+            if (app(HeldCashRecordedLiquidityEvidence::class)->balance($accountId,$context['effective_on'])
+                !== $plan['observed_balance_minor']) {
+                throw new DomainException('completed_refund_resolution_posting_balance');
+            }
+        } else {
+            $group = $this->recordDocument(self::BATCH_APPROVED, [
+                'entity_type' => 'completed_cash_refund_request', 'entity_id' => (string) $countId,
+                'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
+        }
         foreach (array_keys($ids) as $uuid) {
             $request = $this->find($uuid, true);
             if ($this->verifiedResolution($request, $this->decision($request))?->id !== $group->id) {
@@ -1336,7 +1649,7 @@ final class CompletedCashRefundRequest
         $proof = $sources['identity'] + [
             'approved_on' => $plan['approved_on'], 'confirmation' => $plan['confirmation'],
         ];
-        app(AuditLogger::class)->recordRequired(self::RESOLUTION_APPROVED, [
+        $this->recordDocument(self::RESOLUTION_APPROVED, [
             'entity_type' => 'completed_cash_refund_request', 'entity_id' => $request->entity_id,
             'actor_user_id' => $reviewer->id, 'source' => 'internal', 'after' => $proof]);
         if ($this->verifiedResolution($request, $closed) === null) {
@@ -1361,13 +1674,31 @@ final class CompletedCashRefundRequest
      * digest and metadata are persisted; review recomputes the digest from bytes.
      */
     public function recordResolutionDocument(User $actor, string $uuid, int $proposalId,
-        string $documentReference, string $bytes, DateTimeImmutable $now): array
+        string $documentReference, string $bytes, DateTimeImmutable $now,?string $permit=null): array
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::DOCUMENT_RECORDED)
+            ->where('entity_id',hash('sha256',$bytes))->exists()) {
+            $permit=$client->financialOperation($actor,'refund_doc_record_doc',['uuid'=>$uuid,'proposal_id'=>$proposalId,'reference'=>$documentReference,'document_base64'=>base64_encode($bytes)]);
+        }
+        return $this->recordDocumentProcess($actor,$uuid,$proposalId,$documentReference,$bytes,$now,$permit,null);
+    }
+
+    public function prepareDocument(User $actor,string $uuid,int $proposalId,string $documentReference,string $bytes,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->recordDocumentProcess($actor,$uuid,$proposalId,$documentReference,$bytes,$now,null,$connection)['permit'];
+    }
+
+    private function recordDocumentProcess(User $actor,string $uuid,int $proposalId,string $documentReference,string $bytes,
+        DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         $reference = mb_strtoupper(trim($documentReference));
         $this->validateDocumentInput($reference, $bytes);
         return $this->withDocumentContext($actor, $uuid, $proposalId, $now,
             function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                use ($reference, $bytes): array {
+                use ($reference, $bytes,$permit,$verifier): array {
                 if (in_array((int) $actor->id, $excluded, true)) {
                     throw new DomainException('completed_refund_document_independence');
                 }
@@ -1391,17 +1722,52 @@ final class CompletedCashRefundRequest
                         || $this->proposalHash($p) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_document_conflict');
                     }
+                    if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                     return $this->documentResult($row, false, false);
                 }
-                $row = app(AuditLogger::class)->recordRequired(self::DOCUMENT_RECORDED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('record_doc',(int)$actor->id,(int)$proposal->id,
+                        FinancialReceiptCorrectionRoutine::documentBinding($proposal,$bytes),$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
+                if (FinancialCashControlRoutine::enabled()) {
+                    $row = app(FinancialReceiptCorrectionRoutine::class)->refundDocument(
+                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes,authority:$authority);
+                    if ($this->proposalHash($row->after) !== $this->proposalHash($proof)) {
+                        throw new DomainException('completed_refund_document_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($row);
+                } else {
+                    $row = $this->recordDocument(self::DOCUMENT_RECORDED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 return $this->documentResult($row, true, false);
-            });
+            },$verifier);
     }
 
     public function reviewResolutionDocument(User $actor, string $uuid, int $proposalId, int $documentId,
-        string $reference, string $bytes, string $confirmation, DateTimeImmutable $now): array
+        string $reference, string $bytes, string $confirmation, DateTimeImmutable $now,?string $permit=null): array
+    {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::DOCUMENT_REVIEWED)
+            ->where('entity_id',hash('sha256',$bytes))->exists()) {
+            $permit=$client->financialOperation($actor,'refund_doc_review_doc',['uuid'=>$uuid,'proposal_id'=>$proposalId,'document_id'=>$documentId,'reference'=>$reference,'document_base64'=>base64_encode($bytes),'confirmation'=>$confirmation]);
+        }
+        return $this->reviewDocumentProcess($actor,$uuid,$proposalId,$documentId,$reference,$bytes,$confirmation,$now,$permit,null);
+    }
+
+    public function prepareDocumentReview(User $actor,string $uuid,int $proposalId,int $documentId,string $reference,string $bytes,
+        string $confirmation,DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->reviewDocumentProcess($actor,$uuid,$proposalId,$documentId,$reference,$bytes,$confirmation,$now,null,$connection)['permit'];
+    }
+
+    private function reviewDocumentProcess(User $actor,string $uuid,int $proposalId,int $documentId,string $reference,string $bytes,
+        string $confirmation,DateTimeImmutable $now,?string $permit,?int $verifier): array
     {
         $reference = mb_strtoupper(trim($reference));
         $confirmation = trim($confirmation);
@@ -1411,7 +1777,7 @@ final class CompletedCashRefundRequest
         }
         return $this->withDocumentContext($actor, $uuid, $proposalId, $now,
             function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                use ($documentId, $reference, $bytes, $confirmation): array {
+                use ($documentId, $reference, $bytes, $confirmation,$permit,$verifier): array {
                 $document = AuditEvent::query()->where('event', self::DOCUMENT_RECORDED)->whereKey($documentId)->lockForUpdate()->first();
                 $p = $document?->after;
                 $digest = hash('sha256', $bytes);
@@ -1443,13 +1809,29 @@ final class CompletedCashRefundRequest
                         || ! is_array($old->after) || $this->proposalHash($old->after) !== $this->proposalHash($proof)) {
                         throw new DomainException('completed_refund_document_conflict');
                     }
+                    if ($verifier!==null) throw new DomainException('refund_document_permit_source');
                     return $this->documentResult($document, false, true);
                 }
-                app(AuditLogger::class)->recordRequired(self::DOCUMENT_REVIEWED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                $authority=null;
+                if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                    $authority=FinancialReceiptCorrectionRoutine::documentAuthority('review_doc',(int)$actor->id,(int)$proposal->id,
+                        FinancialReceiptCorrectionRoutine::documentBinding($proposal,$bytes,$document),$proof,$permit,$verifier);
+                    if ($verifier!==null) return ['permit'=>$authority];
+                }
+                if (FinancialCashControlRoutine::enabled()) {
+                    $review = app(FinancialReceiptCorrectionRoutine::class)->refundDocument(
+                        $proposal, (int) $actor->id, $request->entity_id, $reference, $bytes, $document, $confirmation,$authority);
+                    if ($this->proposalHash($review->after) !== $this->proposalHash($proof)) {
+                        throw new DomainException('completed_refund_document_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($review);
+                } else {
+                    $this->recordDocument(self::DOCUMENT_REVIEWED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $digest,
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 return $this->documentResult($document, true, true);
-            });
+            },$verifier);
     }
 
     /**
@@ -1469,8 +1851,15 @@ final class CompletedCashRefundRequest
 
     public function attestResolutionSource(User $actor, string $uuid, int $proposalId, int $documentId,
         string $issuer, string $sourceReference, string $signature, string $substantiveReview,
-        DateTimeImmutable $now): array
+        DateTimeImmutable $now, ?string $permit = null): array
     {
+        $client=app(ReadingInvoiceAuthorityClient::class);
+        if ($permit===null && $client->available() && !AuditEvent::query()->where('event',self::SOURCE_ATTESTED)
+            ->where('after->document_id',$documentId)->exists()) {
+            $permit=$client->financialOperation($actor,'refund_source_attestation',[
+                'uuid'=>$uuid,'proposal_id'=>$proposalId,'document_id'=>$documentId,'issuer'=>$issuer,
+                'source_reference'=>$sourceReference,'signature'=>$signature,'substantive_review'=>$substantiveReview]);
+        }
         $substantiveReview = trim($substantiveReview);
         if ($documentId <= 0 || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
             || ! preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,149}\z/', $sourceReference)
@@ -1479,7 +1868,7 @@ final class CompletedCashRefundRequest
         }
         return $this->withDocumentContext($actor, $uuid, $proposalId, $now,
             function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
-                use ($documentId, $issuer, $sourceReference, $signature, $substantiveReview): array {
+                use ($documentId, $issuer, $sourceReference, $signature, $substantiveReview, $permit): array {
                 [$proof, $document, $review] = $this->sourceProofLocked($request, $closed, $proposal, $excluded,
                     (int) $actor->id, $documentId, $issuer, $sourceReference, $signature, $substantiveReview, $date);
                 $p = $document->after;
@@ -1498,12 +1887,78 @@ final class CompletedCashRefundRequest
                     return ['created' => false, 'attestation_id' => (int) $old->id, 'attestation' => $proof,
                         'incident_unresolved' => true, 'financial_posting_created' => false, 'spending_authorized' => false];
                 }
-                $row = app(AuditLogger::class)->recordRequired(self::SOURCE_ATTESTED, [
-                    'entity_type' => 'completed_cash_refund_request', 'entity_id' => $p['sha256'],
-                    'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                if (FinancialCashControlRoutine::enabled()) {
+                    $row = app(FinancialReceiptCorrectionRoutine::class)->attestRefundSource(
+                        $proposal, $document, $review, (int) $actor->id, $request->entity_id, $proof, $permit);
+                    if ($this->proposalHash($row->after) !== $this->proposalHash($proof)) {
+                        throw new DomainException('completed_refund_source_conflict');
+                    }
+                    FinancialWriteGate::recordRefundDocument($row);
+                } else {
+                    $row = $this->recordDocument(self::SOURCE_ATTESTED, [
+                        'entity_type' => 'completed_cash_refund_request', 'entity_id' => $p['sha256'],
+                        'actor_user_id' => $actor->id, 'source' => 'internal', 'after' => $proof]);
+                }
                 return ['created' => true, 'attestation_id' => (int) $row->id, 'attestation' => $proof,
                     'incident_unresolved' => true, 'financial_posting_created' => false, 'spending_authorized' => false];
             });
+    }
+
+    /** Internal entry point for an isolated verifier process, not an HTTP route.
+     * It repeats the complete document and signature checks under source locks.
+     * The ordinary posting identity cannot issue this capability. */
+    public function prepareResolutionSourcePermit(User $actor, string $uuid, int $proposalId, int $documentId,
+        string $issuer, string $sourceReference, string $signature, string $substantiveReview,
+        DateTimeImmutable $now): string
+    {
+        self::authenticated($actor);
+        $boundary = app(RefundSourcePermitIssuer::class);
+        $connection = $boundary->enter();
+        return $this->sourcePermit($actor,$uuid,$proposalId,$documentId,$issuer,$sourceReference,$signature,$substantiveReview,$now,$connection);
+    }
+
+    private function sourcePermit(User $actor,string $uuid,int $proposalId,int $documentId,string $issuer,string $sourceReference,
+        string $signature,string $substantiveReview,DateTimeImmutable $now,int $connection): string
+    {
+        $boundary=app(RefundSourcePermitIssuer::class);
+        $substantiveReview = trim($substantiveReview);
+        if ($proposalId <= 0 || $documentId <= 0 || ! preg_match('/\A[a-z0-9][a-z0-9_-]{2,63}\z/', $issuer)
+            || ! preg_match('/\A[A-Z0-9][A-Z0-9._\/-]{2,149}\z/', $sourceReference)
+            || mb_strlen($substantiveReview) < 20 || mb_strlen($substantiveReview) > 2000) {
+            throw new DomainException('completed_refund_source_input');
+        }
+        $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        $work=function () use ($boundary, $connection, $actor, $uuid, $proposalId, $documentId,
+            $issuer, $sourceReference, $signature, $substantiveReview, $date): string {
+            $scope = DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->sole();
+            if ($scope->mode !== 'ACTIVE' || $scope->active_freeze_uuid !== null) {
+                throw new DomainException('completed_refund_source_permit_scope');
+            }
+            $periods = DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
+            $period = $periods->first(fn ($p) => $p->state === 'OPEN' && $p->start_on <= $date && $date < $p->next_on);
+            if (! $period || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+                throw new DomainException('completed_refund_source_permit_period');
+            }
+            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            self::authenticated($actor);
+            app(TreasuryRegisterService::class)->authorize($actor);
+            $this->guard();
+            return $this->documentContext($actor, $uuid, $proposalId, $date,
+                function (User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal, array $excluded, string $date)
+                    use ($boundary, $connection, $period, $documentId, $issuer, $sourceReference, $signature, $substantiveReview): string {
+                    [$proof, $document, $review] = $this->sourceProofLocked($request, $closed, $proposal, $excluded,
+                        (int) $actor->id, $documentId, $issuer, $sourceReference, $signature, $substantiveReview, $date);
+                    $payload = FinancialReceiptCorrectionRoutine::sourceAttestationPayload($proposal, $document, $review,
+                        $request->entity_id, $proof, $date);
+                    return $boundary->issueLocked($connection, (int) $actor->id, (int) $period->id, $payload);
+                });
+        };
+        if (DB::transactionLevel()===1) {
+            $boundary->assertLocked($connection);
+            if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new DomainException('completed_refund_source_permit_context');
+            return $work();
+        }
+        return DB::transaction($work);
     }
 
     /** Shared exact validation for recording and pending-use revalidation. */
@@ -1548,44 +2003,20 @@ final class CompletedCashRefundRequest
         if (in_array($attesterId, [...$excluded, (int) $document->actor_user_id, (int) $review->actor_user_id], true)) {
             throw new DomainException('completed_refund_document_independence');
         }
-        // Trust anchors are deployment configuration, never request data.
-        $trusted = config('financial_candidate.refund_source_public_keys', []);
-        $encodedKey = is_array($trusted) ? ($trusted[$issuer] ?? null) : null;
-        if ($approvalKey !== null) {
-            if ($historicalFingerprint === null) throw new DomainException('completed_refund_source_evidence');
-            $encodedKey = $approvalKey;
-        } elseif ($historicalFingerprint !== null) {
-            // Historical keys are provisioned independently by deployment.
-            // They are never considered by the live verification path.
-            if (! preg_match('/\A[0-9a-f]{64}\z/', $historicalFingerprint)) {
-                throw new DomainException('completed_refund_source_evidence');
-            }
-            $current = is_string($encodedKey) ? base64_decode($encodedKey, true) : false;
-            if ($current === false || ! hash_equals($historicalFingerprint, hash('sha256', $current))) {
-                $archive = config('financial_candidate.refund_source_archived_public_keys', []);
-                $encodedKey = is_array($archive) && is_array($archive[$issuer] ?? null)
-                    ? ($archive[$issuer][$historicalFingerprint] ?? null) : null;
-            }
+        $verifier = app(RefundSourceSignatureVerifier::class);
+        if ($approvalKey !== null && $historicalFingerprint === null) {
+            throw new DomainException('completed_refund_source_evidence');
         }
-        if (! function_exists('sodium_crypto_sign_verify_detached') || ! is_string($encodedKey)) {
-            throw new DomainException('completed_refund_source_untrusted');
-        }
-        $key = base64_decode($encodedKey, true);
-        if ($key === false || strlen($key) !== SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES || base64_encode($key) !== $encodedKey
-            || ($historicalFingerprint !== null && ! hash_equals($historicalFingerprint, hash('sha256', $key)))) {
-            throw new DomainException('completed_refund_source_untrusted');
-        }
-        $sig = strlen($signature) === 88 ? base64_decode($signature, true) : false;
-        $statement = self::sourceStatement($p, $issuer, $sourceReference);
-        if ($sig === false || strlen($sig) !== SODIUM_CRYPTO_SIGN_BYTES || base64_encode($sig) !== $signature
-            || ! sodium_crypto_sign_verify_detached($sig, $statement, $key)) {
-            throw new DomainException('completed_refund_source_signature');
-        }
+        $verified = $historicalFingerprint === null
+            ? $verifier->verifyCurrent($p, $issuer, $sourceReference, $signature)
+            : $verifier->verifyHistorical($p, $issuer, $sourceReference, $signature, $historicalFingerprint, $approvalKey);
+        $encodedKey = $verified['encoded_key'];
+        $statement = $verified['statement'];
         $proof = ['document_id' => $documentId, 'document_hash' => $this->proposalHash($p),
             'byte_review_id' => (int) $review->id, 'byte_review_hash' => $this->proposalHash($r),
             'operation_uuid' => $request->entity_id, 'proposal_id' => (int) $proposal->id,
             'issuer' => $issuer, 'source_reference' => $sourceReference,
-            'public_key_sha256' => hash('sha256', $key), 'statement_sha256' => hash('sha256', $statement),
+            'public_key_sha256' => $verified['fingerprint'], 'statement_sha256' => hash('sha256', $statement),
             'signature' => $signature, 'substantive_review' => $substantiveReview, 'attested_on' => $date,
             'trusted_signature_verified' => true, 'physical_fact_automatically_verified' => false,
             'closure_authorized' => false];
@@ -1639,9 +2070,13 @@ final class CompletedCashRefundRequest
     }
 
     private function revalidateSourceProofLocked(User $actor, AuditEvent $request, AuditEvent $closed, AuditEvent $proposal,
-        array $excluded, string $date, int $attestationId, bool $historical = false, ?string $approvalKey = null): array
+        array $excluded, string $date, int $attestationId, bool $historical = false, ?string $approvalKey = null,
+        ?int $verifierConnection = null): array
     {
-        if (! $historical) FinancialWriteGate::currentContext();
+        if ($verifierConnection !== null) {
+            app(RefundSourcePermitIssuer::class)->assertLocked($verifierConnection);
+            if ($historical || $approvalKey !== null) throw new DomainException('completed_refund_source_evidence');
+        } elseif (! $historical) FinancialWriteGate::currentContext();
         elseif (DB::transactionLevel() <= 0) throw new DomainException('completed_refund_source_evidence');
         $fail = 'completed_refund_source_evidence';
         $audit = AuditEvent::query()->where('event', self::SOURCE_ATTESTED)->whereKey($attestationId)
@@ -1709,13 +2144,13 @@ final class CompletedCashRefundRequest
         }
     }
 
-    private function withDocumentContext(User $actor, string $uuid, int $proposalId, DateTimeImmutable $now, callable $action): array
+    private function withDocumentContext(User $actor, string $uuid, int $proposalId, DateTimeImmutable $now, callable $action,?int $verifier=null): array
     {
         self::authenticated($actor);
         abort_unless(app()->environment(['testing', 'staging']), 503);
         if ($proposalId <= 0) throw new DomainException('completed_refund_document_input');
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
-        return app(FinancialWriteGate::class)->withinOpenPeriod('water', $date, $now,
+        return $this->permitGate($date,$now,$verifier,
             function () use ($actor, $uuid, $proposalId, $date, $action): array {
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -1744,7 +2179,7 @@ final class CompletedCashRefundRequest
     }
 
     private function documentContext(User $actor, string $uuid, int $proposalId, string $date, callable $action,
-        bool $historical = false): array
+        bool $historical = false): array|string
     {
         if (DB::transactionLevel() <= 0) throw new DomainException('completed_refund_document_input');
         $request = $this->find($uuid, true);
@@ -2097,6 +2532,55 @@ final class CompletedCashRefundRequest
             $this->verifyResolutionPosting($request->after, (int) $approval->actor_user_id, $p['confirmation']);
         }
         return $approval;
+    }
+
+    /** Read-only reverse coverage: a batch approval must have actual members,
+     * not merely be absent from the forward scan of refund requests.
+     * Caller holds the scope and issuance locks. Historical signed approvals
+     * use their persisted verification evidence, not current issuer trust.
+     */
+    public function verifyBatchAuditCoverage(): array
+    {
+        if (DB::transactionLevel() <= 0
+            || ! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+            throw new DomainException('held_cash_reservation_context');
+        }
+        $this->guard();
+        $groups = $members = 0;
+        $seen = [];
+        $identities = [];
+        foreach (AuditEvent::query()->where('event', self::BATCH_APPROVED)->orderBy('id')->lockForUpdate()->get() as $group) {
+            $p = $group->after;
+            $countId = $p['count_id'] ?? null;
+            if (! is_int($countId) || $countId <= 0 || $group->entity_id !== (string) $countId
+                || ! is_string($p['proposal_ids_json'] ?? null)
+                || $this->batchAuditForCount($countId)?->id !== $group->id) {
+                throw new DomainException('completed_refund_batch_conflict');
+            }
+            $ids = json_decode($p['proposal_ids_json'], true, 512, JSON_THROW_ON_ERROR);
+            if (! is_array($ids) || count($ids) < 1 || count($ids) > 50
+                || count($ids) !== ($p['incident_count'] ?? null)) {
+                throw new DomainException('completed_refund_batch_conflict');
+            }
+            foreach ($ids as $uuid => $proposalId) {
+                if (! is_string($uuid) || ! is_int($proposalId) || $proposalId <= 0 || isset($seen[$uuid])) {
+                    throw new DomainException('completed_refund_batch_conflict');
+                }
+                $request = $this->find($uuid, true);
+                $closed = $request === null ? null : $this->decision($request);
+                if ($closed === null || $this->verifiedResolution($request, $closed)?->id !== $group->id) {
+                    throw new DomainException('completed_refund_batch_conflict');
+                }
+                $seen[$uuid] = true;
+                $members++;
+            }
+            $identities[] = ['audit_id' => (int) $group->id, 'actor_id' => (int) $group->actor_user_id,
+                'count_id' => $countId, 'evidence' => $p];
+            $groups++;
+        }
+        return ['groups' => $groups, 'members' => $members, 'batch_audits_verified' => true,
+            'verified_batch_identity_hash' => hash('sha256', json_encode($identities, JSON_THROW_ON_ERROR)),
+            'closure_authorized' => false];
     }
 
     /** A closed review is not a cash recovery. Caller owns the issuance fence. */

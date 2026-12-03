@@ -278,20 +278,6 @@ Future<void> showInvoiceActionSheet(
         color: AppColors.whatsapp,
         onTap: () => sendInvoiceWhatsapp(context, invoice),
       ),
-    if (!invoice.isDeleted && invoice.status.wire == 'draft')
-      _SheetAction(
-        icon: Icons.refresh,
-        label: 'إعادة احتساب (Recalculate)',
-        onTap: () async {
-          final ok = await cubit?.recalculate(invoice.id);
-          if (!context.mounted) return;
-          if (ok == null) {
-            AppFeedback.error(context, 'تعذّرت إعادة الاحتساب.');
-          } else {
-            AppFeedback.success(context, 'تمت إعادة احتساب المسودة.');
-          }
-        },
-      ),
     if (!invoice.isDeleted && invoice.retiredMeterId == null && invoice.status.wire != 'draft' && invoice.status.wire != 'cancelled')
       _SheetAction(
         icon: Icons.block_outlined,

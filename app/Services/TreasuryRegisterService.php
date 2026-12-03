@@ -57,7 +57,7 @@ final class TreasuryRegisterService
     {
         if (! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             $this->reject('date', 'تاريخ المستند غير صالح أو مستقبلي.');
         }
     }
@@ -84,6 +84,9 @@ final class TreasuryRegisterService
             'opening_reference' => $reference, 'opening_evidence' => $evidence, 'opened_by' => $actor->id,
         ];
         return DB::transaction(function () use ($record, $actor, $gatedWriter): array {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_treasury_opening_writer_required');
+            }
             $this->lockRegister();
             $existing = DB::table('treasury_accounts')->where('code', $record['code'])->lockForUpdate()->first();
             $registered = $existing !== null && DB::table('financial_posting_events')
@@ -102,10 +105,17 @@ final class TreasuryRegisterService
             abort_if(DB::table('treasury_accounts')->where('opening_reference', $record['opening_reference'])->exists()
                 || DB::table('treasury_postings')->where('evidence_reference', $record['opening_reference'])->exists(),
                 409, 'مرجع الافتتاح مستخدم مسبقاً.');
-            $id = DB::table('treasury_accounts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
-            $this->requiredAudit('treasury.opened', [
-                'entity_type' => 'treasury_account', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
-            ]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_treasury_opening_writer_required');
+                $id = app(FinancialTreasuryCustodyRoutine::class)->opening($record, $actor, $gatedWriter);
+            } else {
+                $id = DB::table('treasury_accounts')->insertGetId($record + ['created_at' => now(), 'updated_at' => now()]);
+            }
+            if (! (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '')) {
+                $this->requiredAudit('treasury.opened', [
+                    'entity_type' => 'treasury_account', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
+                ]);
+            }
             return (array) DB::table('treasury_accounts')->find($id);
         }, 3);
     }
@@ -117,6 +127,9 @@ final class TreasuryRegisterService
             $this->reject('kind', 'مصدر الحركة غير مدعوم في هذه المرحلة.');
         }
         return DB::transaction(function () use ($actor, $accountId, $kind, $sourceId, $gatedHandover): array {
+            if ($gatedHandover === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException($kind === 'cash_handover' ? 'gated_handover_writer_required' : 'gated_refund_writer_required');
+            }
             $this->lockRegister();
             $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
             abort_unless($account, 404);
@@ -194,12 +207,16 @@ final class TreasuryRegisterService
                     $reserve->assertOrdinaryOutflow($accountId, SignedMinor::negate($amount), $date, $handover ? null : $sourceId);
                 }
             }
-            $id = DB::table('treasury_postings')->insertGetId($record + [
-                'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
-            ]);
-            $this->requiredAudit('treasury.posted', [
-                'entity_type' => 'treasury_posting', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
-            ]);
+            $id = FinancialCashControlRoutine::enabled()
+                ? app(FinancialTreasurySourcePostingRoutine::class)->post($record, $actor, $source, $gatedHandover)
+                : DB::table('treasury_postings')->insertGetId($record + [
+                    'posted_by' => $actor->id, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                $this->requiredAudit('treasury.posted', [
+                    'entity_type' => 'treasury_posting', 'entity_id' => $id, 'actor_user_id' => $actor->id, 'after' => $record,
+                ]);
+            }
             return (array) DB::table('treasury_postings')->find($id);
         }, 3);
     }
@@ -254,6 +271,14 @@ final class TreasuryRegisterService
                 }
                 if ($row->treasury_bank_collection_id) {
                     $issues[] = ['code' => 'unexpected_bank_collection_source', 'posting_id' => $row->id];
+                }
+                if ($row->kind === 'custody_shortage_recovery') {
+                    try {
+                        app(CustodyShortageRecoveryWriter::class)->leg((int) $row->id);
+                    } catch (\DomainException $error) {
+                        $issues[] = ['code' => 'shortage_recovery_source_mismatch', 'posting_id' => $row->id];
+                    }
+                    continue;
                 }
                 if ($row->kind === 'cash_count_adjustment') {
                     if (! app(TreasuryCashCountService::class)->checkAdjustmentPosting($row)) {

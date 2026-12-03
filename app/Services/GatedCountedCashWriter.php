@@ -26,6 +26,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedCountedCashWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $signedAuthorization = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -36,17 +37,27 @@ final class GatedCountedCashWriter
     ) {}
 
     public function allocate(User $actor, int $reviewId, string $effectiveOn,
-        string $reference, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $reference, string $evidence, string $uuid, DateTimeImmutable $now, ?array $authorization = null): array
     {
         $reference = mb_strtoupper(trim($reference));
         $evidence = trim($evidence);
         return $this->gate->withinOpenPeriod('water', $effectiveOn, $now,
-            function (array $context) use ($actor, $reviewId, $reference, $evidence, $uuid, $now): array {
+            function (array $context) use ($actor, $reviewId, $reference, $evidence, $uuid, $now, $authorization): array {
+                app(SubscriberFinancialWriteProtection::class)->requireActive();
+                try {
+                    $active = app(CollectionEvidenceAuditProtection::class)->active()
+                        && app(CollectionEvidencePeriodProtection::class)->active()
+                        && app(FinancialEvidenceDestinationProtection::class)->active()
+                        && app(SessionTransferDestinationProtection::class)->active();
+                } catch (\LogicException $error) {
+                    throw new DomainException('counted_cash_write_protection_missing', 0, $error);
+                }
+                $this->need($active, 'counted_cash_write_protection_missing');
                 $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
                     'gated_counted_issuance_lock_missing');
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
                 abort_unless($this->reviews->canDecide($actor), 403);
                 $candidate = DB::table('late_receipt_reviews')->find($reviewId);
                 $this->need($candidate !== null, 'gated_counted_review_missing');
@@ -62,7 +73,7 @@ final class GatedCountedCashWriter
                 $this->need((int) $session->user_id === (int) $review->collector_id
                     && $session->closed_at !== null
                     && $review->payment_date >= $session->session_date->toDateString()
-                    && $review->payment_date <= $session->closed_at->toDateString(), 'gated_counted_session_unverified');
+                    && $review->payment_date <= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString(), 'gated_counted_session_unverified');
                 [$variance, $allocated, $approval, $sessionBytes, $receiptBytes] = $this->sessionProof($session);
                 $replay = $review->status === 'approved';
                 $operation = DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->lockForUpdate()->first();
@@ -79,9 +90,21 @@ final class GatedCountedCashWriter
                     $op = $this->registered($this->ledger->leg((int) $entry->id), $invoice->bill_date->toDateString());
                     $this->registry->verifyPeriod('water', (int) $op->period_id);
                 }
+                $signed = null;
+                if (! $replay && FinancialWriteGate::hasBoundWriter()) {
+                    $this->need(is_string($authorization['permit'] ?? null)
+                        && preg_match('/\A[0-9a-f]{64}\z/', $authorization['permit']) === 1
+                        && is_string($authorization['issuer'] ?? null) && is_string($authorization['signature'] ?? null),
+                        'counted_cash_independent_permit_required');
+                    $document = app(CollectionSettlementDocument::class)->locked($actor, 'already_counted',
+                        $reviewId, (int) $session->id, null, $context['effective_on'], $reference, null, $evidence);
+                    $proof = app(CollectionSettlementSignature::class)->verifyCurrent($document,
+                        $authorization['issuer'], $authorization['signature']);
+                    $signed = ['permit' => $authorization['permit'], 'payload' => CollectionSettlementPermitIssuer::payload($proof), 'decision_evidence' => $evidence];
+                }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
-                $result = $this->mutate($reviewId, $uuid, fn () => $this->reviews->decide($reviewId, $actor, ['approve' => true, 'settlement_method' => 'already_counted',
+                $result = $this->mutate($reviewId, $uuid, $signed, fn () => $this->reviews->decide($reviewId, $actor, ['approve' => true, 'settlement_method' => 'already_counted',
                     'evidence_reference' => $reference, 'evidence' => $evidence], $this));
                 $row = (object) $result;
                 $leg = $this->allocationLeg($row, $session);
@@ -97,7 +120,8 @@ final class GatedCountedCashWriter
                 $this->need($snapshot['eligible'] && $snapshot['capacity_minor'] === $variance
                     && $snapshot['allocated_minor'] === $after
                     && $snapshot['available_minor'] === SignedMinor::subtract($variance, $after), 'gated_counted_capacity_mismatch');
-                if (! $replay) {
+                $bound = FinancialCollectionEvidenceRoutine::enabled();
+                if (! $replay && ! $bound) {
                     $proof = $this->audit->recordRequired('financial.counted_cash_allocated', [
                         'entity_type' => 'late_receipt_review', 'entity_id' => $reviewId, 'actor_user_id' => $actor->id,
                         'after' => $this->proof($row, $leg, $session, (int) $approval->id, $variance, $allocated),
@@ -105,9 +129,13 @@ final class GatedCountedCashWriter
                     $this->checkProof($proof, $row, $leg, $session, (int) $approval->id, $variance, $allocated);
                 }
                 $created = $this->registry->record($context, $uuid, [$leg], $now);
-                $this->need($created === ! $replay, 'gated_counted_operation_conflict');
+                $this->need($created === (! $replay && ! $bound), 'gated_counted_operation_conflict');
+                if (! $replay && $bound) {
+                    $proof = $this->event('financial.counted_cash_allocated', 'late_receipt_review', $reviewId);
+                    $this->checkProof($proof, $row, $leg, $session, (int) $approval->id, $variance, $allocated);
+                }
                 return ['review' => $result, 'transaction_id' => (int) $leg['source_id'],
-                    'allocation' => $snapshot, 'registry_created' => $created];
+                    'allocation' => $snapshot, 'registry_created' => ! $replay];
             });
     }
 
@@ -118,14 +146,23 @@ final class GatedCountedCashWriter
             && DB::transactionLevel() > 0;
     }
 
-    private function mutate(int $reviewId, string $uuid, callable $action): array
+    public function signedAuthorization(): ?array
+    {
+        $this->need($this->mutationIdentity !== null && DB::transactionLevel() > 0, 'gated_counted_mutation_scope');
+        FinancialWriteGate::currentContext();
+        return $this->signedAuthorization;
+    }
+
+    private function mutate(int $reviewId, string $uuid, ?array $authorization, callable $action): array
     {
         $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_counted_mutation_scope');
         $this->mutationIdentity = [$reviewId, $uuid];
+        $this->signedAuthorization = $authorization;
         try {
             return $action();
         } finally {
             $this->mutationIdentity = null;
+            $this->signedAuthorization = null;
         }
     }
 
@@ -144,6 +181,46 @@ final class GatedCountedCashWriter
         return ['capacity_minor' => $capacity, 'allocated_minor' => $allocated,
             'available_minor' => SignedMinor::subtract($capacity, $allocated),
             'source_coverage_verified' => false, 'closure_authorized' => false];
+    }
+
+    /** Revalidate the allocation sequence, then retain only decisions and
+     * registered effects belonging to the requested local cutoff.
+     * A late approval with a backdated posting is an explicit mismatch, not
+     * silently adopted into the earlier count disposition.
+     */
+    public function verifySessionThrough(int $sessionId, string $next): array
+    {
+        $end = new DateTimeImmutable($next, new \DateTimeZone('Asia/Aden'));
+        if ($end->format('Y-m-d') !== $next || now('Asia/Aden')->toDateString() < $next) {
+            throw new DomainException('gated_counted_cutoff_invalid');
+        }
+        $until = $end->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s');
+        $verified = $this->verifySession($sessionId);
+        $rows = [];
+        $allocated = 0;
+        foreach (DB::table('late_receipt_reviews')->where('cash_session_id', $sessionId)
+            ->where('status', 'approved')->where('settlement_method', 'already_counted')
+            ->orderBy('id')->lockForUpdate()->get() as $review) {
+            $proof = $this->event('financial.counted_cash_allocated', 'late_receipt_review', (int) $review->id);
+            $op = DB::table('financial_posting_operations')->where('operation_uuid', $review->sync_uuid)
+                ->lockForUpdate()->sole();
+            $beforeCutoff = $proof->getRawOriginal('occurred_at') < $until
+                && $review->decided_at !== null && $review->decided_at < $until;
+            if ($op->effective_on < $next && ! $beforeCutoff) {
+                throw new DomainException('gated_counted_post_cutoff_backdated_allocation');
+            }
+            if (! $beforeCutoff || $op->effective_on >= $next) continue;
+            $minor = Cash::positiveStored($review->amount, DB::getDriverName(), DecimalDomain::D12);
+            $allocated = SignedMinor::add($allocated, $minor);
+            $rows[] = ['review_id' => (int) $review->id, 'subscriber_id' => (int) $review->subscriber_id,
+                'payment_id' => (int) $review->payment_id, 'audit_id' => (int) $proof->id,
+                'operation_uuid' => $review->sync_uuid, 'amount_minor' => $minor,
+                'ledger_hash' => $proof->after['ledger_hash']];
+        }
+        $available = SignedMinor::subtract($verified['capacity_minor'], $allocated);
+        $this->need($available >= 0 && $allocated <= $verified['allocated_minor'], 'gated_counted_cutoff_invalid');
+        return ['capacity_minor' => $verified['capacity_minor'], 'allocated_minor' => $allocated,
+            'unallocated_minor' => $available, 'allocations' => $rows, 'closure_authorized' => false];
     }
 
     /** Scoped bidirectional audit; legacy approvals without proof are reported by refusal. */
@@ -347,7 +424,7 @@ final class GatedCountedCashWriter
             && (int) $row->collector_id === (int) $session->user_id
             && (int) $row->decided_by > 0 && (int) $row->decided_by !== (int) $row->collector_id
             && $row->payment_date >= $session->session_date->toDateString()
-            && $row->payment_date <= $session->closed_at->toDateString()
+            && $row->payment_date <= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString()
             && $row->bank_clearance_reference === null && (int) $row->payment_id > 0
             && ! DB::table('treasury_late_cash_receipts')->where('late_receipt_review_id', $row->id)->exists(),
             'gated_counted_allocation_identity');

@@ -28,11 +28,16 @@ final class HeldCashShadowReinstatement
             ->orderByDesc('id')->lockForUpdate()->get()->unique('credit_id');
         foreach ($anchors as $anchor) {
             $credit = DB::table('treasury_held_cash_credits')->where('id', $anchor->credit_id)->first();
-            $before = $this->afterAnchor($anchor, $credit, $revisionId, $createdRevision);
+            // The restricted allocation procedure writes the reduction atomically.
+            // Verify the entire history, including the newest revision, without
+            // allowing PHP to repair missing evidence through direct INSERT.
+            $restricted = FinancialCashControlRoutine::enabled();
+            $before = $this->afterAnchor($anchor, $credit, $revisionId, $createdRevision && ! $restricted);
             $revision = $this->revision($revisionId, $credit);
             $applied = $this->applied($revision, $credit);
             $after = min($before, $applied);
             if ($after === $before) continue;
+            $this->need(! $restricted, 'shadow_restore_missing_event');
             $this->need(DB::table('held_cash_shadow_reinstatements')->insert([
                 'journal_id' => $anchor->id, 'revision_id' => $revisionId,
                 'allocation_hash' => $revision->allocation_hash,

@@ -21,6 +21,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedCollectionWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $treasuryAuthorization = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -33,37 +34,52 @@ final class GatedCollectionWriter
     ) {}
 
     public function clearClaim(User $actor, int $id, int $statementId, int $lineId,
-        string $effectiveOn, string $reference, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $effectiveOn, string $reference, string $evidence, string $uuid, DateTimeImmutable $now, ?array $authorization = null): array
     {
-        return $this->write($actor, 'claim', $id, $statementId, $lineId, $effectiveOn, $uuid, $now,
+        return $this->write($actor, 'claim', $id, $statementId, $lineId, $effectiveOn, $uuid, $now, $reference, null, $evidence, $authorization,
             fn (User $locked) => $this->payments->clearNonCashClaim($locked, $id, $statementId, $lineId, $reference, $evidence, $this));
     }
 
     public function clearLateBank(User $actor, int $id, int $statementId, int $lineId,
-        string $effectiveOn, string $reviewReference, string $bankReference, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $effectiveOn, string $reviewReference, string $bankReference, string $evidence, string $uuid, DateTimeImmutable $now, ?array $authorization = null): array
     {
-        return $this->write($actor, 'late_bank', $id, $statementId, $lineId, $effectiveOn, $uuid, $now,
+        return $this->write($actor, 'late_bank', $id, $statementId, $lineId, $effectiveOn, $uuid, $now, $reviewReference, $bankReference, $evidence, $authorization,
             fn (User $locked) => $this->payments->clearLateNonCash($locked, $id, $statementId, $lineId, $reviewReference, $bankReference, $evidence, $this));
     }
 
     public function receiveLateCash(User $actor, int $id, int $accountId, string $receivedOn,
-        string $reference, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $reference, string $evidence, string $uuid, DateTimeImmutable $now, ?array $authorization = null): array
     {
-        return $this->write($actor, 'late_cash', $id, $accountId, null, $receivedOn, $uuid, $now,
+        return $this->write($actor, 'late_cash', $id, $accountId, null, $receivedOn, $uuid, $now, $reference, null, $evidence, $authorization,
             fn (User $locked) => $this->late->receiveCash($id, $locked, $accountId, $receivedOn, $reference, $evidence, $this));
     }
 
     private function write(User $actor, string $kind, int $id, int $destination, ?int $lineId,
-        string $date, string $uuid, DateTimeImmutable $now, callable $action): array
+        string $date, string $uuid, DateTimeImmutable $now, string $reference, ?string $bankReference,
+        string $evidence, ?array $authorization, callable $action): array
     {
         return $this->gate->withinOpenPeriod('water', $date, $now,
-            function (array $context) use ($actor, $kind, $id, $destination, $lineId, $uuid, $now, $action): array {
+            function (array $context) use ($actor, $kind, $id, $destination, $lineId, $uuid, $now, $reference, $bankReference, $evidence, $authorization, $action): array {
+                app(SubscriberFinancialWriteProtection::class)->requireActive();
+                app(TreasuryFinancialWriteProtection::class)->requireActive();
+                try {
+                    $active = app(CollectionEvidenceAuditProtection::class)->active()
+                        && app(CollectionEvidencePeriodProtection::class)->active()
+                        && app(FinancialEvidenceDestinationProtection::class)->active()
+                        && ($kind === 'late_cash' || (app(BankEvidencePeriodProtection::class)->active()
+                            && app(BankRangeDestinationProtection::class)->active()));
+                } catch (\LogicException $error) {
+                    throw new DomainException('collection_financial_write_protection_missing', 0, $error);
+                }
+                $this->need($active, 'collection_financial_write_protection_missing');
                 $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
                 // Scope, all prerequisite periods, issuance, then business rows.
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
                     'gated_collection_issuance_lock');
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                $actor = FinancialActorBoundary::lock($actor);
+                abort_if($actor->isDisabled(), 403);
+                $actor->setRelation('roles', $actor->roles()->lockForUpdate()->get());
                 app(TreasuryRegisterService::class)->authorize($actor);
                 $table = $kind === 'claim' ? 'noncash_collection_claims' : 'late_receipt_reviews';
                 $candidate = DB::table($table)->find($id);
@@ -86,6 +102,7 @@ final class GatedCollectionWriter
                     $this->need($statement !== null && $line !== null && $line->booked_on === $context['effective_on']
                         && (int) $line->treasury_account_id === (int) $statement->treasury_account_id
                         && in_array($claim->payment_method, ['check', 'bank_transfer'], true), 'gated_collection_effective_date');
+                    app(BankReconciliationService::class)->assertEvidenceRangeOpen($statement->from_date, $statement->to_date);
                     $accountId = (int) $statement->treasury_account_id;
                 }
                 $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
@@ -108,9 +125,24 @@ final class GatedCollectionWriter
                     && (int) $claim->payment_id === (int) $existing->id)
                     : ($operation === null && $existing === null && $claim->payment_id === null),
                     'gated_collection_operation_conflict');
+                $signed = null;
+                if (! $replay && ($authorization !== null || config('financial_candidate.signed_collection_settlements') === true)) {
+                    $this->need(DB::getDriverName() === 'mysql' && FinancialWriteGate::hasBoundWriter(),
+                        'settlement_independent_runtime_required');
+                    $this->need(is_string($authorization['permit'] ?? null)
+                        && preg_match('/\A[0-9a-f]{64}\z/', $authorization['permit']) === 1
+                        && is_string($authorization['issuer'] ?? null) && is_string($authorization['signature'] ?? null),
+                        'settlement_independent_permit_required');
+                    $document = app(CollectionSettlementDocument::class)->locked($actor, $kind, $id, $destination,
+                        $lineId, $context['effective_on'], $reference, $bankReference, $evidence);
+                    $proof = app(CollectionSettlementSignature::class)->verifyCurrent($document,
+                        $authorization['issuer'], $authorization['signature']);
+                    $signed = ['permit' => $authorization['permit'],
+                        'payload' => CollectionSettlementPermitIssuer::payload($proof), 'decision_evidence' => trim($evidence)];
+                }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
-                $result = $this->mutate($kind, $id, $uuid, fn () => $action($actor));
+                $result = $this->mutate($kind, $id, $uuid, $signed, fn () => $action($actor));
                 $decision = $kind === 'claim' ? $result['claim'] : $result['review'];
                 $posting = $kind === 'late_cash' ? $result['posting'] : $result['bank']['posting'];
                 $payment = Payment::query()->lockForUpdate()->findOrFail($decision['payment_id']);
@@ -135,8 +167,9 @@ final class GatedCollectionWriter
                     }
                 }
                 $created = $this->registry->record($context, $uuid, $legs, $now);
-                $this->need($created === ! $replay, 'gated_collection_operation_conflict');
-                return $result + ['transaction_id' => (int) $entry->id, 'registry_created' => $created];
+                $atomic = FinancialWriteGate::hasBoundWriter();
+                $this->need($created === (! $replay && ! $atomic), 'gated_collection_operation_conflict');
+                return $result + ['transaction_id' => (int) $entry->id, 'registry_created' => ! $replay];
             });
     }
 
@@ -146,14 +179,25 @@ final class GatedCollectionWriter
         return $this->mutationIdentity === [$kind, $id, $uuid] && DB::transactionLevel() > 0;
     }
 
-    private function mutate(string $kind, int $id, string $uuid, callable $action): array
+    /** Only available while executing the exact guarded mutation. */
+    public function treasuryAuthorization(): ?array
+    {
+        $this->need($this->mutationIdentity !== null && DB::transactionLevel() > 0,
+            'gated_collection_mutation_scope');
+        FinancialWriteGate::currentContext();
+        return $this->treasuryAuthorization;
+    }
+
+    private function mutate(string $kind, int $id, string $uuid, ?array $authorization, callable $action): array
     {
         $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_collection_mutation_scope');
         $this->mutationIdentity = [$kind, $id, $uuid];
+        $this->treasuryAuthorization = $authorization;
         try {
             return $action();
         } finally {
             $this->mutationIdentity = null;
+            $this->treasuryAuthorization = null;
         }
     }
 

@@ -247,7 +247,8 @@ class User extends Authenticatable implements FilamentUser, HasAvatar
 
     public function canAccessPanel(Panel $panel): bool
     {
-        return ! $this->isCurrentlyDisabled();
+        return ! $this->isCurrentlyDisabled()
+            && (config('database.financial_admin_bridge_worker')!==true || $this->hasRole('super_admin'));
     }
 
     public function isAdmin(): bool

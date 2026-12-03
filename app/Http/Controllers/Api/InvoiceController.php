@@ -159,6 +159,7 @@ class InvoiceController extends ApiController
 
     public function store(Request $request)
     {
+        abort(403, 'manual_invoice_issue_disabled');
         $this->authorizeApi(Invoice::class, 'create');
         $data = $request->validate([
             'subscriber_id' => ['required', 'integer', 'exists:subscribers,id'],
@@ -177,11 +178,12 @@ class InvoiceController extends ApiController
         // The server issues from locked, unbilled readings and approved tariffs.
         return $this->generateResponse(fn () => app(\App\Services\ProspectiveInvoiceEntry::class)->issue(
             $request->user(), $subscriber, $meter, $data['notes'] ?? null, $data['operation_uuid'] ?? null
-        ), config('financial_candidate.invoices') === true || isset($data['operation_uuid']));
+        ), app(\App\Services\ProspectiveInvoiceEntry::class)->enabled() || isset($data['operation_uuid']));
     }
 
     public function update(Request $request, int $id)
     {
+        abort(403, 'manual_invoice_edit_disabled');
         $this->authorizeApi(Invoice::class, 'update');
         $invoice = Invoice::findOrFail($id);
         $data = $request->validate([
@@ -263,6 +265,7 @@ class InvoiceController extends ApiController
 
     public function correctHistorical(Request $request, int $id)
     {
+        abort(403, 'historical_invoice_correction_disabled');
         $data = $request->validate([
             'readings' => ['sometimes', 'required', 'array', 'min:1', 'max:1000'],
             'readings.*' => ['required', 'array:reading_id,corrected_units'],
@@ -289,10 +292,10 @@ class InvoiceController extends ApiController
     {
         $this->authorizeApi(Invoice::class, 'delete');
         $data = $request->validate(['reason' => ['required', 'string', 'min:10', 'max:1000'],
-            'operation_uuid' => ['nullable', 'uuid']]);
+            'operation_uuid' => ['nullable', 'uuid'], 'invoice_permit'=>['nullable','string','regex:/\A[0-9a-f]{64}\z/']]);
         $invoice = app(\App\Services\ProspectiveInvoiceEntry::class)->cancel(
             $request->user(), Invoice::findOrFail($id), $data['reason'], $data['operation_uuid'] ?? null,
-            $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api'
+            $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api', $data['invoice_permit'] ?? null
         );
         return response()->json(['message' => 'تم إلغاء الفاتورة بحركة عكسية.', 'invoice' => $this->decorate($invoice)]);
     }
@@ -384,6 +387,7 @@ class InvoiceController extends ApiController
 
     public function generateMeterInvoice(Request $request)
     {
+        abort(403, 'manual_invoice_issue_disabled');
         $this->authorizeApi(Invoice::class, 'create');
         $data = $request->validate([
             'subscriber_id' => ['required', 'integer', 'exists:subscribers,id'],
@@ -394,7 +398,7 @@ class InvoiceController extends ApiController
         $meter = Meter::with('subscriber')->where('subscriber_id', $data['subscriber_id'])->findOrFail($data['meter_id']);
         return $this->generateResponse(fn () => app(\App\Services\ProspectiveInvoiceEntry::class)->issue(
             $request->user(), $meter->subscriber, $meter, $data['notes'] ?? null, $data['operation_uuid'] ?? null
-        ), config('financial_candidate.invoices') === true || isset($data['operation_uuid']));
+        ), app(\App\Services\ProspectiveInvoiceEntry::class)->enabled() || isset($data['operation_uuid']));
     }
 
     public function pay(Request $request, int $id, PaymentService $paymentService)
@@ -416,6 +420,7 @@ class InvoiceController extends ApiController
 
     public function recalculate(int $id, PaymentService $paymentService)
     {
+        abort(403, 'manual_invoice_recalculation_disabled');
         $this->authorizeApi(Invoice::class, 'update');
         $subscriberId = Invoice::findOrFail($id)->subscriber_id;
         $invoice = DB::transaction(function () use ($id, $subscriberId) {
@@ -449,6 +454,7 @@ class InvoiceController extends ApiController
 
     public function bulkRecalculate(Request $request, PaymentService $paymentService)
     {
+        abort(403, 'manual_invoice_recalculation_disabled');
         $this->authorizeApi(Invoice::class, 'update');
         $data = $request->validate([
             'ids' => ['nullable', 'array', 'min:1'],
@@ -519,6 +525,7 @@ class InvoiceController extends ApiController
             'sync_uuid' => ['nullable', 'uuid'],
             'cash_session_id' => ['nullable', 'integer', 'min:1'],
             'deferred_sync' => ['sometimes', 'boolean'],
+            'cash_permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
         try {
             $entry = app(\App\Services\ProspectiveCashReceiptEntry::class);

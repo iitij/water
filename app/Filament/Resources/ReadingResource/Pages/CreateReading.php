@@ -44,9 +44,30 @@ class CreateReading extends CreateRecord
      * A user may leave a Filament form open while another device replaces
      * the meter; form pre-validation alone cannot protect that race.
      */
+    public static function delegate(array $data): Reading
+    {
+        \Illuminate\Support\Facades\Gate::authorize('create',Reading::class);
+        try {
+            $result=app(\App\Services\FinancialAdminBridge::class)->execute('reading_observation',(int)$data['meter_id'],[
+                'sync_uuid'=>$data['sync_uuid'],'reading_date'=>$data['reading_date'],
+                'current_reading'=>(string)$data['current_reading'],'notes'=>$data['notes']??null,'image_base64'=>null]);
+            $reading=Reading::query()->where('sync_uuid',$data['sync_uuid'])->findOrFail($result['reading']['id']);
+            if ($result['invoice_issued']===true) {
+                \Filament\Notifications\Notification::make()->title('تم إصدار الفاتورة تلقائياً')->success()->send();
+            } elseif (!empty($result['invoice_error'])) {
+                \Filament\Notifications\Notification::make()->title('تم حفظ القراءة وتعذر إصدار الفاتورة')->warning()->send();
+            }
+            return $reading;
+        } catch (\DomainException $error) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['data'=>$error->getMessage()]);
+        }
+    }
+
     protected function handleRecordCreation(array $data): Model
     {
+        if (config('database.financial_admin_bridge_worker')===true) return self::delegate($data);
         return DB::transaction(function () use ($data): Model {
+            app(\App\Services\ReadingObservationFence::class)->lock();
             $subscriberId = Meter::findOrFail((int) $data['meter_id'])->subscriber_id;
             \App\Models\Subscriber::query()->lockForUpdate()->findOrFail($subscriberId);
             $meter = Meter::query()->lockForUpdate()->findOrFail((int) $data['meter_id']);

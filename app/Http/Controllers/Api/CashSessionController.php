@@ -87,6 +87,15 @@ class CashSessionController extends ApiController
         ]);
     }
 
+    private function authority(User $actor,string $operation,array $args,string $subject,?string $permit): ?string
+    {
+        try {
+            return app(\App\Services\ReadingInvoiceAuthorityClient::class)->evidenceOperation($actor,$operation,$args,$subject,$permit);
+        } catch (\DomainException $error) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(),$error);
+        }
+    }
+
     public function store(Request $request)
     {
         $user = $request->user();
@@ -94,15 +103,21 @@ class CashSessionController extends ApiController
 
         $data = $request->validate([
             'opening_amount' => ['nullable', 'numeric', 'min:0', 'max:100000000'],
+            'lifecycle_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'square_id' => ['nullable', 'integer', 'exists:squares,id'],
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
+        $permit=$this->authority($user,'cash_session_open',[
+            'amount'=>(string)($data['opening_amount']??0),'square_id'=>isset($data['square_id'])?(int)$data['square_id']:null,
+            'notes'=>$data['notes']??null,
+        ],(string)$user->id,$data['lifecycle_permit']??null);
         $session = $this->sessions->open(
             $user,
             ($data['opening_amount'] ?? 0),
             $data['square_id'] ?? null,
             $data['notes'] ?? null,
+            $permit,
         );
 
         return response()->json([
@@ -127,13 +142,19 @@ class CashSessionController extends ApiController
 
         $data = $request->validate([
             'counted_amount' => ['required', 'numeric', 'min:0', 'max:100000000'],
+            'lifecycle_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'notes' => ['nullable', 'string', 'max:1000'],
         ]);
 
+        $permit=$session->isOpen()?$this->authority($user,'cash_session_close',[
+            'id'=>$id,'amount'=>(string)$data['counted_amount'],'notes'=>$data['notes']??null,
+        ],(string)$id,$data['lifecycle_permit']??null):($data['lifecycle_permit']??null);
         $session = $this->sessions->close(
             $session,
             $data['counted_amount'],
             $data['notes'] ?? null,
+            $user,
+            $permit,
         );
 
         return response()->json([
@@ -149,6 +170,7 @@ class CashSessionController extends ApiController
 
         $data = $request->validate([
             'approve' => ['required', 'boolean'],
+            'decision_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
             'notes' => [
                 Rule::requiredIf(fn () => ! $request->boolean('approve')),
                 'nullable', 'string', 'max:1000',
@@ -156,11 +178,15 @@ class CashSessionController extends ApiController
             ],
         ]);
 
+        $permit=$session->isClosed()?$this->authority($request->user(),'cash_session_decision',[
+            'id'=>$id,'approve'=>(bool)$data['approve'],'notes'=>$data['notes']??null,
+        ],(string)$id,$data['decision_permit']??null):($data['decision_permit']??null);
         $session = $this->sessions->decide(
             $session,
             (bool) $data['approve'],
             $request->user(),
             $data['notes'] ?? null,
+            $permit,
         );
 
         return response()->json([
@@ -235,10 +261,11 @@ class CashSessionController extends ApiController
         $data = $request->validate([
             'amount' => ['required', 'numeric', 'min:0.01', 'max:999999999999.99'],
             'reference' => ['required', 'string', 'max:150'],
-            'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'received_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'treasury_account_id' => ['nullable', 'integer', 'min:1'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'handover_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
         return response()->json($entry->receive($request->user(), CashSession::findOrFail($id), $data));
     }

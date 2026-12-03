@@ -19,12 +19,14 @@ final class FinancialCloseCoordinator
     public function __construct(
         private readonly FinancialClosePolicy $policy,
         private readonly FinancialCloseProofSource $proof,
+        private readonly ?FinancialClosePrivilegeVerification $privilegeVerification = null,
     ) {}
 
     /** Execute only from a trusted server-side caller, never request facts. */
     public function execute(string $scope, string $month, string $action, int $actorId, array $command, DateTimeImmutable $now): array
     {
-        $this->need(DB::connection()->transactionLevel() === 0, 'close_requires_outer_gate');
+        $boundary = app(FinancialCloseExecutionBoundary::class);
+        $identity = $boundary->enter();
         $this->need(preg_match('/\A[a-z0-9_-]{1,64}\z/', $scope) === 1 && $actorId > 0, 'close_identity');
         $allowed = match ($action) {
             'freeze' => ['reason', 'uuid', 'version'],
@@ -41,11 +43,24 @@ final class FinancialCloseCoordinator
             'action' => $action, 'actor' => $actorId, 'command' => $command]);
         $hash = hash('sha256', $bytes);
 
-        return DB::transaction(function () use ($scope, $month, $action, $actorId, $command, $now, $bytes, $hash): array {
+        app(FinancialConnectionIntegrity::class)->requireActive();
+        return $identity[0]->transaction(function () use ($scope, $month, $action, $actorId, $command, $now, $bytes, $hash, $boundary, $identity): array {
+            $boundary->assertLocked($identity);
             $gate = DB::table('financial_scopes')->where('scope_key', $scope)->lockForUpdate()->first();
             $this->need($gate && $gate->scope_key === $scope && $gate->mode === 'ACTIVE'
                 && $gate->currency === 'YER' && $gate->timezone === 'Asia/Aden'
                 && (string) $gate->calendar_version === '1', 'close_scope_inactive');
+            $this->need(app(LedgerProtection::class)->active(), 'close_ledger_protection_missing');
+            $this->need(app(FinancialCloseJournalProtection::class)->active(), 'close_journal_protection_missing');
+            $this->need(app(FinancialPostingRegistryProtection::class)->active(), 'close_registry_protection_missing');
+            $this->need(app(FinancialSourceInsertProtection::class)->active(), 'close_source_insert_protection_missing');
+            // A missing evidence guard must not be mistaken for complete proof.
+            // Keep abort available to recover from a freeze when an unrelated
+            // evidence guard is missing; the core journal guards still apply.
+            if ($action !== 'abort') {
+                $guards = app(FinancialGuardInventory::class)->inspect();
+                $this->need(! in_array(false, $guards, true), 'close_evidence_protection_missing');
+            }
             $epoch = $this->counter($gate->fence_epoch);
             $base = $this->policy->open($scope, $month, $gate->timezone);
             $period = DB::table('financial_periods')->where('scope_key', $scope)
@@ -67,14 +82,39 @@ final class FinancialCloseCoordinator
                     && $existing->command_bytes === $bytes && hash_equals($hash, $existing->command_hash)
                     && isset($history[$command['uuid']]), 'close_replay_conflict');
                 if ($action === 'approve') {
-                    $evidence = $this->proof->evidence('approve_replay', $state, $actorId);
+                    $evidence = $this->proof instanceof FinancialCloseReadinessProofSource
+                        ? $this->proof->withVerifiedContext((int) $period->id, 'approve_replay', $actorId, $now, false,
+                            fn () => $this->proof->evidence('approve_replay', $state, $actorId))
+                        : $this->proof->evidence('approve_replay', $state, $actorId);
                     $this->need(($evidence['facts']['persisted_effects_verified'] ?? null) === true
                         && $state['state'] === 'CLOSED', 'close_replay_effects_unverified');
                 }
+                app(FinancialConnectionIntegrity::class)->requireActive();
+                $boundary->assertLocked($identity);
                 return ['replayed' => true, 'result' => $history[$command['uuid']], 'current_state' => $state['state']];
             }
 
-            $evidence = $this->proof->evidence($action, $state, $actorId);
+            // The verifier is an additional, server-side prerequisite.
+            // It never supplies facts or replaces the business proof.
+            // Abort remains available for independent emergency recovery.
+            $privilegesVerified = false;
+            if ($action !== 'abort') {
+                // Only disposable test fixtures may supply synthetic business
+                // proof without a signed privilege challenge. The actual
+                // readiness adapter never receives that exception.
+                $syntheticFixture = app()->environment('testing')
+                    && ! ($this->proof instanceof FinancialCloseReadinessProofSource);
+                $this->need($syntheticFixture || $this->privilegeVerification !== null,
+                    'close_privilege_verification_required');
+                if ($this->privilegeVerification !== null) {
+                    $this->privilegeVerification->requireLocked((int) $period->id, $action, $actorId, $command, $now, $identity);
+                    $privilegesVerified = true;
+                }
+            }
+            $evidence = $this->proof instanceof FinancialCloseReadinessProofSource
+                ? $this->proof->withVerifiedContext((int) $period->id, $action, $actorId, $now, $privilegesVerified,
+                    fn () => $this->proof->evidence($action, $state, $actorId))
+                : $this->proof->evidence($action, $state, $actorId);
             $this->need(is_array($evidence['facts'] ?? null), 'close_proof_missing');
             $facts = array_replace($evidence['facts'], [
                 'scope' => $scope, 'authorized' => $capability, 'actor' => $actorId,
@@ -89,6 +129,7 @@ final class FinancialCloseCoordinator
                 'abort' => $this->policy->abort($state, $command, $facts, $now),
             };
             $this->need($next['version'] === $state['version'] + 1, 'close_version_did_not_advance');
+            $boundary->assertLocked($identity);
             $resultBytes = $this->encode($next);
             DB::table('financial_close_commands')->insert([
                 'command_uuid' => $command['uuid'], 'period_id' => $period->id,
@@ -122,6 +163,8 @@ final class FinancialCloseCoordinator
                         'active_freeze_uuid' => $action === 'freeze' ? $next['attempt']['uuid'] : null,
                     ]) === 1, 'close_scope_update');
             }
+            app(FinancialConnectionIntegrity::class)->requireActive();
+            $boundary->assertLocked($identity);
             return ['replayed' => false, 'result' => $next, 'current_state' => $next['state']];
         }, 1);
     }

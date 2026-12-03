@@ -47,9 +47,26 @@ final class DocumentSequenceService
             throw new RuntimeException('Document sequences require 64-bit integers.');
         }
 
+        FinancialWriteGate::requireConfiguredRuntimeContext();
         $db = DB::connection();
         $key = ['kind' => $kind, 'period' => $period];
         $prefix = $kind.'-'.$period.'-';
+
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            if (! app(FinancialDocumentSequenceProtection::class)->active()) {
+                throw new \DomainException('financial_document_sequence_protection_missing');
+            }
+            // The gate already holds the scope lock. Propose without mutation;
+            // the source INSERT trigger advances the sequence atomically.
+            $row = $db->table('document_sequences')->where($key)->lockForUpdate()->first();
+            $last = $row === null ? 0 : $this->parseNumber((string) $row->last_number);
+            if ($last === 0) $last = $this->legacyMaximum($db, $table, $column, $prefix);
+            if ($last >= self::MAX_NUMBER) throw new OverflowException('Document sequence exhausted.');
+            $next = $last + 1;
+            $document = $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+            FinancialWriteGate::recordDocumentReservation($kind, $period, $next, $document);
+            return $document;
+        }
 
         return $db->transaction(function () use ($db, $key, $prefix, $table, $column): string {
             // UPSERT takes an exclusive duplicate-key lock on MySQL, unlike
@@ -76,7 +93,9 @@ final class DocumentSequenceService
                 throw new RuntimeException('Sequence update did not affect exactly one row.');
             }
 
-            return $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+            $document = $prefix.str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+            FinancialWriteGate::recordDocumentReservation($key['kind'], $key['period'], $next, $document);
+            return $document;
         }, $db->transactionLevel() === 0 ? 3 : 1);
     }
 

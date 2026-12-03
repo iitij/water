@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../../../core/database/app_database.dart';
 import '../../../../core/utils/compound_search_parser.dart';
@@ -10,11 +11,14 @@ class MetersRepositoryImpl implements MetersRepository {
   MetersRepositoryImpl({
     required Dio dio,
     required AppDatabase database,
+    Uuid uuid = const Uuid(),
   })  : _database = database,
-        _remote = MetersRemoteDataSource(dio);
+        _remote = MetersRemoteDataSource(dio),
+        _uuid = uuid;
 
   final AppDatabase _database;
   final MetersRemoteDataSource _remote;
+  final Uuid _uuid;
 
   @override
   Future<List<Meter>> getMeters({
@@ -199,7 +203,17 @@ class MetersRepositoryImpl implements MetersRepository {
 
   @override
   Future<Meter> saveMeter(MeterDraft draft, {int? meterId}) async {
-    final response = await _remote.saveMeter(draft.toJson(), meterId: meterId);
+    final payload = Map<String, dynamic>.from(draft.toJson())
+      ..remove('balance')
+      ..remove('removed_at');
+    if (meterId == null) {
+      payload['initial_reading'] = (draft.initialReading ?? 0).toStringAsFixed(2);
+      payload['installed_at'] ??=
+          DateTime.now().toIso8601String().split('T').first;
+      final suppliedUuid = draft.syncUuid?.trim() ?? '';
+      payload['sync_uuid'] = suppliedUuid.isNotEmpty ? suppliedUuid : _uuid.v4();
+    }
+    final response = await _remote.saveMeter(payload, meterId: meterId);
     final meter = Meter.fromJson(response);
     if (meter.id > 0) await _database.cacheMeters([response]);
     return meter;
@@ -213,15 +227,44 @@ class MetersRepositoryImpl implements MetersRepository {
     required String removedAt,
     required double initialReading,
     int? pathNumber,
+    int? subscriberId,
+    String? installedAt,
+    String status = 'active',
+    String? syncUuid,
   }) async {
-    final result = await _remote.replaceMeter(meterId, {
+    var effectiveSubscriberId = subscriberId;
+    if (effectiveSubscriberId == null || effectiveSubscriberId <= 0) {
+      final cached = await _database.getCachedMeter(meterId);
+      effectiveSubscriberId = _asInt(cached?['subscriber_id']);
+    }
+    if (effectiveSubscriberId == null || effectiveSubscriberId <= 0) {
+      final remote = await _remote.fetchMeter(meterId);
+      effectiveSubscriberId = _asInt(
+        remote['subscriber_id'] ??
+            (remote['subscriber'] is Map
+                ? (remote['subscriber'] as Map)['id']
+                : null),
+      );
+    }
+    if (effectiveSubscriberId == null || effectiveSubscriberId <= 0) {
+      throw StateError('تعذر تحديد المشترك المالك للعداد قبل الاستبدال.');
+    }
+
+    final installedDate = (installedAt?.trim().isNotEmpty ?? false)
+        ? installedAt!.trim()
+        : removedAt;
+    final suppliedUuid = syncUuid?.trim() ?? '';
+    final result = await _remote.replaceMeter(meterId, <String, dynamic>{
+      'subscriber_id': effectiveSubscriberId,
+      'old_meter_id': meterId,
+      'unique_code': uniqueCode.trim(),
+      'path_number': pathNumber,
+      'initial_reading': initialReading.toStringAsFixed(2),
+      'installed_at': installedDate,
+      'status': status,
+      'sync_uuid': suppliedUuid.isNotEmpty ? suppliedUuid : _uuid.v4(),
       'removed_at': removedAt,
-      'reason': reason,
-      'new_meter': {
-        'unique_code': uniqueCode.trim(),
-        'path_number': pathNumber,
-        'initial_reading': initialReading,
-      },
+      'reason': reason.trim(),
     });
     final current = result['current_meter'];
     if (current is! Map) {

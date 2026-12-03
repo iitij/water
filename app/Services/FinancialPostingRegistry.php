@@ -37,7 +37,38 @@ final class FinancialPostingRegistry
         $date = DateTimeImmutable::createFromFormat('!Y-m-d', $context['effective_on'], new DateTimeZone('UTC'));
         $this->need($date !== false && $date->format('Y-m-d') === $context['effective_on'], 'posting_date');
 
+        // The transaction and a plausible context are not a capability.
+        // Require the actual gate on this connection and its exact date/fence.
+        try {
+            $active = FinancialWriteGate::currentContext();
+        } catch (DomainException $error) {
+            throw new DomainException('posting_registry_requires_outer_gate', 0, $error);
+        }
+        $this->need($context === $active, 'posting_gate_context_mismatch');
+        app(FinancialConnectionIntegrity::class)->requireActive();
+
+        $this->need(app(FinancialPostingRegistryProtection::class)->active(), 'posting_registry_protection_missing');
+        $this->need(app(RegistryPayloadMembershipProtection::class)->active(), 'posting_registry_payload_protection_missing');
+        $this->need(app(RegistryOperationEnvelopeProtection::class)->active(), 'posting_registry_envelope_protection_missing');
         $canonicalLegs = $this->legs($legs);
+        // Generic legs are useful in disposable registry-format tests only.
+        // A real worker must use a source family and leg with a concrete
+        // verifier; otherwise it could persist an operation that prevents
+        // subsequent close certification. Raw SQL remains separately audited.
+        if (FinancialWriteGate::hasBoundWriter()) {
+            $supported = [
+                'ledger_transaction' => ['subscriber'],
+                'treasury_posting' => ['treasury'],
+                'treasury_opening' => ['opening'],
+                'held_cash_assignment' => ['identified_liability', 'unidentified_liability'],
+                'held_cash_payout' => ['identified_liability', 'treasury'],
+                'held_cash_credit' => ['identified_liability'],
+            ];
+            foreach ($canonicalLegs as $leg) {
+                $this->need(in_array($leg['leg'], $supported[$leg['source_type']] ?? [], true),
+                    'posting_source_family_unverified');
+            }
+        }
         $payload = [
             'format' => 1, 'operation_uuid' => $uuid, 'scope' => $context['scope'],
             'period_id' => $context['period_id'], 'effective_on' => $context['effective_on'],
@@ -48,7 +79,7 @@ final class FinancialPostingRegistry
         $hash = hash('sha256', $bytes);
 
         // A savepoint makes the registry itself atomic if an outer caller catches an exception.
-        return DB::transaction(function () use ($context, $uuid, $canonicalLegs, $bytes, $hash, $recordedAt): bool {
+        $created = DB::transaction(function () use ($context, $uuid, $canonicalLegs, $bytes, $hash, $recordedAt): bool {
             $gate = DB::table('financial_scopes')->where('scope_key', $context['scope'])->lockForUpdate()->first();
             $this->need($gate && $gate->scope_key === $context['scope'] && $gate->mode === 'ACTIVE'
                 && $gate->active_freeze_uuid === null && $gate->currency === 'YER'
@@ -60,6 +91,9 @@ final class FinancialPostingRegistry
                 && $context['effective_on'] >= $period->start_on && $context['effective_on'] < $period->next_on
                 && $context['effective_on'] <= $recordedAt->setTimezone(new DateTimeZone($gate->timezone))->format('Y-m-d'), 'posting_period_changed');
 
+            $this->need(! DB::table('financial_period_closures')->where('period_id', $period->id)->lockForUpdate()->first()
+                && ! DB::table('financial_close_commands')->where('period_id', $period->id)
+                    ->where('action', 'approve')->lockForUpdate()->first(), 'posting_period_permanently_closed');
             $existing = DB::table('financial_posting_operations')->where('operation_uuid', $uuid)->lockForUpdate()->first();
             if ($existing) {
                 $this->need($existing->operation_uuid === $uuid && $existing->scope_key === $context['scope']
@@ -81,6 +115,12 @@ final class FinancialPostingRegistry
                 return false;
             }
 
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                // The bound operation's atomic SQL parent must already have
+                // persisted the complete envelope and every source leg. A PHP
+                // caller can verify an exact replay, never repair a missing one.
+                throw new DomainException('financial_atomic_registry_required');
+            }
             DB::table('financial_posting_operations')->insert([
                 'operation_uuid' => $uuid, 'period_id' => $context['period_id'], 'scope_key' => $context['scope'],
                 'effective_on' => $context['effective_on'], 'fence_epoch' => $context['epoch'],
@@ -94,6 +134,10 @@ final class FinancialPostingRegistry
             }
             return true;
         }, 1);
+        if ($created) {
+            FinancialWriteGate::recordRegistryWrite($context, $uuid, $hash, count($canonicalLegs));
+        }
+        return $created;
     }
 
     /**
@@ -113,6 +157,9 @@ final class FinancialPostingRegistry
         $this->need($period && $period->scope_key === $scope
             && in_array($period->state, ['OPEN', 'FROZEN', 'CLOSED'], true), 'posting_period_changed');
 
+        $this->need(app(FinancialPostingRegistryProtection::class)->active(), 'posting_registry_protection_missing');
+        $this->need(app(RegistryPayloadMembershipProtection::class)->active(), 'posting_registry_payload_protection_missing');
+        $this->need(app(RegistryOperationEnvelopeProtection::class)->active(), 'posting_registry_envelope_protection_missing');
         $epoch = $this->exactCounter($gate->fence_epoch);
         $version = $this->exactCounter($period->version);
         $expected = app(\App\Support\FinancialClosePolicy::class)->open($scope, $period->month, $gate->timezone);

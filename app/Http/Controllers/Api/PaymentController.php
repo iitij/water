@@ -102,6 +102,7 @@ class PaymentController extends ApiController
             'sync_uuid' => ['nullable', 'uuid'],
             'cash_session_id' => ['nullable', 'integer', 'min:1'],
             'deferred_sync' => ['sometimes', 'boolean'],
+            'cash_permit' => ['sometimes', 'required', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
         $subscriber = Subscriber::findOrFail($data['subscriber_id']);
         if (! empty($data['invoice_id']) && ! Invoice::where('id', $data['invoice_id'])->where('subscriber_id', $subscriber->id)->exists()) {
@@ -182,6 +183,7 @@ class PaymentController extends ApiController
             'reason' => ['required', 'string', 'min:10', 'max:1000'],
             'operation_uuid' => ['nullable', 'uuid'],
             'intent_uuid' => ['nullable', 'uuid'],
+            'void_permit' => ['nullable', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
         ]);
 
         $intent = isset($data['intent_uuid']) ? strtolower($data['intent_uuid']) : null;
@@ -191,9 +193,26 @@ class PaymentController extends ApiController
             'يجب تأكيد طلب الإلغاء عبر اتصال مباشر ومعرّف عملية صالح.');
         $payment = Payment::findOrFail($id);
         $result = $candidate
-            ? $this->voidCandidateCall(fn () => app(\App\Services\GatedReceiptVoidWriter::class)->request(
-                $request->user(), $id, (string) $data['reason'], now()->toDateTimeImmutable(),
-                isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null, $intent))
+            ? $this->voidCandidateCall(function () use ($request,$id,$data,$intent,$payment,$paymentService) {
+                $uuid=isset($data['operation_uuid'])?strtolower($data['operation_uuid']):null;
+                $permit=$data['void_permit']??null;
+                $client=app(\App\Services\ReadingInvoiceAuthorityClient::class);
+                if ($permit===null && $client->available() && !$payment->isVoided() && !$payment->hasPendingVoidRequest()) {
+                    if ($intent!==null && $uuid!==null) throw new \DomainException('gated_void_intent_conflict');
+                    if ($paymentService->requiresVoidApproval($payment)) {
+                        if ($intent===null) throw new \DomainException('gated_void_pending_no_posting_uuid');
+                        $permit=$client->financialOperation($request->user(),'receipt_void_request',[
+                            'id'=>$id,'uuid'=>$intent,'reason'=>$data['reason'],
+                        ]);
+                    } else {
+                        $permit=$client->forNewOperation($request->user(),'receipt_void',[
+                            'id'=>$id,'uuid'=>$intent??$uuid,'reason'=>$data['reason'],'notes'=>null,'request_id'=>null,
+                        ],null);
+                    }
+                }
+                return app(\App\Services\GatedReceiptVoidWriter::class)->request(
+                    $request->user(),$id,(string)$data['reason'],now()->toDateTimeImmutable(),$uuid,$intent,$permit);
+            })
             : $paymentService->requestVoid(
                 $payment, (string) $data['reason'], $request->user()->id,
                 $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api',
@@ -274,17 +293,29 @@ class PaymentController extends ApiController
             'notes' => ['nullable', 'string', 'max:1000'],
             ...($candidate ? [
                 'request_id' => ['required', 'integer', 'min:1'],
+                'void_permit' => ['nullable', 'string', 'regex:/\A[0-9a-f]{64}\z/'],
                 'operation_uuid' => [\Illuminate\Validation\Rule::requiredIf($request->boolean('approve')), 'nullable', 'uuid'],
             ] : []),
         ]);
 
         $payment = Payment::findOrFail($id);
         $payment = $candidate
-            ? $this->voidCandidateCall(fn () => app(\App\Services\GatedReceiptVoidWriter::class)->decide(
-                $request->user(), $id, (bool) $data['approve'], $data['notes'] ?? null,
-                now()->toDateTimeImmutable(),
-                isset($data['operation_uuid']) ? strtolower($data['operation_uuid']) : null,
-                (int) $data['request_id']))['payment']
+            ? $this->voidCandidateCall(function () use ($request,$id,$data,$payment) {
+                $uuid=isset($data['operation_uuid'])?strtolower($data['operation_uuid']):null;
+                $permit=$data['void_permit']??null;
+                $client=app(\App\Services\ReadingInvoiceAuthorityClient::class);
+                if ($permit===null && $client->available() && $payment->hasPendingVoidRequest()) {
+                    $permit=$data['approve']
+                        ? $client->forNewOperation($request->user(),'receipt_void',[
+                            'id'=>$id,'uuid'=>$uuid,'reason'=>(string)$payment->void_request_reason,
+                            'notes'=>$data['notes']??null,'request_id'=>(int)$data['request_id'],
+                        ],null)
+                        : $client->rejection($request->user(),$id,(int)$data['request_id'],$data['notes']??null);
+                }
+                return app(\App\Services\GatedReceiptVoidWriter::class)->decide(
+                    $request->user(),$id,(bool)$data['approve'],$data['notes']??null,now()->toDateTimeImmutable(),
+                    $uuid,(int)$data['request_id'],$permit);
+            })['payment']
             : $paymentService->decideVoidRequest(
                 $payment, (bool) $data['approve'], $request->user(), $data['notes'] ?? null,
                 $request->header('X-Client-Source') === 'mobile' ? 'mobile' : 'api',
@@ -309,12 +340,13 @@ class PaymentController extends ApiController
             'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,2'],
             'disbursement_reference' => ['required', 'string', 'min:3', 'max:150'],
             'method' => ['required', 'in:treasury_cash,bank_transfer'],
-            'disbursed_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:today'],
+            'disbursed_on' => ['required', 'date_format:Y-m-d', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'reason' => ['required', 'string', 'min:10', 'max:1000'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'disbursement_confirmed' => ['required', 'accepted'],
             'treasury_account_id' => ['nullable', 'integer', 'min:1'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'refund_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         return response()->json(app(\App\Services\ProspectiveRefundEntry::class)->record(
             $request->user(), Payment::findOrFail($id), $data));
@@ -328,6 +360,7 @@ class PaymentController extends ApiController
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
             'no_new_cash_movement' => ['required', 'accepted'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'transfer_permit' => ['nullable','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
         return response()->json(app(\App\Services\ProspectiveSubscriberTransferEntry::class)->transfer(
             $request->user(), Payment::findOrFail($id), $data));
@@ -461,7 +494,7 @@ class PaymentController extends ApiController
     /** Explicitly restricted candidate; never activate in a production environment. */
     private function prospectiveVoidApi(): bool
     {
-        if (config('financial_candidate.void_api') !== true) return false;
+        if (\App\Services\FinancialCandidateEntryPolicy::useLegacyFallback('void_api')) return false;
         abort_unless(app()->environment(['testing', 'staging']), 503, 'مسار الاختبار المالي غير متاح في الإنتاج.');
         return true;
     }

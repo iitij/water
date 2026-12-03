@@ -19,7 +19,7 @@ final class BankReconciliationController extends ApiController
         $data = $request->validate([
             'reference' => ['required', 'string', 'max:150'],
             'from_date' => ['required', 'date_format:Y-m-d'],
-            'to_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:from_date', 'before_or_equal:today'],
+            'to_date' => ['required', 'date_format:Y-m-d', 'after_or_equal:from_date', 'before_or_equal:'.now('Asia/Aden')->toDateString()],
             'opening_amount' => ['required', 'regex:/^-?\d{1,12}(?:\.\d{1,2})?$/D'],
             'closing_amount' => ['required', 'regex:/^-?\d{1,12}(?:\.\d{1,2})?$/D'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
@@ -29,7 +29,11 @@ final class BankReconciliationController extends ApiController
             'lines.*.amount' => ['required', 'regex:/^-?\d{1,12}(?:\.\d{1,2})?$/D'],
             'lines.*.description' => ['nullable', 'string', 'max:500'],
         ]);
-        return response()->json($service->import($request->user(), $id, $data));
+        try {
+            return response()->json($service->import($request->user(), $id, $data));
+        } catch (\DomainException $error) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
+        }
     }
 
     public function show(Request $request, int $id, BankReconciliationService $service)
@@ -68,7 +72,14 @@ final class BankReconciliationController extends ApiController
             'amount' => ['prohibited'], 'effective_on' => ['prohibited'], 'account_id' => ['prohibited'],
         ]);
         try {
-            if (config('financial_candidate.bank_fees') === true) {
+            if (config('database.financial_bank_import_worker') === true) {
+                $request->validate(['operation_uuid' => ['required', 'uuid']]);
+                return response()->json($service->recordFee($request->user(), $id, (int) $data['line_id'],
+                    $data['reference'], $data['reason'], $data['evidence'], null, strtolower($data['operation_uuid'])));
+            }
+            if (config('database.financial_http_write_worker') === true
+                || config('financial_candidate.bank_fees') === true
+                || \Illuminate\Support\Facades\DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
                 abort_unless(app()->environment(['testing', 'staging']), 503);
                 $request->validate(['operation_uuid' => ['required', 'uuid']]);
                 $line = \Illuminate\Support\Facades\DB::table('bank_statement_lines')
@@ -99,7 +110,11 @@ final class BankReconciliationController extends ApiController
             'posting_id' => ['required', 'integer', 'min:1'],
             'evidence' => ['required', 'string', 'min:10', 'max:2000'],
         ]);
-        return response()->json($service->matchLine($request->user(), $id, (int) $data['line_id'],
-            (int) $data['posting_id'], $data['evidence']));
+        try {
+            return response()->json($service->matchLine($request->user(), $id, (int) $data['line_id'],
+                (int) $data['posting_id'], $data['evidence']));
+        } catch (\DomainException $error) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
+        }
     }
 }

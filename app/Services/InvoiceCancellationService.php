@@ -17,6 +17,9 @@ final class InvoiceCancellationService
         }
 
         return DB::transaction(function () use ($invoice, $reason, $actorId, $source, $gatedWriter) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_invoice_writer_required');
+            }
             // Serialize allocation-changing corrections before taking account locks.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
@@ -61,20 +64,32 @@ final class InvoiceCancellationService
                 'void_reason' => $reason,
                 'voided_by' => $actorId,
                 'amount_paid' => 0,
-            ])->saveQuietly(['financial_invoice_writer' => $gatedWriter]);
+            ]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_invoice_writer_required');
+                app(FinancialInvoiceProjectionRoutine::class)->cancel($invoice, $gatedWriter);
+            } else {
+                $invoice->saveQuietly(['financial_invoice_writer' => $gatedWriter]);
+            }
 
             // Original payment references remain intact. Allocation ignores
             // cancelled invoices, freeing credit for other invoices or future use.
-            $invoice->readings()->update(['invoice_id' => null, 'is_invoiced' => false]);
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                app(FinancialReadingRoutine::class)->link($invoice, $gatedWriter, 'cancel', $readings->modelKeys());
+            } else {
+                $invoice->readings()->update(['invoice_id' => null, 'is_invoiced' => false]);
+            }
             app(PaymentService::class)->recalculateInvoices($subscriber);
-            app(AuditLogger::class)->recordRequired('invoice.cancelled', [
-                'entity_type' => Invoice::class,
-                'entity_id' => $invoice->id,
-                'before' => $before,
-                'after' => ['status' => 'cancelled', 'reason' => $reason],
-                'actor_user_id' => $actorId,
-                'source' => $source,
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('invoice.cancelled', [
+                    'entity_type' => Invoice::class,
+                    'entity_id' => $invoice->id,
+                    'before' => $before,
+                    'after' => ['status' => 'cancelled', 'reason' => $reason],
+                    'actor_user_id' => $actorId,
+                    'source' => $source,
+                ]);
+            }
 
             return $invoice->fresh();
         }, 3);

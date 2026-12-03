@@ -18,6 +18,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedTreasuryTransferWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $authority = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -31,13 +32,14 @@ final class GatedTreasuryTransferWriter
         return $this->gate->withinOpenPeriod('water', $data['dispatched_on'], $now,
             function (array $context) use ($actor, $data, $uuid, $now): array {
                 $this->lock($uuid);
+                $actor = FinancialActorBoundary::lock($actor);
                 $existing = DB::table('treasury_transfers')->where('reference', mb_strtoupper(trim($data['reference'])))
                     ->lockForUpdate()->first();
                 $this->checkReplay($uuid, $existing ? $this->posting('treasury_transfer_id', (int) $existing->id) : null);
                 $result = $this->mutate(['dispatch', mb_strtoupper(trim($data['reference'])), (int) $actor->id],
-                    fn () => $this->transfers->dispatch($actor, $data, $this));
+                    fn () => $this->transfers->dispatch($actor, $data, $this),$uuid,$data['transfer_permit']??null);
                 return $this->record($context, $uuid, $now, $result,
-                    $this->posting('treasury_transfer_id', (int) $result['id']));
+                    $this->posting('treasury_transfer_id', (int) $result['id']),$existing===null);
             });
     }
 
@@ -46,6 +48,7 @@ final class GatedTreasuryTransferWriter
         return $this->gate->withinOpenPeriod('water', $data['received_on'], $now,
             function (array $context) use ($actor, $transferId, $data, $uuid, $now): array {
                 $this->lock($uuid);
+                $actor = FinancialActorBoundary::lock($actor);
                 $transfer = DB::table('treasury_transfers')->where('id', $transferId)->lockForUpdate()->first();
                 $this->need($transfer !== null, 'gated_transfer_dispatch_missing');
                 $dispatch = $this->posting('treasury_transfer_id', $transferId);
@@ -67,9 +70,9 @@ final class GatedTreasuryTransferWriter
                     ->lockForUpdate()->first();
                 $this->checkReplay($uuid, $existing ? $this->posting('treasury_transfer_receipt_id', (int) $existing->id) : null);
                 $result = $this->mutate(['receive', (string) $transferId, (int) $actor->id],
-                    fn () => $this->transfers->receive($actor, $transferId, $data, $this));
+                    fn () => $this->transfers->receive($actor, $transferId, $data, $this),$uuid,$data['transfer_permit']??null);
                 return $this->record($context, $uuid, $now, $result,
-                    $this->posting('treasury_transfer_receipt_id', (int) $result['receipt']['id']));
+                    $this->posting('treasury_transfer_receipt_id', (int) $result['receipt']['id']),$existing===null);
             });
     }
 
@@ -78,19 +81,29 @@ final class GatedTreasuryTransferWriter
         return DB::transactionLevel() > 0 && $this->mutationIdentity === [$kind, $identity, $actorId];
     }
 
-    private function mutate(array $identity, callable $action): array
+    public function transferAuthority(): array
+    {
+        $this->need($this->mutationIdentity!==null && $this->authority!==null && is_string($this->authority[1])
+            && preg_match('/\A[0-9a-f]{64}\z/',$this->authority[1])===1,'treasury_transfer_independent_permit_required');
+        return $this->authority;
+    }
+
+    private function mutate(array $identity, callable $action,string $uuid,?string $permit): array
     {
         $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_transfer_mutation_scope');
         $this->mutationIdentity = $identity;
+        $this->authority=[$uuid,$permit];
         try {
             return $action();
         } finally {
             $this->mutationIdentity = null;
+            $this->authority=null;
         }
     }
 
     private function lock(string $uuid): void
     {
+        app(TreasuryFinancialWriteProtection::class)->requireActive();
         $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1,
             'posting_uuid');
         $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null,
@@ -116,11 +129,15 @@ final class GatedTreasuryTransferWriter
             'gated_transfer_unregistered_or_conflicting_source');
     }
 
-    private function record(array $context, string $uuid, DateTimeImmutable $now, array $result, object $posting): array
+    private function record(array $context, string $uuid, DateTimeImmutable $now, array $result, object $posting,bool $new): array
     {
         $this->need($posting->effective_on === $context['effective_on'], 'gated_transfer_date_mismatch');
         $leg = $this->evidence->leg((int) $posting->id);
         $created = $this->registry->record($context, $uuid, [$leg], $now);
+        if (FinancialWriteGate::hasBoundWriter()) {
+            $this->need(! $created,'treasury_transfer_atomic_registry_missing');
+            $created=$new;
+        }
         return ['transfer' => $result, 'posting_id' => (int) $posting->id, 'registry_created' => $created];
     }
 

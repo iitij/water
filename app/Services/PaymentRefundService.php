@@ -23,7 +23,7 @@ use Illuminate\Validation\ValidationException;
 final class PaymentRefundService
 {
     public function record(Payment $payment, User $actor, string $amount, string $reference,
-        string $method, string $date, string $reason, string $evidence, ?GatedRefundWriter $gatedWriter = null): PaymentRefund
+        string $method, string $date, string $reason, string $evidence, ?GatedRefundWriter $gatedWriter = null, ?int $accountId=null, ?string $uuid=null, ?string $permit=null): PaymentRefund
     {
         abort_unless($actor->hasRole('super_admin') ||
             ($actor->can('cash_sessions.approve') && $actor->can('payments.void.approve')), 403);
@@ -35,7 +35,7 @@ final class PaymentRefundService
             || ! in_array($method, ['treasury_cash', 'bank_transfer'], true)
             || ! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()
+            || $date > now('Asia/Aden')->toDateString()
             || mb_strlen($reason) < 10 || mb_strlen($reason) > 1000
             || mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000) {
             throw ValidationException::withMessages(['refund' => 'بيانات الصرف المثبت ومبلغ الاسترداد غير صالحة.']);
@@ -47,7 +47,10 @@ final class PaymentRefundService
         }
         $amount = $money->decimal();
 
-        return DB::transaction(function () use ($payment, $actor, $amount, $money, $reference, $method, $date, $reason, $evidence, $gatedWriter) {
+        return DB::transaction(function () use ($payment, $actor, $amount, $money, $reference, $method, $date, $reason, $evidence, $gatedWriter, $accountId, $uuid, $permit) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_refund_writer_required');
+            }
             // Share the issuance fence before subscriber/business locks. This
             // records a completed disbursement; it is not prior authorization.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -133,25 +136,38 @@ final class PaymentRefundService
                 'amount' => $amount, 'disbursement_reference' => $reference, 'method' => $method,
                 'disbursed_on' => $date, 'reason' => $reason, 'evidence' => $evidence,
             ]);
-            if (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_refund_writer_required');
+                $refund = app(FinancialReceiptCorrectionRoutine::class)->refund($refund, $gatedWriter, $accountId, $uuid, $permit);
+                if ($method==='bank_transfer' || ! $gatedWriter->allowsCompletedCashPosting($refund,(int)$accountId,(int)$actor->id)) return $refund;
+            } elseif (! $refund->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Refund document was not persisted.');
             }
-            $movement = $ledger->recordTransaction($subscriber, 'payment_refund',
-                $money->negate()->decimal(), 'استرداد رصيد دائن - '.$reference, $refund, correctionWriter: $gatedWriter);
+            $movement = FinancialCashControlRoutine::enabled()
+                ? Transaction::query()->where('reference_type',PaymentRefund::class)
+                    ->where('reference_id',$refund->id)->where('type','payment_refund')->lockForUpdate()->sole()
+                : $ledger->recordTransaction($subscriber, 'payment_refund',
+                    $money->negate()->decimal(), 'استرداد رصيد دائن - '.$reference, $refund, correctionWriter: $gatedWriter);
+            if ((int)$movement->subscriber_id!==(int)$subscriber->id || $movement->meter_id!==null
+                || \App\Support\AccountMoney::stored($movement)!==-$requested) {
+                throw new \DomainException('refund_ledger_effect_mismatch');
+            }
             $allocator->recalculateInvoices($subscriber);
             $after = $ledger->accountBalanceMinor($subscriber);
             if ($after !== FinancialAmount::add($before, -$requested) || $after < 0 || $openInvoices()) {
                 throw ValidationException::withMessages(['amount' => 'الاسترداد سيؤثر على تسوية الفواتير؛ العملية مرفوضة.']);
             }
-            app(AuditLogger::class)->recordRequired('payment.refunded', [
-                'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
-                'before' => ['balance_minor' => $before],
-                'after' => ['balance_minor' => $after, 'payment_id' => $payment->id,
-                    'transaction_id' => $movement->id, 'amount' => $refund->amount,
-                    'reference' => $reference, 'method' => $method, 'disbursed_on' => $date,
-                    'reason' => $reason, 'evidence' => $evidence, 'cash_movement' => true],
-                'actor_user_id' => $actor->id,
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('payment.refunded', [
+                    'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
+                    'before' => ['balance_minor' => $before],
+                    'after' => ['balance_minor' => $after, 'payment_id' => $payment->id,
+                        'transaction_id' => $movement->id, 'amount' => $refund->amount,
+                        'reference' => $reference, 'method' => $method, 'disbursed_on' => $date,
+                        'reason' => $reason, 'evidence' => $evidence, 'cash_movement' => true],
+                    'actor_user_id' => $actor->id,
+                ]);
+            }
             return $refund;
         }, 3);
     }

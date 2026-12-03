@@ -1,0 +1,211 @@
+name: Isolated MySQL backup and restore
+on:
+  pull_request:
+    branches: ['main']
+    types: [opened, synchronize, reopened]
+    paths:
+      - '.github/workflows/financial-restore-drill.yml'
+      - 'database/migrations/**'
+      - 'scripts/hosting/water-backup.sh'
+      - 'scripts/staging/meter-migration-impact.sql'
+permissions:
+  contents: read
+jobs:
+  restore-mysql:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      restore:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: water_test
+      DB_USERNAME: water_qa
+      DB_PASSWORD: disposable_qa_password
+      DB_URL: ''
+      WATER_QA_REVISION: ${{ github.event.pull_request.head.sha }}
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sodium, mbstring, pdo_mysql, pdo_sqlite, dom, curl, fileinfo, gd, intl, zip, bcmath
+          coverage: none
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          test ! -e .env.testing
+          mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
+          composer install --no-interaction --no-progress --prefer-dist
+          git diff --exit-code -- composer.lock
+      - name: Migrate disposable real schema and install protection
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          php artisan migrate --force
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install(); app(App\Services\FinancialReceiptLifecycleRoutine::class)->install(); app(App\Services\FinancialInvoiceDocumentRoutine::class)->install(); app(App\Services\FinancialInvoiceProjectionRoutine::class)->install(); app(App\Services\FinancialReadingRoutine::class)->install(); app(App\Services\FinancialReceiptCorrectionRoutine::class)->install(); app(App\Services\FinancialCashSessionRoutine::class)->install(); app(App\Services\FinancialTreasuryCustodyRoutine::class)->install(); app(App\Services\FinancialCashControlRoutine::class)->install(); app(App\Services\FinancialHeldCashRoutine::class)->install(); app(App\Services\FinancialCollectionEvidenceRoutine::class)->install(); app(App\Services\FinancialTreasurySourcePostingRoutine::class)->install(); app(App\Services\FinancialSubscriberBirthRoutine::class)->install(); app(App\Services\FinancialMeterBirthRoutine::class)->install(); app(App\Services\FinancialMeterReplacementRoutine::class)->install();'
+      - name: Restore migrated schema on the second MySQL server
+        env:
+          SOURCE: ${{ job.services.mysql.id }}
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SOURCE" && test -n "$TARGET" && test "$SOURCE" != "$TARGET"
+          mysql_on() {
+            docker exec -i "$1" mysql -uroot -pdisposable_root_password -N -B water_test "${@:2}"
+          }
+          dump_from() {
+            docker exec "$1" mysqldump -uroot -pdisposable_root_password --single-transaction --order-by-primary --routines --events --triggers --hex-blob --skip-comments --set-gtid-purged=OFF --no-tablespaces water_test
+          }
+          test "$(mysql_on "$SOURCE" -e 'SELECT COUNT(*) FROM migrations')" -gt 0
+          test "$(mysql_on "$SOURCE" -e 'SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema=DATABASE()')" -gt 0
+          test "$(mysql_on "$SOURCE" -e 'SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE()')" -gt 0
+          backup="$RUNNER_TEMP/water-qa.sql"
+          trap 'rm -f "$backup"' EXIT
+          dump_from "$SOURCE" > "$backup"
+          mysql_on "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          mysql_on "$TARGET" --comments < "$backup"
+          dump_from "$TARGET" > "$RUNNER_TEMP/water-restored.sql"
+          columns="SELECT TABLE_NAME,COLUMN_NAME,CHARACTER_SET_NAME,COLLATION_NAME FROM information_schema.columns WHERE table_schema=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION"
+          mysql_on "$SOURCE" -e "$columns" > "$RUNNER_TEMP/source-columns"
+          mysql_on "$TARGET" -e "$columns" | cmp "$RUNNER_TEMP/source-columns" -
+          normalize_columns() {
+            sed -E '/^CREATE TABLE /,/^\) ENGINE=/ { /^  `[^`]+` /s/ CHARACTER SET utf8mb4 COLLATE utf8mb4_/ COLLATE utf8mb4_/; }' "$1"
+          }
+          normalize_columns "$backup" > "$RUNNER_TEMP/source-normalized"
+          normalize_columns "$RUNNER_TEMP/water-restored.sql" > "$RUNNER_TEMP/target-normalized"
+          diff -u "$RUNNER_TEMP/source-normalized" "$RUNNER_TEMP/target-normalized" | head -80
+          echo "Restored schema, migration rows, triggers and routines match the source dump."
+      - name: Verify water-backup.sh trigger and routine restore drill without SUPER privilege
+        env:
+          SOURCE: ${{ job.services.mysql.id }}
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          bash -n scripts/hosting/water-backup.sh
+          eval "$(sed -n '/^  strip_definer_sql()/,/^  }/p' scripts/hosting/water-backup.sh)"
+          eval "$(sed -n '/^  normalize_dump_sql()/,/^  }/p' scripts/hosting/water-backup.sh)"
+          src_sql="$RUNNER_TEMP/drill-source.sql"
+          imp_sql="$RUNNER_TEMP/drill-import.sql"
+          out_sql="$RUNNER_TEMP/drill-restored.sql"
+          trap 'rm -f "$src_sql" "$imp_sql" "$out_sql"' EXIT
+          dump_opts=(--single-transaction --quick --skip-lock-tables --routines --triggers --hex-blob --no-tablespaces --skip-comments --skip-dump-date --order-by-primary --default-character-set=utf8mb4 --set-gtid-purged=OFF)
+          docker exec "$SOURCE" mysqldump -uroot -pdisposable_root_password "${dump_opts[@]}" water_test > "$src_sql"
+          docker exec -i "$TARGET" mysql -uroot -pdisposable_root_password <<'SQL'
+          CREATE DATABASE IF NOT EXISTS water_drill CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+          CREATE USER IF NOT EXISTS 'water_drill'@'%' IDENTIFIED BY 'disposable_drill_pw';
+          GRANT ALL PRIVILEGES ON water_drill.* TO 'water_drill'@'%';
+          FLUSH PRIVILEGES;
+          SQL
+          strip_definer_sql "$src_sql" > "$imp_sql"
+          docker exec -i "$TARGET" mysql -uwater_drill -pdisposable_drill_pw --comments water_drill < "$imp_sql"
+          docker exec "$TARGET" mysqldump -uwater_drill -pdisposable_drill_pw "${dump_opts[@]}" water_drill > "$out_sql"
+          normalize_dump_sql "$src_sql" > "$RUNNER_TEMP/drill-expected.sql"
+          normalize_dump_sql "$out_sql" > "$RUNNER_TEMP/drill-actual.sql"
+          if ! cmp -s "$RUNNER_TEMP/drill-expected.sql" "$RUNNER_TEMP/drill-actual.sql"; then
+            diff -u "$RUNNER_TEMP/drill-expected.sql" "$RUNNER_TEMP/drill-actual.sql" | head -40
+            exit 1
+          fi
+          trig_q='SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME'
+          rout_q='SELECT ROUTINE_NAME, ROUTINE_TYPE, DTD_IDENTIFIER, SECURITY_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() ORDER BY ROUTINE_NAME, ROUTINE_TYPE'
+          docker exec -i "$SOURCE" mysql -uroot -pdisposable_root_password -N -B water_test -e "$trig_q" > "$RUNNER_TEMP/drill-src-trig"
+          docker exec -i "$TARGET" mysql -uwater_drill -pdisposable_drill_pw -N -B water_drill -e "$trig_q" > "$RUNNER_TEMP/drill-tgt-trig"
+          test -s "$RUNNER_TEMP/drill-src-trig"
+          cmp -s "$RUNNER_TEMP/drill-src-trig" "$RUNNER_TEMP/drill-tgt-trig"
+          docker exec -i "$SOURCE" mysql -uroot -pdisposable_root_password -N -B water_test -e "$rout_q" > "$RUNNER_TEMP/drill-src-rout"
+          docker exec -i "$TARGET" mysql -uwater_drill -pdisposable_drill_pw -N -B water_drill -e "$rout_q" > "$RUNNER_TEMP/drill-tgt-rout"
+          test -s "$RUNNER_TEMP/drill-src-rout"
+          cmp -s "$RUNNER_TEMP/drill-src-rout" "$RUNNER_TEMP/drill-tgt-rout"
+          echo "water-backup.sh unprivileged DEFINER-stripped restore drill verified tables, triggers, and routines."
+      - name: Verify restored trigger metadata through a restricted worker
+        env:
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          admin() {
+            docker exec -i "$TARGET" mysql -uroot -pdisposable_root_password -N -B water_test "$@"
+          }
+          admin <<'SQL'
+          CREATE USER 'restore_metadata_reader'@'localhost' IDENTIFIED BY 'disposable_restore_reader';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'restore_metadata_reader'@'localhost';
+          SQL
+          reader() {
+            docker exec -i "$TARGET" mysql -urestore_metadata_reader -pdisposable_restore_reader -N -B water_test "$@"
+          }
+          admin -e 'SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, EVENT_MANIPULATION, ACTION_TIMING, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() ORDER BY TRIGGER_NAME' > "$RUNNER_TEMP/expected-restore-guards"
+          test -s "$RUNNER_TEMP/expected-restore-guards"
+          reader -e 'CALL financial_read_trigger_metadata()' | cmp "$RUNNER_TEMP/expected-restore-guards" -
+          if reader -e 'SELECT COUNT(*) FROM migrations' 2>"$RUNNER_TEMP/restore-reader-error"; then
+            echo 'Restricted recovery reader unexpectedly read application data.'
+            exit 1
+          fi
+          grep -q 'ERROR 1142 (42000)' "$RUNNER_TEMP/restore-reader-error"
+      - name: Verify read-only meter upgrade impact on populated legacy fixtures
+        env:
+          TARGET: ${{ job.services.restore.id }}
+        run: |
+          set -euo pipefail
+          admin() {
+            docker exec -i "$TARGET" mysql -uroot -pdisposable_root_password "$@"
+          }
+          admin <<'SQL'
+          CREATE DATABASE meter_impact_fixture;
+          USE meter_impact_fixture;
+          CREATE TABLE migrations (migration VARCHAR(200) PRIMARY KEY);
+          CREATE TABLE meters (subscriber_id INT, removed_at DATETIME, deleted_at DATETIME);
+          INSERT INTO meters VALUES (1,NULL,NULL),(1,NULL,NULL),(1,NOW(),NULL),(2,NULL,NOW()),(3,NULL,NULL);
+          CREATE USER 'impact_reader'@'localhost' IDENTIFIED BY 'disposable_impact';
+          GRANT SELECT ON meter_impact_fixture.* TO 'impact_reader'@'localhost';
+          SQL
+          report() {
+            docker exec -i "$TARGET" mysql -uimpact_reader -pdisposable_impact -NB meter_impact_fixture < scripts/staging/meter-migration-impact.sql
+          }
+          first=2026_11_12_230000_enforce_one_current_meter_per_subscriber
+          second=2026_11_14_010000_enforce_one_meter_record_per_subscriber
+          printf '%s\t0\t1\tblocked_no_data_deletion\n%s\t0\t3\tblocked_no_data_deletion\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
+          report | diff - "$RUNNER_TEMP/expected-meter-impact"
+          admin meter_impact_fixture -e "INSERT INTO migrations VALUES ('$first'),('$second')"
+          printf '%s\t1\t0\talready_applied_prior_effects_unknown\n%s\t1\t0\talready_applied_prior_effects_unknown\n' "$first" "$second" > "$RUNNER_TEMP/expected-meter-impact"
+          report | diff - "$RUNNER_TEMP/expected-meter-impact"

@@ -30,6 +30,78 @@ class CashSessionService
     {
     }
 
+    /** Evidence lifecycle: the scope fence precedes issuance, actor and till locks.
+     * Funded opening remains with its existing dedicated posting writer.
+     */
+    private function lifecycle(?User $actor, ?CashSession $session, string $action, callable $work,?int $verifier=null): CashSession|string
+    {
+        $candidate = config('database.financial_http_write_worker') === true
+            || config('financial_candidate.cash_session_lifecycle') === true;
+        if (! $candidate && ! DB::table('financial_scopes')->where('scope_key', 'water')->exists()) {
+            return DB::transaction(function () use ($actor, $session, $work): CashSession|string {
+                if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                    throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException('financial_scope_configured_retry');
+                }
+                return $work($actor, $session);
+            }, 3);
+        }
+        abort_unless(app()->environment(['testing', 'staging']), 503);
+        abort_unless($actor instanceof User, 403, 'يلزم تحديد منفذ عملية الصندوق.');
+        $now = now()->toDateTimeImmutable();
+        $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
+        try {
+            $execute=function () use ($actor, $session, $action, $work, $date): CashSession|string {
+                    if (! app(FinancialSourceInsertProtection::class)->active()
+                        || ! app(SessionTransferDestinationProtection::class)->active()) {
+                        throw new \DomainException('cash_session_write_protection_missing');
+                    }
+                    // Also cover the stored session calendar (legacy UTC dates).
+                    $origin = $session?->session_date->toDateString() ?? $date;
+                    $periods = DB::table('financial_periods')->where('scope_key', 'water')
+                        ->where('start_on', '<=', $origin)->where('next_on', '>', $origin)
+                        ->lockForUpdate()->get();
+                    if ($origin > $date || $periods->count() !== 1) {
+                        throw new \DomainException('cash_session_source_period_not_open');
+                    }
+                    $period = $periods->sole();
+                    $expected = app(\App\Support\FinancialClosePolicy::class)->open('water', substr($origin, 0, 7), 'Asia/Aden');
+                    if ($period->state !== 'OPEN' || $period->start_on !== $expected['start'] || $period->next_on !== $expected['next']
+                        || DB::table('financial_period_closures')->where('period_id', $period->id)->lockForUpdate()->first()
+                        || DB::table('financial_close_commands')->where('period_id', $period->id)->where('action', 'approve')->lockForUpdate()->first()) {
+                        throw new \DomainException('cash_session_source_period_not_open');
+                    }
+                    if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
+                        throw new \LogicException('Financial issuance lock is missing.');
+                    }
+                    $current = FinancialActorBoundary::lock($actor);
+                    abort_if($current->isDisabled(), 403);
+                    $current->setRelation('roles', $current->roles()->lockForUpdate()->get());
+                    $current->setRelation('permissions', $current->permissions()->lockForUpdate()->get());
+                    $supervisor = $current->isAdmin() || $current->can('cash_sessions.approve') || $current->can('Approve:CashSession');
+                    if ($session !== null) {
+                        $fresh = CashSession::query()->lockForUpdate()->findOrFail($session->id);
+                        if ($fresh->session_date->toDateString() !== $origin || (int) $fresh->user_id !== (int) $session->user_id) {
+                            throw new \DomainException('cash_session_source_identity_changed');
+                        }
+                        abort_unless($action === 'decide' ? $supervisor : ($supervisor || (int) $fresh->user_id === (int) $current->id), 403);
+                        return $work($current, $fresh);
+                    }
+                    abort_unless($current->isAdmin() || $current->can('cash_sessions.manage')
+                        || $current->can('Create:Payment') || $current->can('create_payment')
+                        || $current->isCollector(), 403);
+                    return $work($current, null, $date);
+                };
+            if ($verifier!==null && DB::transactionLevel()===1) {
+                app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+                if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new \DomainException('cash_session_permit_context');
+                return $execute();
+            }
+            return app(FinancialWriteGate::class)->withinOpenPeriod('water',$date,$now,$execute);
+        } catch (\DomainException $error) {
+            throw new \Symfony\Component\HttpKernel\Exception\ConflictHttpException($error->getMessage(), $error);
+        }
+    }
+
     /** الصندوق المفتوح الحالي للمستخدم، إن وُجد. */
     public function openSessionFor(User $user): ?CashSession
     {
@@ -49,19 +121,47 @@ class CashSessionService
         mixed $openingAmount = 0,
         ?int $squareId = null,
         ?string $notes = null,
+        ?string $permit = null,
     ): CashSession {
+        return $this->openProcess($user,$openingAmount,$squareId,$notes,$permit,null);
+    }
+
+    public function prepareOpen(User $user,mixed $openingAmount=0,?int $squareId=null,?string $notes=null): string
+    {
+        CompletedCashRefundRequest::authenticated($user);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->openProcess($user,$openingAmount,$squareId,$notes,null,$connection);
+    }
+
+    public function prepareWithinVerifierGate(User $actor,string $operation,array $args,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        FinancialWriteGate::currentContext();
+        return match($operation) {
+            'cash_session_open'=>$this->openProcess($actor,$args['amount'],$args['square_id']??null,$args['notes']??null,null,$connection),
+            'cash_session_close'=>$this->closeProcess(CashSession::findOrFail($args['id']),$args['amount'],$args['notes']??null,$actor,null,$connection),
+            'cash_session_decision'=>$this->decideProcess(CashSession::findOrFail($args['id']),$args['approve'],$actor,$args['notes']??null,null,$connection),
+            default=>throw new \DomainException('cash_session_permit_operation'),
+        };
+    }
+
+    private function openProcess(User $user,mixed $openingAmount,?int $squareId,?string $notes,
+        ?string $permit,?int $verifier): CashSession|string
+    {
         $openingMinor = Cash::input($openingAmount, 'opening_amount');
         if ($openingMinor !== 0) {
             throw ValidationException::withMessages(['opening_amount' => 'الافتتاح بمبلغ موجب يتطلب سند تمويل مثبتاً من الخزينة.']);
         }
-        return DB::transaction(function () use ($user, $squareId, $notes): CashSession {
-            $session = $this->createOpenSession($user, 0, $squareId, $notes);
+        return $this->lifecycle($user, null, 'open', function (User $user, ?CashSession $unused, ?string $effectiveOn = null) use ($squareId, $notes,$permit,$verifier): CashSession|string {
+            $session = $this->createOpenSession($user, 0, $squareId, $notes, $effectiveOn ?? now('Asia/Aden')->toDateString(),$permit,$verifier);
+            if ($verifier!==null) return $session;
             $this->auditOpening($session, $user);
             return $session->fresh();
-        }, 3);
+        },$verifier);
     }
 
-    private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes): CashSession
+    private function createOpenSession(User $user, int $openingMinor, ?int $squareId, ?string $notes, string $effectiveOn,
+        ?string $permit=null,?int $verifier=null): CashSession|string
     {
         User::query()->lockForUpdate()->findOrFail($user->id);
         if ($this->openSessionFor($user)) {
@@ -69,10 +169,18 @@ class CashSessionService
                 'cash_session' => ['لديك صندوق مفتوح بالفعل. أغلقه قبل فتح صندوق جديد.'],
             ]);
         }
+        if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+            $payload=FinancialCashSessionRoutine::lifecyclePayload('open',$user,null,[
+                'collector_id'=>(int)$user->id,'square_id'=>$squareId,'opening_minor'=>$openingMinor,'notes'=>$notes]);
+            if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$user->id,
+                FinancialWriteGate::currentContext()['period_id'],$payload,'cash_session_open');
+            return app(FinancialCashSessionRoutine::class)->open($user,$openingMinor,$squareId,$notes,
+                lifecyclePermit:$permit,lifecyclePayload:$payload);
+        }
         $session = CashSession::create([
             'user_id' => $user->id,
             'square_id' => $squareId,
-            'session_date' => now()->toDateString(),
+            'session_date' => $effectiveOn,
             'opening_amount' => Cash::sessionDecimal($openingMinor),
             'settlement_basis' => 'physical_cash',
             'state' => CashSession::STATE_OPEN,
@@ -87,12 +195,15 @@ class CashSessionService
 
     private function auditOpening(CashSession $session, User $actor): void
     {
-        $this->requiredAudit('cash_session.opened', [
-            'entity_type' => CashSession::class,
-            'entity_id' => $session->id,
-            'actor_user_id' => $actor->id,
-            'after' => $this->summary($session->fresh()),
-        ]);
+        if (! FinancialCashControlRoutine::enabled()) {
+            $this->requiredAudit('cash_session.opened', [
+                'entity_type' => CashSession::class,
+                'entity_id' => $session->id,
+                'actor_user_id' => $actor->id,
+                'after' => $this->summary($session->fresh()),
+            ]);
+        }
+        FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'opened', (int) $actor->id);
     }
 
     /** Records cash already delivered, not authorization to disburse it. */
@@ -112,6 +223,9 @@ class CashSessionService
         $minor = Cash::input($amount, 'amount', DecimalDomain::D14, 1, digitsOnly: true);
 
         return DB::transaction(function () use ($collector, $issuer, $accountId, $minor, $reference, $evidence, $squareId, $notes, $gatedWriter): CashSession {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_collector_funding_writer_required');
+            }
             // Same lock order as treasury posting and payment issuance: global register,
             // treasury account, then collector and new till. No subscriber lock is needed.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -146,7 +260,7 @@ class CashSessionService
                     && $this->sessionMinor($session, 'opening_amount') === $minor, 409, 'سجل التمويل غير متطابق؛ يلزم التدقيق.');
                 return $session;
             }
-            $today = now()->toDateString();
+            $today = $gatedWriter === null ? now('Asia/Aden')->toDateString() : FinancialWriteGate::currentContext()['effective_on'];
             if ($account->channel !== 'cash' || $account->opening_on > $today) {
                 throw ValidationException::withMessages(['treasury_account_id' => 'يلزم حساب خزينة نقدية مفتوح.']);
             }
@@ -157,24 +271,39 @@ class CashSessionService
                 || DB::table('late_receipt_reviews')->where('evidence_reference', $reference)->exists(),
                 409, 'مرجع الإثبات مستخدم مسبقاً.');
             app(HeldCashReservation::class)->assertOrdinaryOutflow($accountId, $minor, $today);
-            $session = $this->createOpenSession($collector, $minor, $squareId, $notes);
+            $bound = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '';
+            $session = $bound
+                ? app(FinancialCashSessionRoutine::class)->open($collector, $minor, $squareId, $notes, $issuer, $accountId, $reference, $evidence, $gatedWriter)
+                : $this->createOpenSession($collector, $minor, $squareId, $notes, $today);
             $funding = [
                 'cash_session_id' => $session->id, 'treasury_account_id' => $accountId,
                 'amount_minor' => $minor, 'reference' => $reference, 'evidence' => $evidence,
                 'issued_by' => $issuer->id, 'issued_on' => $today,
             ];
-            $fundingId = DB::table('cash_session_fundings')->insertGetId($funding + ['created_at' => now(), 'updated_at' => now()]);
-            $postingId = DB::table('treasury_postings')->insertGetId([
+            if ($bound) {
+                $actualFunding = DB::table('cash_session_fundings')->where('cash_session_id', $session->id)->lockForUpdate()->sole();
+                foreach ($funding as $field => $value) {
+                    if ((string) $actualFunding->$field !== (string) $value) throw new \DomainException('cash_session_funding_routine_mismatch');
+                }
+                $fundingId = (int) $actualFunding->id;
+                $actualPosting = DB::table('treasury_postings')->where('cash_session_funding_id', $fundingId)->lockForUpdate()->sole();
+                $postingId = (int) $actualPosting->id;
+            } else {
+                $fundingId = DB::table('cash_session_fundings')->insertGetId($funding + ['created_at' => now(), 'updated_at' => now()]);
+                $postingId = DB::table('treasury_postings')->insertGetId([
                 'treasury_account_id' => $accountId, 'cash_session_funding_id' => $fundingId,
                 'kind' => 'collector_funding', 'amount_minor' => SignedMinor::negate($minor),
                 'effective_on' => $today, 'evidence_reference' => $reference, 'posted_by' => $issuer->id,
                 'created_at' => now(), 'updated_at' => now(),
-            ]);
-            $this->requiredAudit('treasury.collector_funded', [
-                'entity_type' => 'cash_session_funding', 'entity_id' => $fundingId,
-                'actor_user_id' => $issuer->id,
-                'after' => $funding + ['posting_id' => $postingId, 'subscriber_receipt_created' => false],
-            ]);
+                ]);
+            }
+            if (! $bound) {
+                $this->requiredAudit('treasury.collector_funded', [
+                    'entity_type' => 'cash_session_funding', 'entity_id' => $fundingId,
+                    'actor_user_id' => $issuer->id,
+                    'after' => $funding + ['posting_id' => $postingId, 'subscriber_receipt_created' => false],
+                ]);
+            }
             $this->auditOpening($session, $issuer);
             return $session->fresh();
         }, 3);
@@ -246,7 +375,21 @@ class CashSessionService
     }
 
     /** إغلاق الصندوق وتسجيل النقد المسلَّم والفرق. */
-    public function close(CashSession $session, mixed $countedAmount, ?string $notes = null): CashSession
+    public function close(CashSession $session, mixed $countedAmount, ?string $notes = null, ?User $actor = null,
+        ?string $permit=null): CashSession
+    {
+        return $this->closeProcess($session,$countedAmount,$notes,$actor,$permit,null);
+    }
+
+    public function prepareClose(CashSession $session,mixed $countedAmount,?string $notes,User $actor): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->closeProcess($session,$countedAmount,$notes,$actor,null,$connection);
+    }
+
+    private function closeProcess(CashSession $session,mixed $countedAmount,?string $notes,?User $actor,
+        ?string $permit,?int $verifier): CashSession|string
     {
         $countedMinor = Cash::input($countedAmount, 'counted_amount');
         if (! $session->isOpen()) {
@@ -255,7 +398,7 @@ class CashSessionService
             ]);
         }
 
-        return DB::transaction(function () use ($session, $countedMinor, $notes) {
+        return $this->lifecycle($actor, $session, 'close', function (?User $actor, CashSession $session) use ($countedMinor, $notes,$permit,$verifier) {
             User::query()->lockForUpdate()->findOrFail($session->user_id);
             $session = CashSession::query()->lockForUpdate()->findOrFail($session->id);
             if (! $session->isOpen()) {
@@ -263,7 +406,15 @@ class CashSessionService
             }
             $expected = $this->expectedAmountMinor($session);
             $variance = Cash::variance($countedMinor, $expected);
-
+            $payload=null;
+            if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                $payload=FinancialCashSessionRoutine::lifecyclePayload('close',$actor,(int)$session->id,[
+                    'collector_id'=>(int)$session->user_id,'session_date'=>$session->session_date->toDateString(),
+                    'opened_at'=>$session->getRawOriginal('opened_at'),'opening_minor'=>$this->sessionMinor($session,'opening_amount'),
+                    'expected_minor'=>$expected,'counted_minor'=>$countedMinor,'notes'=>$notes,'state'=>$session->state]);
+                if ($verifier!==null) return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$actor->id,
+                    FinancialWriteGate::currentContext()['period_id'],$payload,'cash_session_close');
+            }
             $before = $this->summary($session);
             $saved = $session->fill([
                 'settlement_basis' => 'physical_cash',
@@ -273,20 +424,27 @@ class CashSessionService
                 'state' => CashSession::STATE_CLOSED,
                 'closed_at' => now(),
                 'closing_notes' => $notes,
-            ])->save();
+            ]);
+            $saved = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialCashSessionRoutine::class)->transition($session, $actor, 'close', $countedMinor, $notes,$permit,$payload)
+                : $session->save();
 
             if (! $saved) {
                 throw new \RuntimeException('Cash session closure was not persisted.');
             }
-            $this->requiredAudit('cash_session.closed', [
-                'entity_type' => CashSession::class,
-                'entity_id' => $session->id,
-                'before' => $before,
-                'after' => $this->summary($session),
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                $this->requiredAudit('cash_session.closed', [
+                    'entity_type' => CashSession::class,
+                    'entity_id' => $session->id,
+                    'actor_user_id' => $actor?->id,
+                    'before' => $before,
+                    'after' => $this->summary($session),
+                ]);
+            }
+            if ($actor !== null) FinancialWriteGate::recordCashSessionWrite((int) $session->id, 'closed', (int) $actor->id);
 
             return $session->fresh();
-        });
+        },$verifier);
     }
 
     /** اعتماد مشرف أو رفض مع ملاحظة. */
@@ -295,7 +453,21 @@ class CashSessionService
         bool $approve,
         User $approver,
         ?string $notes = null,
+        ?string $permit = null,
     ): CashSession {
+        return $this->decideProcess($session,$approve,$approver,$notes,$permit,null);
+    }
+
+    public function prepareDecision(CashSession $session,bool $approve,User $approver,?string $notes=null): string
+    {
+        CompletedCashRefundRequest::authenticated($approver);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->decideProcess($session,$approve,$approver,$notes,null,$connection);
+    }
+
+    private function decideProcess(CashSession $session,bool $approve,User $approver,?string $notes,
+        ?string $permit,?int $verifier): CashSession|string
+    {
         $notes = $notes === null ? null : trim($notes);
         if (! $approve && mb_strlen($notes ?? '') < 10) {
             throw ValidationException::withMessages([
@@ -308,11 +480,14 @@ class CashSessionService
             ]);
         }
 
-        return DB::transaction(function () use ($session, $approve, $approver, $notes) {
+        return $this->lifecycle($approver, $session, 'decide', function (User $approver, CashSession $session) use ($approve, $notes,$permit,$verifier) {
             // Read and check the state under the same row lock as the decision.
             // A stale web form or a retried mobile request must not reverse a
             // decision already made by another supervisor.
+            $approver = User::query()->lockForUpdate()->findOrFail($approver->id);
             $session = CashSession::query()->lockForUpdate()->findOrFail($session->id);
+            abort_if($approver->isDisabled() || (int) $approver->id === (int) $session->user_id,
+                403, 'يجب أن يتخذ قرار الصندوق مشرف نشط مستقل عن المحصل.');
             if ($session->isOpen()) {
                 throw ValidationException::withMessages([
                     'state' => ['أغلق الصندوق قبل اعتماده.'],
@@ -320,30 +495,45 @@ class CashSessionService
             }
             abort_unless($session->isClosed(), 409, 'اتُّخذ قرار لهذا الصندوق بالفعل. حدّث القائمة.');
 
+            $payload=null;
+            if ($verifier!==null || FinancialCashControlRoutine::enabled()) {
+                $payload=FinancialCashSessionRoutine::decisionPayload($session,$approver,$approve,$notes);
+                if ($verifier!==null) {
+                    $context=FinancialWriteGate::currentContext();
+                    return app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$approver->id,
+                        $context['period_id'],$payload,'cash_session_decision');
+                }
+            }
             $before = $this->summary($session);
             $saved = $session->fill([
                 'state' => $approve ? CashSession::STATE_APPROVED : CashSession::STATE_REJECTED,
                 'approved_at' => $approve ? now() : null,
                 'approved_by' => $approver->id,
                 'approval_notes' => $notes,
-            ])->save();
+            ]);
+            $saved = is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+                ? app(FinancialCashSessionRoutine::class)->transition($session, $approver, $approve ? 'approve' : 'reject', null, $notes,$permit,$payload)
+                : $session->save();
 
             if (! $saved) {
                 throw new \RuntimeException('Cash session decision was not persisted.');
             }
-            $this->requiredAudit(
-                $approve ? 'cash_session.approved' : 'cash_session.rejected',
-                [
-                    'entity_type' => CashSession::class,
-                    'entity_id' => $session->id,
-                    'before' => $before,
-                    'after' => $this->summary($session),
-                    'actor_user_id' => $approver->id,
-                ],
-            );
+            if (! FinancialCashControlRoutine::enabled()) {
+                $this->requiredAudit(
+                    $approve ? 'cash_session.approved' : 'cash_session.rejected',
+                    [
+                        'entity_type' => CashSession::class,
+                        'entity_id' => $session->id,
+                        'before' => $before,
+                        'after' => $this->summary($session),
+                        'actor_user_id' => $approver->id,
+                    ],
+                );
+            }
+            FinancialWriteGate::recordCashSessionWrite((int) $session->id, $approve ? 'approved' : 'rejected', (int) $approver->id);
 
             return $session->fresh();
-        });
+        },$verifier);
     }
 
     /** ملخص جاهز للعرض في التطبيق وتقرير الإغلاق. */

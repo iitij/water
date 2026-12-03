@@ -58,8 +58,20 @@ final class ProspectiveCashReceiptAction
         $entry = app(ProspectiveCashReceiptEntry::class);
         if ($entry->enabled()) {
             try {
+                if (config('database.financial_admin_bridge_worker')===true) {
+                    $result=app(\App\Services\FinancialAdminBridge::class)->execute('cash_receipt',(int)$subscriber->id,[
+                        'sync_uuid'=>$data['sync_uuid'],'payment_date'=>$data['payment_date'],
+                        'cash_session_id'=>isset($data['cash_session_id'])?(int)$data['cash_session_id']:null,
+                        'invoice_id'=>$invoiceId??(isset($data['invoice_id'])?(int)$data['invoice_id']:null),
+                        'meter_id'=>isset($data['meter_id'])?(int)$data['meter_id']:null,
+                        'amount'=>(string)$data['amount'],'payment_method'=>$data['payment_method']??'cash',
+                        'reference_number'=>$data['reference_number']??null,'reason'=>$data['reason']??null,'notes'=>$data['notes']??null,
+                    ]);
+                    return Payment::query()->where('subscriber_id',$subscriber->id)->where('sync_uuid',strtolower($data['sync_uuid']))
+                        ->findOrFail($result['payment']['id']);
+                }
                 return $entry->collect(auth()->user(), $subscriber, $data, $invoiceId);
-            } catch (ConflictHttpException $error) {
+            } catch (\DomainException|ConflictHttpException $error) {
                 // Keep the mounted modal and its original operation identity.
                 throw ValidationException::withMessages(['data' => $error->getMessage()]);
             }

@@ -25,6 +25,7 @@ final class GatedRefundWriter
     private ?array $mutationIdentity = null;
     private ?int $completedCashReviewer = null;
     private ?array $batchCompletion = null;
+    private ?string $batchPermit = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -39,10 +40,10 @@ final class GatedRefundWriter
 
     public function record(User $actor, int $paymentId, int $accountId, string $amount,
         string $reference, string $method, string $date, string $reason, string $evidence,
-        string $uuid, DateTimeImmutable $now): array
+        string $uuid, DateTimeImmutable $now, ?string $permit=null): array
     {
         return $this->execute($actor, $paymentId, $accountId, $amount, $reference, $method, $date,
-            $reason, $evidence, $uuid, $now, null, null);
+            $reason, $evidence, $uuid, $now, null, null, permit: $permit);
     }
 
     /** Internal candidate: record a supported, already completed cash refund.
@@ -72,7 +73,7 @@ final class GatedRefundWriter
     }
 
     public function recordBatchResolvedCashRefund(User $reviewer, int $accountId, array $proposalIds,
-        string $confirmation, DateTimeImmutable $now, ?array $attestationIds = null): array
+        string $confirmation, DateTimeImmutable $now, ?array $attestationIds = null, ?string $permit = null): array
     {
         CompletedCashRefundRequest::authenticated($reviewer);
         abort_unless(app()->environment(['testing', 'staging']), 503);
@@ -80,7 +81,8 @@ final class GatedRefundWriter
         $this->need(mb_strlen($confirmation) >= 20 && mb_strlen($confirmation) <= 2000, 'completed_cash_refund_confirmation');
         $date = $now->setTimezone(new \DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return $this->gate->withinOpenPeriod('water', $date, $now,
-            function () use ($reviewer, $accountId, $proposalIds, $confirmation, $now, $date, $attestationIds): array {
+            function () use ($reviewer, $accountId, $proposalIds, $confirmation, $now, $date, $attestationIds, $permit): array {
+                $this->requireWriteProtection();
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null, 'gated_refund_issuance_lock');
                 $reviewer = User::query()->lockForUpdate()->findOrFail($reviewer->id);
@@ -94,10 +96,16 @@ final class GatedRefundWriter
                     : $service->mixedSourcePlanLocked($reviewer, $accountId, $proposalIds, $attestationIds, $date);
                 $this->need(config('financial_candidate.completed_cash_refund') === true, 'completed_cash_refund_disabled');
                 if ($attestationIds === null) CompletedCashRefundRequest::requireSignedNewSettlement();
+                elseif (FinancialCashControlRoutine::enabled()) {
+                    $this->need(is_string($permit) && preg_match('/\A[0-9a-f]{64}\z/', $permit) === 1,
+                        'completed_refund_independent_verification_required');
+                }
                 $this->need($this->batchCompletion === null, 'completed_refund_batch_conflict');
                 $this->batchCompletion = [$plan, (int) $reviewer->id, $confirmation];
+                $this->batchPermit = $permit;
                 try {
                     foreach ($plan['items'] as $item) {
+                        if (FinancialCashControlRoutine::enabled()) break; // SQL commits the complete signed group.
                         if ($attestationIds !== null && $item['classification'] !== 'posting_required') continue;
                         $request = \App\Models\AuditEvent::query()->where('event', CompletedCashRefundRequest::EVENT)
                             ->where('entity_id', $item['operation_uuid'])->lockForUpdate()->sole();
@@ -107,11 +115,12 @@ final class GatedRefundWriter
                             $now, $reviewer, $confirmation, true, $item['proposal_id'], true);
                         $this->need($result['registry_created'] === true, 'completed_refund_batch_conflict');
                     }
-                    $proof = $service->completeBatchPostingLocked($this, $reviewer, $plan, $confirmation);
+                    $proof = $service->completeBatchPostingLocked($this, $reviewer, $plan, $confirmation, $permit);
                     return ['registry_created' => true, 'batch' => $proof,
                         'current_active_release_liquidity' => app(ActiveHeldCashRelease::class)->currentLiquidity($accountId)];
                 } finally {
                     $this->batchCompletion = null;
+                    $this->batchPermit = null;
                 }
             });
     }
@@ -123,14 +132,20 @@ final class GatedRefundWriter
 
     private function execute(User $actor, int $paymentId, int $accountId, string $amount,
         string $reference, string $method, string $date, string $reason, string $evidence,
-        string $uuid, DateTimeImmutable $now, ?User $reviewer, ?string $confirmation, bool $resolution = false, ?int $expectedProposalId = null, bool $batch = false): array
+        string $uuid, DateTimeImmutable $now, ?User $reviewer, ?string $confirmation, bool $resolution = false, ?int $expectedProposalId = null, bool $batch = false, ?string $permit=null): array
     {
         $reference = mb_strtoupper(trim($reference));
-        $write = function (array $context) use ($actor, $paymentId, $accountId, $amount, $reference, $method, $date, $reason, $evidence, $uuid, $now, $reviewer, $confirmation, $resolution, $expectedProposalId, $batch): array {
+        $write = function (array $context) use ($actor, $paymentId, $accountId, $amount, $reference, $method, $date, $reason, $evidence, $uuid, $now, $reviewer, $confirmation, $resolution, $expectedProposalId, $batch, $permit): array {
+                $this->requireWriteProtection();
                 $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
                 DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
                 $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null, 'gated_refund_issuance_lock');
-                $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                if ($reviewer === null) {
+                    $actor = FinancialActorBoundary::lock($actor);
+                } else {
+                    $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+                    FinancialActorBoundary::assertHttpActor($reviewer);
+                }
                 $this->treasury->authorize($actor);
                 abort_if($actor->isDisabled(), 403);
                 $candidate = Payment::query()->findOrFail($paymentId);
@@ -214,13 +229,20 @@ final class GatedRefundWriter
                         'gated_refund_replay_conflict');
                     $this->verifyCompletedEvidence($existing, (int) $posted->id, $accountId, $uuid, $reviewer, $confirmation);
                 }
+                // Reject reserved cash before creating even the source document.
+                // The treasury writer repeats the reservation check after allocation,
+                // because an allocation may restore previously released cash.
+                if (! $replay && $reviewer===null && $method==='treasury_cash' && FinancialCashControlRoutine::enabled()) {
+                    app(HeldCashReservation::class)->assertOrdinaryOutflow($accountId,
+                        \App\Support\FinancialAmount::validated($amount,'refund')->minor,$date);
+                }
                 $balance = app(TransactionService::class);
                 $before = $balance->accountBalanceMinor($subscriber);
                 $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_refund_mutation_scope');
                 $this->mutationIdentity = [$paymentId, $reference, $accountId, (int) $actor->id];
                 $this->completedCashReviewer = $reviewer === null ? null : (int) $reviewer->id;
                 try {
-                    $refund = $this->refunds->record($payment, $actor, $amount, $reference, $method, $date, $reason, $evidence, $this);
+                    $refund = $this->refunds->record($payment, $actor, $amount, $reference, $method, $date, $reason, $evidence, $this, $accountId, $uuid, $permit);
                     $posting = $this->treasury->post($actor, $accountId, 'payment_refund', (int) $refund->id, $this);
                 } finally {
                     $this->mutationIdentity = null;
@@ -235,15 +257,20 @@ final class GatedRefundWriter
                     && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $replay ? 0 : -$minor),
                     'gated_refund_effect_mismatch');
                 $created = $this->registry->record($context, $uuid, $legs, $now);
-                $this->need($created === ! $replay, 'gated_refund_operation_conflict');
-                $result = ['refund' => $refund, 'posting' => $posting, 'transaction_id' => (int) $entry->id, 'registry_created' => $created];
+                $atomicRefund=FinancialWriteGate::hasBoundWriter() && ($method==='bank_transfer' || $reviewer===null);
+                $this->need($created === (! $replay && ! $atomicRefund), 'gated_refund_operation_conflict');
+                $result = ['refund' => $refund, 'posting' => $posting, 'transaction_id' => (int) $entry->id, 'registry_created' => ! $replay];
                 if ($reviewer !== null) {
                     if ($created) {
-                        app(AuditLogger::class)->recordRequired('financial.completed_cash_refund', [
-                            'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
-                            'actor_user_id' => $reviewer->id,
-                            'after' => $this->completedProof($refund, (int) $posting['id'], $accountId, $uuid, $confirmation),
-                            'source' => 'internal']);
+                        if (FinancialCashControlRoutine::enabled()) {
+                            throw new DomainException('completed_refund_signed_source_required');
+                        } else {
+                            app(AuditLogger::class)->recordRequired('financial.completed_cash_refund', [
+                                'entity_type' => PaymentRefund::class, 'entity_id' => $refund->id,
+                                'actor_user_id' => $reviewer->id,
+                                'after' => $this->completedProof($refund, (int) $posting['id'], $accountId, $uuid, $confirmation),
+                                'source' => 'internal']);
+                        }
                     }
                     $this->verifyCompletedEvidence($refund, (int) $posting['id'], $accountId, $uuid, $reviewer, $confirmation);
                     if ($resolution && $created && ! $batch) {
@@ -276,6 +303,25 @@ final class GatedRefundWriter
     {
         return $this->completedCashReviewer !== null && $this->completedCashReviewer !== $actorId
             && $refund->method === 'treasury_cash' && $this->allowsPosting($refund, $accountId, $actorId);
+    }
+
+    /** Only the exact signed group currently being posted may create a split incident source. */
+    public function signedIncidentEnvelope(PaymentRefund $refund, int $accountId, string $uuid): string
+    {
+        $this->need($this->allowsCompletedCashPosting($refund,$accountId,(int)$refund->recorded_by)
+            && $this->batchCompletion!==null && is_string($this->batchPermit)
+            && preg_match('/\A[0-9a-f]{64}\z/',$this->batchPermit)===1,
+            'completed_refund_independent_verification_required');
+        [$plan,$reviewer,$confirmation]=$this->batchCompletion;
+        $item=collect($plan['items'])->firstWhere('operation_uuid',$uuid);
+        $this->need(isset($plan['source_binding']) && $item!==null && $item['classification']==='posting_required'
+            && $plan['account_id']===$accountId && $item['claimed_minor']===\App\Support\FinancialAmount::parse($refund->amount)->minor,
+            'completed_refund_batch_conflict');
+        $ids=[];
+        foreach ($plan['items'] as $member) $ids[$member['operation_uuid']]=$member['proposal_id'];
+        $payload=FinancialReceiptCorrectionRoutine::signedBatchPayload($accountId,$plan['count_id'],
+            $ids,$plan['source_binding'],$confirmation,$refund->disbursed_on->toDateString());
+        return json_encode(['permit'=>$this->batchPermit,'payload'=>$payload,'uuid'=>$uuid,'reason'=>$refund->reason],JSON_THROW_ON_ERROR);
     }
 
     private function completedProof(PaymentRefund $refund, int $postingId, int $accountId, string $uuid, string $confirmation): array
@@ -406,6 +452,20 @@ final class GatedRefundWriter
         $this->need($op !== null && $op->scope_key === 'water' && $op->effective_on === $date, 'gated_refund_prerequisite_unregistered');
         if ($verifyPeriod) $this->registry->verifyPeriod('water', (int) $op->period_id);
         return $op;
+    }
+
+    private function requireWriteProtection(): void
+    {
+        app(SubscriberFinancialWriteProtection::class)->requireActive();
+        app(TreasuryFinancialWriteProtection::class)->requireActive();
+        try {
+            $active = app(FinancialCorrectionDocumentProtection::class)->active()
+                && app(RefundReleasePeriodProtection::class)->active()
+                && app(FinancialApprovalAuditProtection::class)->active();
+        } catch (\LogicException $error) {
+            throw new DomainException('refund_financial_write_protection_missing', 0, $error);
+        }
+        $this->need($active, 'refund_financial_write_protection_missing');
     }
 
     private function need(bool $ok, string $reason): void

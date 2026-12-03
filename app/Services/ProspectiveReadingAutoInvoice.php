@@ -51,19 +51,30 @@ final class ProspectiveReadingAutoInvoice
     /** Caller holds subscriber and meter locks in the observation creation transaction. */
     public function capture(Reading $reading, User $actor, ?string $notes): void
     {
-        if (config('financial_candidate.invoices') !== true) return;
-        if (DB::transactionLevel() === 0 || (int) $reading->created_by !== (int) $actor->id || $this->intent((int) $reading->id, true)) {
+        if (! app(ProspectiveInvoiceEntry::class)->enabled()) return;
+        if (DB::transactionLevel() === 0 || (int) $reading->created_by !== (int) $actor->id || (!FinancialCashControlRoutine::enabled() && $this->intent((int) $reading->id, true))) {
             throw new DomainException('gated_auto_invoice_intent_conflict');
         }
         $configured = $this->configured();
         $eligible = $configured && $this->allowed($actor);
         $uuid = Uuid::uuid5(Uuid::NAMESPACE_URL, 'water:reading:auto:'.$reading->id.':'.$reading->sync_uuid)->toString();
-        app(AuditLogger::class)->recordRequired(self::EVENT, [
-            'entity_type' => Reading::class, 'entity_id' => $reading->id, 'actor_user_id' => $actor->id,
-            'after' => ['meter_id' => (int) $reading->meter_id, 'operation_uuid' => $uuid, 'notes' => $notes,
-                'configured' => $configured, 'eligible' => $eligible,
-                'pending' => $eligible ? $this->pending((int) $reading->meter_id) : []],
-        ]);
+        $intent = ['meter_id' => (int) $reading->meter_id, 'operation_uuid' => $uuid, 'notes' => $notes,
+            'configured' => $configured, 'eligible' => $eligible,
+            'pending' => $eligible ? $this->pending((int) $reading->meter_id) : []];
+        if (FinancialCashControlRoutine::enabled()) {
+            $audit = app(FinancialReadingRoutine::class)->captureIntent($reading, $actor, $notes);
+            $actual = $audit->after;
+            ksort($actual);
+            ksort($intent);
+            if ($actual !== $intent || (int) $audit->actor_user_id !== (int) $actor->id) {
+                throw new DomainException('gated_auto_invoice_intent_conflict');
+            }
+        } else {
+            app(AuditLogger::class)->recordRequired(self::EVENT, [
+                'entity_type' => Reading::class, 'entity_id' => $reading->id, 'actor_user_id' => $actor->id,
+                'after' => $intent,
+            ]);
+        }
     }
 
     public function hasIntent(Reading $reading): bool
@@ -74,7 +85,7 @@ final class ProspectiveReadingAutoInvoice
     /** Only the original authorized actor can resume an unposted null-notes intent from the web. */
     public function canResume(Reading $reading, User $actor): bool
     {
-        if (config('financial_candidate.invoices') !== true || $reading->is_invoiced
+        if (! app(ProspectiveInvoiceEntry::class)->enabled() || $reading->is_invoiced
             || (int) $reading->created_by !== (int) $actor->id || ! $this->allowed($actor)) return false;
         $audit = $this->intent((int) $reading->id);
         $data = $audit?->after;
@@ -101,8 +112,13 @@ final class ProspectiveReadingAutoInvoice
         $meter = $reading->meter;
         if (! $meter || ! $meter->subscriber) throw new DomainException('gated_auto_invoice_meter_missing');
         $ids = array_column($data['pending'], 0);
+        $permit = null;
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== ''
+            && ! DB::table('financial_posting_operations')->where('operation_uuid',$data['operation_uuid'])->exists()) {
+            $permit = app(ReadingInvoiceAuthorityClient::class)->permit($reading,$actor,$data['operation_uuid']);
+        }
         return app(GatedInvoiceTransferWriter::class)->issue($actor, (int) $meter->subscriber_id, (int) $meter->id,
-            $data['operation_uuid'], now()->toDateTimeImmutable(), $notes, $ids, (int) $reading->id)['invoice'];
+            $data['operation_uuid'], now()->toDateTimeImmutable(), $notes, $ids, (int) $reading->id,$permit)['invoice'];
     }
 
     /** Recheck intent and frozen observation set under the financial writer's meter lock. */

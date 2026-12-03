@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\InvoiceResource;
 use App\Models\Invoice;
 use App\Models\Meter;
 use App\Models\Reading;
@@ -164,7 +165,7 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
         $this->assertStringContainsString('—', $html);
     }
 
-    public function test_recalculate_does_not_borrow_unrelated_meter_readings(): void
+    public function test_manual_invoice_recalculation_is_disabled_and_does_not_change_the_draft(): void
     {
         $meter = $this->meter();
         $invoice = Invoice::create([
@@ -181,7 +182,7 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
         ]);
         $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-15', 50);
 
-        $this->postJson('/api/invoices/'.$invoice->id.'/recalculate')->assertOk();
+        $this->postJson('/api/invoices/'.$invoice->id.'/recalculate')->assertForbidden();
         $this->assertEqualsWithDelta(1200, (float) $invoice->fresh()->consumption_fee, 0.01);
     }
 
@@ -200,7 +201,7 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
             ->assertJsonPath('last_reading', 20);
     }
 
-    public function test_invoice_edit_cannot_desynchronize_its_reading_period(): void
+    public function test_manual_invoice_edit_is_disabled_and_cannot_desynchronize_its_reading_period(): void
     {
         $meter = $this->meter();
         $reading = $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-12', 10);
@@ -208,13 +209,13 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
 
         $this->putJson('/api/invoices/'.$invoice->id, [
             'billing_period_start' => '2026-01-01',
-        ])->assertUnprocessable()->assertJsonValidationErrors('billing_period_start');
+        ])->assertForbidden();
 
         $this->assertSame('2026-02-01', $invoice->fresh()->billing_period_start->toDateString());
         $this->assertSame($invoice->id, $reading->fresh()->invoice_id);
     }
 
-    public function test_recalculate_restores_period_from_the_invoices_own_readings(): void
+    public function test_manual_invoice_recalculation_cannot_rewrite_a_billing_period(): void
     {
         $meter = $this->meter();
         $invoice = Invoice::create([
@@ -231,10 +232,10 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
         ]);
         $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-12', 10, 0, $invoice->id);
 
-        $this->postJson('/api/invoices/'.$invoice->id.'/recalculate')->assertOk();
+        $this->postJson('/api/invoices/'.$invoice->id.'/recalculate')->assertForbidden();
 
-        $this->assertSame('2026-02-01', $invoice->fresh()->billing_period_start->toDateString());
-        $this->assertSame('2026-02-28', $invoice->fresh()->billing_period_end->toDateString());
+        $this->assertSame('2026-01-01', $invoice->fresh()->billing_period_start->toDateString());
+        $this->assertSame('2026-01-31', $invoice->fresh()->billing_period_end->toDateString());
     }
 
     public function test_pdf_never_invents_period_dates_for_an_invoice_without_stored_period(): void
@@ -320,4 +321,87 @@ class ReadingPeriodInvoiceConsistencyTest extends TestCase
         $this->assertDatabaseCount('readings', 1);
     }
 
+
+    public function test_manual_invoice_creation_and_meter_issue_are_disabled(): void
+    {
+        $meter = $this->meter();
+
+        $this->postJson('/api/invoices', [
+            'subscriber_id' => $meter->subscriber_id,
+            'meter_id' => $meter->id,
+        ])->assertForbidden();
+
+        $this->postJson('/api/invoices/generate-meter', [
+            'subscriber_id' => $meter->subscriber_id,
+            'meter_id' => $meter->id,
+        ])->assertForbidden();
+
+        $this->assertDatabaseCount('invoices', 0);
+    }
+
+    public function test_historical_invoice_correction_is_disabled_without_mutating_the_source(): void
+    {
+        $meter = $this->meter();
+        $reading = $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-12', 10);
+        $invoice = Invoice::create([
+            'subscriber_id' => $meter->subscriber_id,
+            'meter_id' => $meter->id,
+            'invoice_type' => 'meter',
+            'bill_number' => 'INV-HISTORICAL-LOCK',
+            'bill_date' => '2026-03-12',
+            'billing_period_start' => '2026-02-01',
+            'billing_period_end' => '2026-02-28',
+            'consumption_fee' => 6000,
+            'total_amount' => 6000,
+            'status' => 'issued',
+        ]);
+        $beforeInvoice = $invoice->fresh()->getAttributes();
+        $beforeReading = $reading->fresh()->getAttributes();
+
+        $this->postJson('/api/invoices/'.$invoice->id.'/correct-historical', [
+            'current_reading' => '20.00',
+            'reason' => 'No historical correction is authorized',
+        ])->assertForbidden();
+
+        $this->assertSame($beforeInvoice, $invoice->fresh()->getAttributes());
+        $this->assertSame($beforeReading, $reading->fresh()->getAttributes());
+    }
+
+    public function test_filament_invoice_resource_exposes_no_manual_create_or_edit_page(): void
+    {
+        $meter = $this->meter();
+        $invoice = Invoice::create([
+            'subscriber_id' => $meter->subscriber_id,
+            'meter_id' => $meter->id,
+            'invoice_type' => 'meter',
+            'bill_number' => 'INV-READ-ONLY-RESOURCE',
+            'bill_date' => '2026-03-12',
+            'billing_period_start' => '2026-02-01',
+            'billing_period_end' => '2026-02-28',
+            'consumption_fee' => 6000,
+            'total_amount' => 6000,
+            'status' => 'issued',
+        ]);
+
+        $this->assertFalse(InvoiceResource::canCreate());
+        $this->assertFalse(InvoiceResource::canEdit($invoice));
+        $this->assertSame(['index'], array_keys(InvoiceResource::getPages()));
+    }
+
+    public function test_bulk_invoice_endpoint_is_unavailable_outside_the_test_environment(): void
+    {
+        $meter = $this->meter();
+        $reading = $this->reading($meter, '2026-02-01', '2026-02-28', '2026-03-12', 10);
+
+        app()->detectEnvironment(fn () => 'staging');
+        try {
+            $this->postJson('/api/readings/bulk-invoice', [
+                'ids' => [$reading->id],
+            ])->assertForbidden();
+        } finally {
+            app()->detectEnvironment(fn () => 'testing');
+        }
+
+        $this->assertDatabaseCount('invoices', 0);
+    }
 }

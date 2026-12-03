@@ -55,6 +55,11 @@ class CashSessionResource extends Resource
         ];
     }
 
+    public static function shouldRegisterNavigation(): bool
+    {
+        return config('database.financial_admin_bridge_worker')===true && static::canAccess();
+    }
+
     public static function canCreate(): bool
     {
         return false;

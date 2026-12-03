@@ -27,7 +27,7 @@ class AdminPanelProvider extends PanelProvider
             ->default()
             ->id('admin')
             ->path('admin')
-            ->login()
+            ->login(config('database.financial_admin_bridge_worker')===true ? \App\Filament\Auth\ReadOnlyAdminLogin::class : \Filament\Auth\Pages\Login::class)
             ->brandName(fn () => $this->getBrandName())
             ->brandLogo(fn () => $this->getBrandLogoHtml())
             ->favicon(fn () => $this->getFavicon())

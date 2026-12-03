@@ -1,0 +1,288 @@
+# Permanent close — locked balances (2026-11-26)
+
+**Status: NOT APPROVED.** PR #202 is a draft candidate. No production merge, migration, data mutation, or deployment is authorized by this record.
+
+## Approved ancestry
+
+- Fixed base: #175 at `9c7b5eca59559d12439ec164dc64f78df278344a`.
+- Accepted continuation: #191 and accepted #195–#201 only.
+- The accepted #175-to-#201 ancestry was verified as exactly 40 commits, ending at `e150d285512cbf94854a80b6ad466fee1bd6959c`.
+- Excluded: #176–#190, #192–#194, and the foundation branch.
+- Candidate: PR #202, `release/resume-175-final-accounting-integration`, based on `main`. Do not merge while any gate below remains unproven.
+
+## Latest repository observation
+
+The PR head before the file-boundary change was `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`, 1,074 commits ahead of accepted #201 with no divergence. The file-boundary change is at `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28`; the current head is `8aac5de1a58462116439b8b3c072459c46be4fd7`, 1,076 commits ahead with no divergence. PR #202 remains open, draft and mergeable; mergeability is not acceptance.
+
+The detailed chronology is maintained in [FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md](../FINANCIAL_EXCLUSIVITY_DELIVERY_PLAN_20261130.md). Four workflows completed successfully on exactly `70b84f1e89b23a91ee44915878fcfe0a3e8a4236`:
+
+- Full-schema MySQL restricted workers, signed three-role close CLI flow and closed-fixture restore: [46922709853](https://github.com/iitij/water/actions/runs/46922709853).
+- Review and close grant isolation: [46922710078](https://github.com/iitij/water/actions/runs/46922710078).
+- Integrated SQLite and MySQL accounting cycle: [46922710075](https://github.com/iitij/water/actions/runs/46922710075).
+- Isolated MySQL restore and populated legacy meter-impact fixture: [46922709890](https://github.com/iitij/water/actions/runs/46922709890).
+
+All four runs and all listed jobs/steps concluded successfully. The candidate then advanced to `e5681c5c1d92d28f624c00f6e2a2a36e379f7e28`, which adds protected external evidence-file checks. No Actions run was attached to `e5681c5` at the time of this update; the `70b84f1` green runs are not validation of that change.
+
+## Four required acceptance gates
+
+1. **Shortage and commitments:** retain actual source documents, recovery proposals/approvals, loss decisions, carry terms, transit/custody/held liabilities, dated destination evidence, and adjacent-period roll-forward. Do not infer opening balances or create receivables/liabilities to force equality. CI fixtures are synthetic; staging evidence is still required.
+2. **Actual posting-path coverage:** inventory every live API, Filament, CLI, queue and raw SQL entrypoint and the exact runtime/review/close grants. Zero direct DML alone is not end-to-end exclusivity. Current diagnostic flags remain false until observed proof supports them.
+3. **Integrated accounting:** SQLite and MySQL targeted cycle tests passed on ancestor `e538f4a`. Re-run only affected acceptance on the current head; do not repeat unrelated accepted suites.
+4. **Independent permanent close:** the candidate has a MySQL close CLI and three-role signed privilege challenge, but the green test creates disposable keys and a file-backed SQLite journal in the same CI process. The target must prove separately protected verifier/journal ownership, distinct worker identities and connections, trusted public keys, two-person approval, immutable snapshots, rollback, replay rejection and consecutive-close continuity. No partial proof may authorize a transition.
+
+## Deployment and data safety
+
+- The hosting target is Namecheap cPanel with MySQL. Owner previously confirmed PHP 8.4; verify actual staging configuration before deployment.
+- Do not change production or merge an unaccepted candidate.
+- Do not require an empty database, delete/reset subscriber or reading data, or invent historical/opening balances.
+- Legacy meter and retired-billing migrations must preserve existing rows; inspect actual staging migration status and impact before running any migration.
+- Staging must prove runtime routing, per-process credentials, TLS, backup schedule/retention, and a full restore of database rows, routines, triggers and reading attachments before production approval.
+
+## Current blockers
+
+- The requested historical permanent-close file was absent from the candidate tree; this file now records the current gate state.
+- Actual staging access and deployment evidence have not been established in this run.
+- The independent verifier/journal is not yet proven separate from the application host/process.
+- Strict raw SQL and complete entrypoint exclusivity remain unverified by design.
+- Held-cash release and signed-refund restricted execution remain target-unverified.
+- Current-head CI is pending; ancestor green runs are not substitutes.
+- Production remains unchanged and closure is not certified.
+
+## Staging availability and current boundary
+
+The repository's Namecheap remote/database/backup workflows are manually dispatched from `main`; the remote workflow includes both read-only audits and mutating operations. The PDF stage workflow is only a synthetic PDF-browser trial, not a full Water staging deployment. No full application staging run appears in the recent Actions history. No hosting workflow was dispatched in this run, and no production configuration was changed.
+
+The current close file checks do not prove the verifier's OS identity, external journal ownership, or remote durability. The independent verifier and real staging gates remain unresolved.
+
+
+## Strict close authorization gate correction (2026-12-02)
+
+The code checkpoint is `c48e0e60b3ce25e29cff1dcfb91a291337fefed2` (implementation `ffc6b46b19498d4ee96e69bb4c2c7be47c401ee0`, QA harness isolation `c48e0e60b3ce25e29cff1dcfb91a291337fefed2`). It closes a fail-open gap: the readiness adapter previously ignored the diagnostic-only `complete_writer_coverage_unverified` blocker while the diagnostic deliberately returned all strict certification flags as false. Signed role observations alone could therefore reach the close coordinator without a proven complete writer boundary.
+
+The new `FinancialCloseReadinessProofSource::assertWriterCoverageCertified` requires, before freeze/prepare/approve:
+- `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `runtime_privileges_verified`, `complete_writer_coverage_verified`, and `closure_authorized` all explicitly true;
+- observed operation write surface, no unclassified writes and zero direct financial DML;
+- every writer-family and direct-writer entrypoint explicitly verified; and
+- every known operational gap explicitly accepted.
+
+`FinancialClosePrivilegeIntent` applies this gate before constructing an intent/challenge, and the readiness proof recomputes it again under the locked transaction before a non-abort transition. Emergency abort and read-only approval replay remain separate. The current diagnostic still reports these flags false, so the real staging close now fails closed rather than appearing certified.
+
+The full-schema QA fixture first proves that the default configuration rejects intent before challenge issuance. It then sets `allow_synthetic_close_certification` only in the disposable `testing` process to retain its signed lifecycle-mechanics scenario, and restores the prior value in `finally`. This is synthetic CI plumbing, not staging or production evidence; the override is ignored outside `testing`.
+
+## Current head and CI status (2026-12-02)
+
+PR #202 remains open, draft and unmerged on `release/resume-175-final-accounting-integration`; base `main` remains `0681c12f47d6b542c35d6d487a2bb810762bfb16`. The fixed #175-to-accepted-#201 ancestry remains 40 commits, and #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` to code head `c48e0e6` is 1,081 commits ahead with zero behind and the merge base exactly #201. Excluded PR ranges and the foundation branch were not used.
+
+No Actions workflow run is attached to `ffc6b46` or `c48e0e6`; the current head has zero workflow runs and zero commit statuses. The only check run observed on the head is the unrelated `reject-removed-feature` check, successful at [46933940184](https://github.com/iitij/water/actions/runs/46933940184). It is not close acceptance. The last relevant green full-schema/review/integration/restore workflows remain attached to ancestor `70b84f1` only (46922709853, 46922710078, 46922710075, 46922709890); they do not validate this gate correction. The affected full-schema workflow must execute on the new code before any acceptance claim.
+
+No Namecheap workflow was dispatched. The deployment guide requires a separately authorized cPanel-to-Actions SSH key and `NAMECHEAP_SSH_PRIVATE_KEY` secret before its read-only audit can run. The repository still has no full Water staging deployment workflow; the stage-browser workflow is only a synthetic PDF trial. No production data, settings, migrations, or deployment were changed. Permanent close and production delivery remain NOT APPROVED.
+
+## Two-phase close authorization correction (2026-12-02)
+
+The challenge path previously called the final writer certification gate before issuing the privilege challenge. That gate required `runtime_privileges_verified`, although the three-role challenge is the mechanism that obtains that evidence. The ordering was circular.
+
+Candidate commits:
+- `15384a5aef1e5d700e547cae393e13bd0b3770ca`: split pre-challenge writer inventory certification from final transition certification.
+- `e8bbc410d2ad61e8a844b7956ad0e7d1a0580863`: challenge intent now requires only the pre-challenge inventory gate.
+- `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`: add five focused unit tests for the two phases and rejection of incomplete evidence.
+
+The pre-challenge gate still requires independently established raw-SQL exclusivity, complete entrypoint coverage, complete writer inventory, an observed write surface with zero direct financial DML and no unclassified rights, every writer/direct-writer entrypoint verified, and every known operational gap accepted. It deliberately does not claim runtime privilege verification or authorize a close.
+
+After the coordinator consumes the one-use signed challenge from the distinct runtime, review and close identities, the final gate derives `runtime_privileges_verified` from that successful verification. The final `closure_authorized` flag is supplied only after the action-specific period evidence, predecessor, cutoff manifest, snapshot/carry continuity and required guard checks have passed inside the locked close transaction. Abort recovery and read-only approval replay remain separate.
+
+**This corrects gate ordering; it does not certify the candidate.** The current diagnostic still reports raw-SQL exclusivity, entrypoint exclusivity and complete writer coverage as false, and held-cash release/signed-refund operational gaps as unaccepted. Therefore the pre-challenge gate still blocks the real candidate. The five new unit tests have been committed but no CI run or commit status is available for the new head; they are not reported as passed.
+
+At head `a6d465a9df1f59e1b0deb9bc274b148f0215de7a`, the approved #201 ancestry remains exact: 1,086 commits ahead, zero behind, merge base `e150d285512cbf94854a80b6ad466fee1bd6959c`. The branch remains the existing PR #202 branch. No excluded PR range or foundation branch was introduced. No production or staging database, deployment, migration or data was changed.
+
+## Collection-evidence entrypoint and legacy fallback hardening (2026-12-02)
+
+Current candidate source review confirms the earlier PR discussion about evidence paths has since been addressed in the service flow: `NonCashClaimService::submit/reject`, `LateReceiptReviewService::submit` and its rejection branch in `decideInternal`, and `ProspectiveSettlementEntry::decide` route evidence-only writes through `CollectionEvidenceGate`. The gate uses the current server event date in `Asia/Aden` as the effective period date; instrument/payment dates remain provenance. Monetary approvals remain with the gated posting writers.
+
+One remaining fail-open edge was found: if `financial_scopes.water` did not exist and no candidate/verifier flag was enabled, the gate used an ordinary transaction for the legacy path regardless of environment. The candidate now permits that legacy fallback only in `testing` or `local`, with no candidate and no scope row. Missing scope in staging/production now returns `financial_scope_not_configured`; no unbounded evidence write is attempted. The gate still rejects this path outside testing/staging even when a scope exists, so production operation is intentionally not enabled before staging acceptance.
+
+Commits:
+- `956eba7e0dba71d66370f96e06d48bfd216c920d`: restrict legacy fallback.
+- `ca9b6daa1be7b6a7aa5a8f7f6abdc6a234ffc2ad`: add two policy unit tests.
+- `2b3faeddf7ecb227a72695dafd8287c08219f5e0` and `a57afbdd09b7cd99f8736d254cb1da3fa70ae004`: include the close-gate and collection-fallback tests in the targeted full-schema workflow and its path filters.
+
+The five two-phase close-gate unit tests and two collection-fallback policy tests are committed. The affected full-schema workflow now lints the changed services/tests and runs both unit suites before the existing MySQL full-schema scenario. No workflow run or commit status is currently available for head `a57afbdd09b7cd99f8736d254cb1da3fa70ae004`; none of these new tests is reported as passed.
+
+PR #202 remains open, draft and unmerged; current head `a57afbdd09b7cd99f8736d254cb1da3fa70ae004` is 1,093 commits ahead of accepted #201, zero behind, with merge base exactly `e150d285512cbf94854a80b6ad466fee1bd6959c`. Base `main` is `0681c12f47d6b542c35d6d487a2bb810762bfb16`. No excluded PR range or foundation branch was introduced. No staging/production command, migration, data write or deployment was performed.
+
+## Shared legacy-fallback closure across financial entrypoints (2026-12-02)
+
+A broader route audit found the same missing-scope fallback in candidate entry methods: when the feature flag was off and `financial_scopes.water` was absent, several `enabled()` methods returned false, allowing controllers/actions to call legacy `PaymentService` implementations. This was not acceptable outside isolated development/test environments.
+
+Added `FinancialCandidateEntryPolicy` and applied it to `CollectionEvidenceGate`, `ProspectiveSettlementEntry`, `ProspectiveCashReceiptEntry`, `ProspectiveInvoiceEntry`, `ProspectiveRefundEntry`, `ProspectiveSubscriberTransferEntry`, `ProspectiveHandoverEntry`, and `PaymentController::prospectiveVoidApi`. Legacy fallback is now allowed only when environment is `testing` or `local`, candidate mode is off, and the water financial scope is absent. If the scope is absent in staging/production, the call rejects with `financial_scope_not_configured`; if a scope exists, the existing candidate gate is required. The existing testing/staging-only environment guards remain; this does not enable production.
+
+Actual API routes reviewed: `POST /payments`, `POST /subscribers/{id}/collect-payment`, `POST /invoices/pay`, `POST /invoices/{id}/pay`, `POST /payments/{id}/void`, `POST /payments/{id}/void-decision`, `POST /payments/{id}/refund`, `POST /payments/{id}/transfer-account`, plus claim/late-receipt submit, reject, clear and decide routes. The collection/invoice/refund/transfer/void routes now reach the shared candidate entry policy before any legacy fallback. Payment model guards reject delete/restore and financial-field changes; locked invoice model guards reject financial mutation/deletion.
+
+Key commits: `83b7bcde0dcde4d76f6b3505569035d651d899f6` (shared policy), `d5fe16a2277d3b45ef55027233dc0c71065325fc` (evidence gate), `aac279b5fdae0691e5b8e35e7a0ea70d8d5780f6`, `97248410ce764c8bc3ffea07192e7588455d21ad`, `00f4d15f1a72be29e21c4ccee896640e233f03d1`, `5a7a5d83006d5e3bacde8d9747f324a27213d227`, `e1be7693cb1254a8c4c4d6f39565a7c1f23cfa19`, `025069e9a514b876e451e5991e6b5fc3c509c21b`, and `959f5bbca2483ef77cbac5d04f6bd1c14a053f34` (receipt void API). Workflow commit `ca532e17de0a43cb148f85f04911c45ce8aa57a6` adds the void controller to lint/path filters.
+
+The shared policy unit suite remains committed but unexecuted because no Actions run or commit status is available for the current code head. This is a targeted guard improvement, not proof of full writer coverage. The diagnostic still reports raw-SQL/entrypoint/complete-writer certification false, and held-cash release/signed-refund restricted execution unaccepted. No staging or production database, deployment, migration or user data was changed.
+
+## Automatic-only invoice mutation boundary (2026-12-02)
+
+A targeted API/Filament audit found manual invoice mutations still exposed despite the approved automatic-reading invoice path. Closed the server-side entrypoints on this candidate:
+
+- POST /api/invoices, PUT/PATCH /api/invoices/{id}, POST /api/invoices/generate-meter, POST /api/invoices/{id}/correct-historical, and the single/bulk manual recalculate endpoints now reject with HTTP 403.
+- ReadingController::bulkInvoice is restricted to APP_ENV=testing; staging and production reject it. The automatic reading-invoice service path was not changed.
+- Filament InvoiceResource is read-only for create/edit: only the index page remains, the create header action and manual generation action are removed, and the historical-correction action is removed. Cancellation remains a reversal workflow.
+
+Commits:
+- 05636234194f3e34c7c6a1adadb2c8defa24ed96 — API/Filament mutation guards, affected tests, and workflow path/lint/test wiring.
+- 32645430d03d1a42a8bd58ce05e8f2aeff5b3a3c — scope the synthetic predecessor-proof override to the single test assertion.
+- 8e2354a4bff44109e4568ac7fd9869f6c3b174a6 — verify bulk invoice issuance is unavailable outside testing.
+
+ReadingPeriodInvoiceConsistencyTest now expects manual edit/recalculation to be rejected and verifies that invoice/reading rows remain unchanged; it also covers manual create/generate, historical correction, Filament page exposure, and the staging bulk-invoice denial. The full-schema workflow path filters, lint list and targeted test step were extended for these files.
+
+CI status is still UNVERIFIED on current head. The last observed full-schema run, 46941927307, was on predecessor 9b42a1b22bf3a9c9c01bd9f380aa81e582795091 and failed after 2,137 assertions at FinancialFullSchemaIsolationTest.php:4195: it expected close_privilege_intent_prepared_snapshot_mismatch but the new writer gate correctly failed earlier with close_readiness_unverified:writer_exclusivity_unverified. The test-only synthetic certification override is now scoped around that one predecessor-continuity assertion and restored before the actual coordinator path. No Actions run/check status is available for 8e2354a4bff44109e4568ac7fd9869f6c3b174a6; none of these changed tests is reported as passed.
+
+This closes only the Laravel API and Filament manual invoice add/edit/correction paths. Flutter still contains manual issue/edit/recalculate affordances that must be removed or replaced; invoice draft delete endpoints/actions were not changed and remain a separate retention review item. The automatic-on-reading setting and actor eligibility still require confirmation on staging. Do not claim full invoice-entry exclusivity from this targeted closure.
+
+PR #202 remains open, draft and unmerged. The accepted ancestry is unchanged: merge base exactly #201 e150d285512cbf94854a80b6ad466fee1bd6959c, 1,113 commits ahead and zero behind; from #175 9c7b5eca59559d12439ec164dc64f78df278344a, 1,153 commits ahead and zero behind. No excluded PR range or foundation branch was used as a base. main remains 0681c12f47d6b542c35d6d487a2bb810762bfb16.
+
+The four release blockers remain:
+1. Shortage and commitments: synthetic evidence exists; actual source documents and adjacent-period evidence on staging are absent.
+2. Posting-path exhaustiveness: API invoice create/edit/correction is now blocked, but Flutter surfaces, other Filament actions, CLI/queue writers and raw SQL are not certified. raw_sql_exclusivity_verified, exclusive_entrypoints_verified, complete_writer_coverage_verified and closure_authorized remain false.
+3. Integrated cycle: prior SQLite/MySQL runs are ancestor evidence only; no affected current-head regression run is available.
+4. Independent close: test-only signed challenge flow exists, but separate target verifier/journal ownership and actual staging identity separation remain unproven. The close gate must remain fail-closed.
+
+No staging/production command, migration, database write, backup/restore drill or deployment was performed. No subscriber/reading data was repaired, deleted or reset. Production remains unchanged.
+
+
+## Latest run checkpoint — 2026-12-02
+
+The current code checkpoint is `b0742b82b6df0e13581d286f8806259774646fc6`; the PR branch's latest tip may include coordination-only commits after that code checkpoint. PR #202 remains open/draft/unmerged on `release/resume-175-final-accounting-integration`, based on `main` `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+
+The exact authorized lineage was rechecked:
+- #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c`: 40 commits, no divergence.
+- #201 → code checkpoint `b0742b8`: 1,115 commits ahead, zero behind, merge base exactly #201.
+- No excluded #176–#190, #192–#194, or foundation branch was used.
+
+On prior code head `c8aa106fb1597a4688c2aae8a6c72cc8d37bc359`, review isolation [46950116317](https://github.com/iitij/water/actions/runs/46950116317) and isolated MySQL restore [46950116351](https://github.com/iitij/water/actions/runs/46950116351) succeeded. Full-schema [46950116333](https://github.com/iitij/water/actions/runs/46950116333) failed before its schema/close scenario: 18 errors, zero assertions in the invoice feature test, all caused by MySQL 1419 when the `protect_user_identity_delete` trigger was created by `2026_11_25_010000_protect_user_identity.php:25`. The workflow set `log_bin_trust_function_creators=1` only after that test. Commit `b0742b8` moves the same setting to an early step on the disposable MySQL service before database-backed tests. This does not grant SUPER to QA or change any application migration.
+
+No Actions run/status was visible for `b0742b8` at the last check; the correction remains unverified. Do not infer success from the ancestor runs. Re-run only the affected full-schema workflow after the new commit is picked up; the review and restore suites passed on the prior head and are unaffected by this workflow-ordering change.
+
+**Approval remains NOT APPROVED.** Actual shortage/recovery/carry documents and adjacent-period evidence on staging are absent; exhaustive Flutter/Filament/CLI/queue/raw-SQL writer coverage and restricted release/refund execution remain uncertified; no current-head integrated SQLite/MySQL cycle is recorded; the independent staging verifier/journal and real two-person close remain unproven. Namecheap staging, backup scheduling, full restore and G2–G6 remain open. No production or staging data/configuration was changed; no subscriber/reading data was repaired, deleted or reset.
+
+
+## Current execution checkpoint — 2026-12-03
+
+The live PR metadata was re-read before continuing:
+- PR #202 remains open, draft and unmerged; branch `release/resume-175-final-accounting-integration`, base `main` at `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+- Current code/test head after the targeted fixture correction: `9149aa0e992cda0d8759ffc86e4740c2cf4a8655`.
+- Accepted #201 is `e150d285512cbf94854a80b6ad466fee1bd6959c`. Comparison confirms #201 → current head is 1,122 commits ahead, zero behind, merge base exactly #201. The approved #175 → #201 segment remains exactly 40 commits. No excluded #176–#190, #192–#194, or foundation branch was introduced.
+- GitHub currently reports the PR as not mergeable; do not merge. The branch remains the only active candidate.
+
+### Current-head CI observation before the latest test-only correction
+
+On prior head `b87ba421a42f76d2e165fc0303cdddb8cb260406`:
+- Review worker isolation [46971623709](https://github.com/iitij/water/actions/runs/46971623709) — success.
+- Isolated MySQL backup/restore [46971623715](https://github.com/iitij/water/actions/runs/46971623715) — success.
+- Financial full-schema worker isolation [46971623763](https://github.com/iitij/water/actions/runs/46971623763) — still in progress at last observation. Close-gate, collection fallback, automatic-only invoice, refund signature tests, schema migration and restricted grant provisioning steps passed; the real-schema/close-worker step was still running, and the closed-fixture/reading-attachment restore step had not started.
+- Final accounting integration [46971623823](https://github.com/iitij/water/actions/runs/46971623823) — failed on both SQLite and MySQL in `CashSessionApiTest::test_late_receipt_review_requires_independent_verified_handover_and_posts_once`: 15 tests, 205 assertions, one failure per engine. The failing request returned 422 with the validation that the cash receipt date must not precede the approved original till close or treasury opening.
+
+### Root cause and narrow correction
+
+The failing test used Laravel `today()` (default UTC) for payment date, treasury opening date, and receipt date. The production service correctly compares the close timestamp after conversion to the business timezone `Asia/Aden`. The CI run occurred at 21:12 UTC, already after midnight in Aden; the test therefore supplied the previous Aden business date and violated the intended cutoff. This is a test-fixture timezone mismatch, not a reason to weaken the financial date guard.
+
+Commit `9149aa0e992cda0d8759ffc86e4740c2cf4a8655` changes only the four date expressions inside that one test to use `today('Asia/Aden')`, including the negative prior-day case. No application service, database migration, production setting, or user data was changed.
+
+No workflow run or commit status was attached to `9149aa0` at the last check. The correction is not yet validated. The next required run is the affected accounting integration workflow on this head; do not rerun the already-green review-isolation or restore workflows solely to refresh badges. The full-schema workflow on `b87ba42` is separate and must be observed to completion before its result is recorded.
+
+### Release gates remain NOT APPROVED
+
+1. Shortage/commitments: synthetic source and carry scenarios exist, but actual dated source documents, approvals, recoverability/loss decisions, owner/due-date evidence and adjacent-period roll-forward have not been demonstrated on staging. Do not invent balances or liabilities.
+2. Writer exclusivity: the actual API/Filament paths have targeted guards, but exhaustive Flutter, remaining Filament, CLI, queue, scheduled task and raw-SQL inventory plus effective runtime/review/close grants are not independently certified. The strict flags `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, and `closure_authorized` remain false. Flutter invoice affordances and retained legacy endpoints remain explicit audit items.
+3. Integrated cycle: the current-head SQLite/MySQL run failed only at the Aden-date fixture described above; rerun that affected workflow on `9149aa0` and record its actual result.
+4. Independent close: synthetic signed three-role CI flow is not proof of a separately owned staging verifier/journal, distinct OS/service identities, trusted external public keys, durable one-use challenge storage, or a real two-person close. The real close must remain fail-closed.
+5. Hosting: no full Water staging deployment/verification has been established. Namecheap cPanel SSH authorization, staging routing/credentials/TLS, actual migration-impact inspection, scheduled backup/retention and full restore of MySQL rows/routines/triggers plus reading attachments remain open. G2–G6 and production handover remain open.
+
+No staging or production workflow was dispatched, no migration or database write was performed, and no production setting changed. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances.
+
+
+## Execution checkpoint — 2026-12-03 00:25 Asia/Aden
+
+### Authorized lineage and live candidate
+- Re-read this close record, the delivery plan and PR #202's delivery objective before continuing.
+- PR #202 remains open, draft and unmerged on `release/resume-175-final-accounting-integration`; base `main` is `0681c12f47d6b542c35d6d487a2bb810762bfb16`.
+- Current branch head: `2d31187638673834a6b4abe40f4324ebf19eaf1a`. Functional test/client changes are present by `13ece72a21a50e2f92dd4593a0ebb6febad86e39`; later commits only format those methods/tests and add interface documentation, with no behavior change.
+- Accepted #201: `e150d285512cbf94854a80b6ad466fee1bd6959c`. Comparison confirms #201 → current head is 1,142 commits ahead, zero behind, with merge base exactly #201. #175 → #201 remains 40 commits. No excluded #176–#190, #192–#194, or foundation branch was used.
+- GitHub's mergeability field varied between reads; keep the PR draft and do not merge regardless. No production operation is authorized.
+
+### Integration test failures and corrections
+The earlier accounting integration run [46974861440](https://github.com/iitij/water/actions/runs/46974861440) confirmed:
+- `CashSessionApiTest` passed after the Aden business-date fixture correction: 15 tests / 223 assertions.
+- `SingleCurrentMeterTest` passed after being aligned to automatic reading-based issuance: 31 tests / 195 assertions.
+- `PostedFinancialDocumentTest` then failed because its legacy fixtures still expected manual invoice create/update endpoints to return 201/200; the actual API correctly returned 403 under the current policy.
+
+The following affected fixtures were updated on this same branch, without weakening API guards:
+- `PostedFinancialDocumentTest`: create invoices through the reading endpoint with automatic issuance enabled; assert manual issue, edit, draft edit and recalculation return 403 without changing the document or ledger.
+- `HistoricalTariffTest`: issue from the reading endpoint and verify the historical tariff line/period; a second manual invoice request must return 403 and create no duplicate.
+- `MobileConnectivityFixesTest`: its invoice helper now uses automatic issuance from the reading endpoint rather than `/invoices/generate-meter`.
+- `SingleCurrentMeterTest`: verifies automatic issue against the sole current meter, rejects manual API issue, verifies the Filament invoice resource is read-only, and preserves an old invoice/receipt through meter replacement using an automatically issued source invoice.
+- The Aden-date correction in `CashSessionApiTest` uses `today('Asia/Aden')` only within the affected test; the service's business-date fence was not weakened.
+
+The corrected integration run [46975757720](https://github.com/iitij/water/actions/runs/46975757720) was queued with SQLite and MySQL jobs still queued at the last observation. It has not yet proved the revised suites.
+
+### Flutter write boundary
+- `InvoicesRemoteDataSource` now fails locally with `UnexpectedFailure` for manual create, meter invoice generation, update, single recalculation and bulk recalculation. It sends no request for these operations.
+- `ReadingsRemoteDataSource.bulkIssueInvoices` likewise fails locally; invoice creation is expected from the source reading flow.
+- The Flutter API-contract test now asserts those methods fail without network requests while invoice cancellation retains its operation UUID.
+- The `InvoicesRepository` contract comments describe the disabled manual operations.
+- No Flutter test/analyzer workflow result is available in the observed CI set. The data-source boundary is implemented, but visible UI affordance removal across all Flutter screens is not yet certified; do not claim full client-surface closure.
+
+### Server entrypoints and financial close
+- `InvoiceController::store`, `update`, `generateMeterInvoice`, `recalculate`, and `bulkRecalculate` abort with 403. `ReadingController::bulkInvoice` is available only in the disposable testing environment and returns 403 elsewhere.
+- `InvoiceResource` exposes only its index page and reports `canCreate=false` / `canEdit=false`.
+- `FinancialCloseCoordinator` requires active database guards and a server-side privilege verification for every non-abort transition. `FinancialCloseReadinessProofSource` additionally requires the MySQL close-worker identity, accepted grants, all candidate switches, complete source evidence, verified predecessor opening, adjacent carry, cutoff manifest, stored snapshot/carry equality and final writer certification.
+- `FinancialWriterCoverageDiagnostic` still deliberately reports `raw_sql_exclusivity_verified=false`, `exclusive_entrypoints_verified=false`, `complete_writer_coverage_verified=false`, and `closure_authorized=false`. Held-cash release/reinstatement and signed cash refund remain `target_restricted_execution_unverified`. These are hard blockers, not cosmetic warnings.
+- `FinancialSettlementCoverageDiagnostic` emits `shortage_settlement_pending` when unresolved shortage settlement documents remain. The cutoff manifest cannot be hashed/accepted while shortage documents are pending or unmatched.
+- `FinancialOutstandingPeriodEvidence` keeps transit, physical custody, held liabilities, pending payout subsets and variance exposure distinct; no historical balance is inferred or netted.
+
+### Current CI state at last observation
+- Financial review worker isolation [46975757748](https://github.com/iitij/water/actions/runs/46975757748) — success.
+- Isolated MySQL backup/restore [46975757868](https://github.com/iitij/water/actions/runs/46975757868) — success.
+- Financial full-schema worker isolation [46975757879](https://github.com/iitij/water/actions/runs/46975757879) — in progress during locked dependency installation; not yet accepted.
+- Final accounting integration [46975757720](https://github.com/iitij/water/actions/runs/46975757720) — queued for both engines; not yet accepted.
+- The above runs are on functional code head `13ece72`; later branch changes are formatting/interface-documentation only. Do not represent queued or in-progress jobs as passed.
+
+### Remaining release blockers — unchanged
+1. Actual dated source documents and independent approvals for shortages, recoverable amounts, loss decisions, held obligations, owner/due-date evidence and adjacent-period roll-forward have not been verified on staging. Synthetic tests do not satisfy this requirement.
+2. Exhaustive writer inventory and effective grants remain unverified across API, Filament, Flutter UI, CLI, queue workers, scheduled tasks and raw SQL. Flutter data-source methods now fail closed, but UI affordances and the complete client inventory still need review.
+3. The independent close verifier and append-only challenge journal have not been proven on staging with distinct service/OS identities, externally trusted public keys, durable one-use challenge storage and two-person approval.
+4. No full Water staging deployment/acceptance is evidenced. cPanel SSH authorization, staging routing/TLS, real migration-impact inspection, scheduled backup/retention and full MySQL plus reading-attachment restoration remain open.
+5. G2–G6, final operations/security review and production handover remain open.
+
+No staging or production workflow was dispatched. No migration, database write, data repair, deletion, reset, or historical/opening-balance reconstruction was performed. Subscriber and reading records remain untouched.
+
+
+## Execution checkpoint — 2026-12-03 02:33 Asia/Aden
+
+### Live candidate and authorized ancestry
+- Re-read the delivery objective and this permanent-close record from the active PR branch before continuing.
+- PR #202 remains OPEN, DRAFT and UNMERGED on `release/resume-175-final-accounting-integration`, base `main` at `0681c12f47d6b542c35d6d487a2bb810762bfb16`. Live head: `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`.
+- Accepted #201 is `e150d285512cbf94854a80b6ad466fee1bd6959c`. GitHub compare confirms #201 → head: 1,168 ahead, 0 behind; merge base exactly #201. #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → head: 1,208 ahead, 0 behind. The approved #175 → #201 segment remains 40 commits. No excluded #176–#190, #192–#194, or foundation branch is in the selected ancestry. Do not merge this draft.
+
+### Current-head CI — all five observed successful
+The workflows below are attached to the exact live head `4bb8f6b76bd79f3004b1cc6fdd0f63600ca24218`; all are completed with conclusion SUCCESS, and their jobs are completed successfully:
+- Final accounting integration [46983595564](https://github.com/iitij/water/actions/runs/46983595564): SQLite job success and MySQL job success.
+- Financial full-schema worker isolation [46983595453](https://github.com/iitij/water/actions/runs/46983595453): full-schema MySQL job success.
+- Financial review worker isolation [46983595471](https://github.com/iitij/water/actions/runs/46983595471): restricted MySQL job success.
+- Isolated MySQL backup/restore [46983595521](https://github.com/iitij/water/actions/runs/46983595521): restore job success.
+- Flutter invoice write boundary [46983595446](https://github.com/iitij/water/actions/runs/46983595446): contract job success.
+
+These are meaningful current-head CI passes, including the SQLite/MySQL integrated accounting suite and schema/close-worker isolation. They do NOT constitute staging or production evidence, do not certify every write entrypoint or effective privilege, and do not authorize final close.
+
+### Release gates — still NOT APPROVED
+1. **Shortage and commitments:** current CI exercises synthetic scenarios and code paths, but dated original source documents, independent approvals, actual recoverability/loss decisions, owner/due-date evidence, and adjacent-period roll-forward have not been demonstrated against real staging operations. Do not infer opening balances or create unsupported liabilities.
+2. **Posting-path exhaustiveness:** targeted Laravel API/Filament and Flutter invoice write-boundary tests pass, and the Flutter screen surfaces have been modified, but exhaustive independent certification across every Flutter affordance, remaining Filament actions, API, CLI, queue, scheduler, imports and raw SQL plus effective runtime/review/close grants remains open. The strict flags `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, and `closure_authorized` remain false. Held-cash release and signed-refund restricted execution still require target-restricted proof.
+3. **Integrated accounting cycle:** the current-head SQLite and MySQL workflow passed. Preserve this as CI acceptance; rerun only if a relevant regression is introduced.
+4. **Independent permanent close:** CI validates the synthetic three-role flow and worker isolation, not an independently owned staging verifier and append-only challenge journal with separate OS/service identities, externally trusted public keys, durable one-use challenge storage, real effective grants, and an actual two-person close. Keep the coordinator fail-closed.
+5. **Hosting and G2–G6:** full Water staging deployment/acceptance, cPanel SSH authorization, staging routing/TLS and secret provisioning, migration-impact inspection on a protected staging copy, scheduled backup/retention and complete MySQL plus reading-attachment restore remain unverified. G2–G6, operational/security acceptance and production handover remain open.
+
+### Safety and next action
+No staging or production command, migration, database write, deployment, or configuration change was performed in this run. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances. Production remains unchanged.
+
+Next: preserve the green current-head CI as accepted evidence; continue the source-level writer/privilege inventory and prepare the protected staging proof package. Do not rerun the five green workflows without a relevant code/workflow regression. Keep PR #202 draft and unmerged until all release gates have independent evidence.

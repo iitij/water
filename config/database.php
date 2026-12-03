@@ -22,6 +22,33 @@ return [
     // Enable only for the restricted runtime account after deployment verification.
     'financial_trigger_metadata_routine' => env('FINANCIAL_TRIGGER_METADATA_ROUTINE', false),
 
+    // Dedicated staging review process only; never share its DB credentials
+    // with the ordinary application. The worker uses its own default PDO.
+    'financial_review_worker' => env('FINANCIAL_REVIEW_WORKER', false),
+    'financial_review_worker_identity' => env('FINANCIAL_REVIEW_WORKER_IDENTITY'),
+    'financial_runtime_identity' => env('FINANCIAL_RUNTIME_IDENTITY'),
+    // Separate read-only process; identity only, never another worker's credentials.
+    'financial_reader_identity' => env('FINANCIAL_READER_IDENTITY'),
+    // Dedicated staging HTTP process, disabled unless explicitly provisioned.
+    'financial_front_read_worker' => env('FINANCIAL_FRONT_READ_WORKER', false),
+    'financial_front_read_identity' => env('FINANCIAL_FRONT_READ_IDENTITY'),
+    'financial_http_write_worker' => env('FINANCIAL_HTTP_WRITE_WORKER', false),
+    'financial_admin_bridge_worker' => env('FINANCIAL_ADMIN_BRIDGE_WORKER', false),
+    'financial_admin_bridge_identity' => env('FINANCIAL_ADMIN_BRIDGE_IDENTITY'),
+    // Only the separate bank import process may receive executor credentials.
+    'financial_refund_verifier_worker' => env('FINANCIAL_REFUND_VERIFIER_WORKER', false),
+    'financial_refund_verifier_identity' => env('FINANCIAL_REFUND_VERIFIER_IDENTITY'),
+    'financial_bank_import_worker' => env('FINANCIAL_BANK_IMPORT_WORKER', false),
+    'financial_bank_authorizer_identity' => env('FINANCIAL_BANK_AUTHORIZER_IDENTITY'),
+    'financial_bank_executor_identity' => env('FINANCIAL_BANK_EXECUTOR_IDENTITY'),
+    'financial_bank_executor_connection' => 'financial_bank_executor',
+    // Only used in disposable tests; bound non-test HTTP processes always enforce role selection.
+    'financial_test_http_process_boundary' => false,
+
+    // Separate staging close process. Do not expose its credentials to the web app.
+    'financial_close_worker' => env('FINANCIAL_CLOSE_WORKER', false),
+    'financial_close_worker_identity' => env('FINANCIAL_CLOSE_WORKER_IDENTITY'),
+
     /*
     |--------------------------------------------------------------------------
     | Database Connections
@@ -62,6 +89,25 @@ return [
             'prefix_indexes' => true,
             'strict' => true,
             'engine' => 'InnoDB',
+            'timezone' => '+00:00',
+            'options' => extension_loaded('pdo_mysql') ? array_filter([
+                Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
+            ]) : [],
+        ],
+
+        'financial_bank_executor' => [
+            'driver' => 'mysql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '3306'),
+            'database' => env('DB_DATABASE', 'laravel'),
+            'username' => env('FINANCIAL_BANK_EXECUTOR_USERNAME'),
+            'password' => env('FINANCIAL_BANK_EXECUTOR_PASSWORD'),
+            'unix_socket' => env('DB_SOCKET', ''),
+            'charset' => env('DB_CHARSET', 'utf8mb4'),
+            'collation' => env('DB_COLLATION', 'utf8mb4_unicode_ci'),
+            'prefix' => '',
+            'strict' => true,
+            'timezone' => '+00:00',
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
             ]) : [],
@@ -82,6 +128,7 @@ return [
             'prefix_indexes' => true,
             'strict' => true,
             'engine' => 'InnoDB',
+            'timezone' => '+00:00',
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
             ]) : [],

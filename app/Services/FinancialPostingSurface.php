@@ -1,0 +1,84 @@
+<?php
+
+declare(strict_types=1);
+
+namespace App\Services;
+
+/**
+ * One reviewed maximum write surface, grouped by end-to-end financial
+ * operations (not individual tables). This is a migration boundary, not
+ * authorization to execute a SQL statement and not a completeness claim.
+ */
+final class FinancialPostingSurface
+{
+    private const INSERT_FAMILIES = [
+        'billing_receipts_allocations' => [
+        ],
+        'treasury_custody_transfers' => [
+        ],
+        'cash_count_adjustments' => [
+        ],
+        'held_cash' => [
+        ],
+        'collection_settlements' => [
+        ],
+        'bank_reconciliation' => [
+        ],
+        'registry_audit' => [
+        ],
+    ];
+
+    // Activity-only mutations are not financial posting operations.
+    private const ACTIVITY = [
+        'devices' => ['last_seen_at', 'updated_at'],
+        'personal_access_tokens' => ['last_used_at', 'updated_at'],
+    ];
+
+    public static function insertTables(): array
+    {
+        return array_merge(...array_values(self::INSERT_FAMILIES));
+    }
+
+    /** Classify every observed right, fail closed on unknown/malformed rights.
+     * The family map is primary ownership of a table, not an assertion that
+     * other operations never touch it. EXECUTE and route coverage need
+     * separate proof; zero direct financial DML alone is insufficient.
+     */
+    public static function classify(array $surface): array
+    {
+        $families = array_fill_keys(array_keys(self::INSERT_FAMILIES), []);
+        $activity = [];
+        $unclassified = [];
+        $observed = ($surface['observed'] ?? false) === true
+            && is_array($surface['writes'] ?? null) && ($surface['issues'] ?? null) === [];
+        if ($observed) {
+            foreach ($surface['writes'] as $write) {
+                if (! is_array($write) || ! is_string($write['table'] ?? null)
+                    || ! in_array($write['right'] ?? null, ['INSERT', 'UPDATE', 'DELETE'], true)
+                    || ! is_array($write['columns'] ?? null) || $write['columns'] === []
+                    || array_filter($write['columns'], static fn ($c) => ! is_string($c)) !== []) {
+                    $unclassified[] = ['issue' => 'invalid_write_entry'];
+                    continue;
+                }
+                $table = $write['table'];
+                if (isset(self::ACTIVITY[$table]) && $write['right'] === 'UPDATE'
+                    && array_diff($write['columns'], self::ACTIVITY[$table]) === []) {
+                    $activity[] = $write;
+                    continue;
+                }
+                foreach (self::INSERT_FAMILIES as $family => $tables) {
+                    if (in_array($table, $tables, true)) {
+                        $families[$family][] = $write;
+                        continue 2;
+                    }
+                }
+                $unclassified[] = $write;
+            }
+        }
+        $count = array_sum(array_map('count', $families));
+        return ['observed' => $observed, 'families' => $families,
+            'financial_direct_rights' => $count, 'activity_rights' => $activity,
+            'unclassified' => $unclassified,
+            'no_direct_financial_dml' => $observed && $count === 0 && $unclassified === []];
+    }
+}

@@ -58,7 +58,7 @@ final class CurrentMeterReadingGuard
                 'period_end' => ['نهاية الفترة يجب أن تطابق تاريخ أخذ القراءة الحالية.'],
             ]);
         }
-        if ($end > today()->toDateString()) {
+        if ($end > today('Asia/Aden')->toDateString()) {
             throw ValidationException::withMessages([
                 'reading_date' => ['لا يمكن اعتماد قراءة مؤرخة في المستقبل.'],
             ]);

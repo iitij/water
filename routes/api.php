@@ -228,6 +228,21 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/cash-sessions/{id}/correct-duplicate', [CashSessionController::class, 'correctDuplicate'])->whereNumber('id');
     Route::post('/cash-sessions/{id}/approve', [CashSessionController::class, 'approve'])->whereNumber('id');
     Route::post('/cash-sessions/{id}/handovers', [CashSessionController::class, 'recordHandover'])->whereNumber('id');
+    // Candidate shortage settlement: distinct proposal and independent decision.
+    Route::post('/cash-sessions/{id}/shortage/recovery-proposals', [\App\Http\Controllers\Api\CustodyShortageController::class, 'proposeRecovery'])->whereNumber('id');
+    Route::post('/cash-sessions/{id}/shortage/recovery-approval', [\App\Http\Controllers\Api\CustodyShortageController::class, 'approveRecovery'])->whereNumber('id');
+    Route::post('/cash-sessions/{id}/shortage/loss-proposal', [\App\Http\Controllers\Api\CustodyShortageController::class, 'proposeLoss'])->whereNumber('id');
+    Route::post('/cash-sessions/{id}/shortage/loss-approval', [\App\Http\Controllers\Api\CustodyShortageController::class, 'approveLoss'])->whereNumber('id');
+    // Held ownership, payout authorization and execution use separate independent permits.
+    Route::post('/treasury/held-cash-liabilities/{id}/assignments', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'assign'])->whereNumber('id');
+    Route::post('/treasury/held-cash/payout-authorizations', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'authorizePayout']);
+    Route::post('/treasury/held-cash/payout-cancellations', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'cancelPayout']);
+    Route::post('/treasury/held-cash/payouts', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'payout']);
+    Route::post('/treasury/held-cash/credits', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'credit']);
+    // Prospective release: fixed operations, independent authority and current allocation evidence.
+    Route::post('/treasury/accounts/{id}/held-release-proposals', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'propose'])->whereNumber('id');
+    Route::post('/treasury/accounts/{id}/held-release-withdrawals', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'withdraw'])->whereNumber('id');
+    Route::post('/treasury/accounts/{id}/held-release-activations', [\App\Http\Controllers\Api\HeldCashReleaseController::class, 'activate'])->whereNumber('id');
     Route::get('/treasury/transfers', [\App\Http\Controllers\Api\TreasuryController::class, 'transfers']);
     Route::post('/treasury/transfers', [\App\Http\Controllers\Api\TreasuryController::class, 'dispatchTransfer']);
     Route::post('/treasury/transfers/{id}/receive', [\App\Http\Controllers\Api\TreasuryController::class, 'receiveTransfer'])->whereNumber('id');

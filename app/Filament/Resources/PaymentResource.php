@@ -259,8 +259,16 @@ class PaymentResource extends Resource
                     ->action(function (Payment $record, array $data): void {
                         abort_unless($data['disbursement_confirmed'] ?? false, 422);
                         try {
-                            app(\App\Services\ProspectiveRefundEntry::class)->record(auth()->user(), $record, $data);
-                        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
+                            if (config('database.financial_admin_bridge_worker')===true) {
+                                $payload=$data;
+                                $payload['amount']=(string)$data['amount'];
+                                $payload['treasury_account_id']=(int)$data['treasury_account_id'];
+                                $payload['disbursement_confirmed']=true;
+                                app(\App\Services\FinancialAdminBridge::class)->execute('receipt_refund',(int)$record->id,$payload);
+                            } else {
+                                app(\App\Services\ProspectiveRefundEntry::class)->record(auth()->user(), $record, $data);
+                            }
+                        } catch (\DomainException|\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
                             throw \Illuminate\Validation\ValidationException::withMessages(['data' => $error->getMessage()]);
                         }
                         \Filament\Notifications\Notification::make()->title('تم تسجيل الاسترداد المثبت')->success()->send();
@@ -290,8 +298,15 @@ class PaymentResource extends Resource
                     ->action(function (Payment $record, array $data): void {
                         abort_unless($data['no_new_cash_movement'] ?? false, 422);
                         try {
-                            app(\App\Services\ProspectiveSubscriberTransferEntry::class)->transfer(auth()->user(), $record, $data);
-                        } catch (\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
+                            if (config('database.financial_admin_bridge_worker')===true) {
+                                $payload=$data;
+                                $payload['to_subscriber_id']=(int)$data['to_subscriber_id'];
+                                $payload['no_new_cash_movement']=true;
+                                app(\App\Services\FinancialAdminBridge::class)->execute('receipt_transfer',(int)$record->id,$payload);
+                            } else {
+                                app(\App\Services\ProspectiveSubscriberTransferEntry::class)->transfer(auth()->user(), $record, $data);
+                            }
+                        } catch (\DomainException|\Symfony\Component\HttpKernel\Exception\ConflictHttpException $error) {
                             throw \Illuminate\Validation\ValidationException::withMessages(['data' => $error->getMessage()]);
                         }
                         \Filament\Notifications\Notification::make()->title('تم تصحيح تخصيص المبلغ دون قبض جديد')->success()->send();
@@ -349,7 +364,7 @@ class PaymentResource extends Resource
                     ->color('secondary')
                     ->url(fn (Payment $record) => route('payments.print', $record))
                     ->openUrlInNewTab(),
-                \Filament\Actions\EditAction::make()->label('تعديل الملاحظات'),
+                \Filament\Actions\EditAction::make()->label('تعديل الملاحظات')->visible(fn()=>config('database.financial_admin_bridge_worker')!==true),
             ]);
     }
 

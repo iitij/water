@@ -14,6 +14,7 @@ use Filament\Actions\Action;
 use Filament\Forms\Components\Hidden;
 use Filament\Forms\Components\Textarea;
 use Filament\Notifications\Notification;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -32,18 +33,30 @@ final class ProspectiveReceiptVoidActions
                     && $record->payment_method === 'cash' && ! $record->isVoided() && ! $record->hasPendingVoidRequest())
                 ->fillForm(fn (Payment $record): array => [
                     'operation_uuid' => app(PaymentService::class)->requiresVoidApproval($record) ? null : (string) Str::uuid(),
+                    'intent_uuid' => config('database.financial_admin_bridge_worker')===true && app(PaymentService::class)->requiresVoidApproval($record)
+                        ?(string)Str::uuid():null,
                 ])
                 ->form([
                     Hidden::make('operation_uuid')->rules(['nullable', 'uuid']),
+                    Hidden::make('intent_uuid')->rules(['nullable','uuid'])->dehydrated(fn()=>config('database.financial_admin_bridge_worker')===true),
                     Textarea::make('reason')->label('سبب الإلغاء')->required()->minLength(10)->maxLength(1000),
                 ])
                 ->action(function (Payment $record, array $data): void {
                     self::assertEnabled();
                     $actor = auth()->user();
                     abort_unless(self::canRequest($actor), 403);
-                    $result = self::execute(fn () => app(GatedReceiptVoidWriter::class)->request(
-                        $actor, (int) $record->id, (string) $data['reason'], now()->toDateTimeImmutable(),
-                        $data['operation_uuid'] ?? null));
+                    if (config('database.financial_admin_bridge_worker')===true) {
+                        $pending=isset($data['intent_uuid']);
+                        $key=$pending?'intent_uuid':'operation_uuid';
+                        $response=self::execute(fn()=>app(\App\Services\FinancialAdminBridge::class)->execute(
+                            $pending?'receipt_void_request':'receipt_void_immediate',(int)$record->id,
+                            [$key=>$data[$key]??null,'reason'=>$data['reason']]));
+                        $result=['pending'=>$response['pending_approval']===true];
+                    } else {
+                        $result = self::execute(fn () => app(GatedReceiptVoidWriter::class)->request(
+                            $actor, (int) $record->id, (string) $data['reason'], now()->toDateTimeImmutable(),
+                            $data['operation_uuid'] ?? null));
+                    }
                     Notification::make()->title($result['pending'] ? 'أُرسل طلب الإلغاء للاعتماد' : 'تم إلغاء السند')
                         ->success()->send();
                 }),
@@ -74,9 +87,16 @@ final class ProspectiveReceiptVoidActions
                 self::assertEnabled();
                 $actor = auth()->user();
                 abort_unless(self::canDecide($actor), 403);
-                self::execute(fn () => app(GatedReceiptVoidWriter::class)->decide(
-                    $actor, (int) $record->id, $approve, $data['notes'] ?? null,
-                    now()->toDateTimeImmutable(), $data['operation_uuid'] ?? null, (int) $data['request_id']));
+                if (config('database.financial_admin_bridge_worker')===true) {
+                    $payload=['approve'=>$approve,'request_id'=>(int)$data['request_id'],'notes'=>$data['notes']??null];
+                    if ($approve) $payload+=['operation_uuid'=>$data['operation_uuid'],'request_reason'=>(string)$record->void_request_reason];
+                    self::execute(fn()=>app(\App\Services\FinancialAdminBridge::class)->execute(
+                        $approve?'receipt_void_approve':'receipt_void_reject',(int)$record->id,$payload));
+                } else {
+                    self::execute(fn () => app(GatedReceiptVoidWriter::class)->decide(
+                        $actor, (int) $record->id, $approve, $data['notes'] ?? null,
+                        now()->toDateTimeImmutable(), $data['operation_uuid'] ?? null, (int) $data['request_id']));
+                }
                 Notification::make()->title($approve ? 'تم اعتماد الإلغاء' : 'تم رفض طلب الإلغاء')->success()->send();
             });
     }
@@ -91,7 +111,9 @@ final class ProspectiveReceiptVoidActions
 
     private static function enabled(): bool
     {
-        return config('financial_candidate.void_api') === true && app()->environment(['testing', 'staging']);
+        return (config('financial_candidate.void_api') === true
+            || DB::table('financial_scopes')->where('scope_key', 'water')->exists())
+            && app()->environment(['testing', 'staging']);
     }
 
     private static function assertEnabled(): void

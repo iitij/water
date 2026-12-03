@@ -1,446 +1,79 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_bloc/flutter_bloc.dart';
 
-import '../../../../core/finance/finance_colors.dart';
-import '../../../../core/finance/finance_fields.dart';
-import '../../../../core/finance/finance_locator.dart';
-import '../../../../core/permissions/finance_permissions.dart';
-import '../../../../core/settings/finance_config.dart';
-import '../../../../core/theme/app_colors.dart';
-import '../../../../core/ui/app_controls.dart';
-import '../../../../core/ui/app_filters.dart';
-import '../../../../core/ui/app_surfaces.dart';
-import '../../../../core/ui/app_tokens.dart';
-import '../../../../core/utils/currency_formatter.dart';
-import '../../../../core/widgets/finance_badges.dart';
-import '../../../../core/widgets/info_notice.dart';
-import '../../../../core/widgets/shimmer_skeleton.dart';
-import '../../../tariffs/domain/repositories/tariffs_repository.dart';
-import '../../data/datasources/invoices_remote_datasource.dart';
-import '../../data/datasources/references_remote_datasource.dart';
-import '../../data/models/invoice_model.dart';
-import '../../domain/repositories/invoices_repository.dart';
-import '../cubit/invoice_generation_cubit.dart';
-import '../cubit/invoice_generation_state.dart';
-import '../pages/invoice_create_edit_screen.dart';
-import '../widgets/invoice_actions.dart';
-
-part 'invoice_generate_sheet_body.dart';
-
-/// `SCR-16` — محركات إصدار الفواتير كأدراج سفلية، مطابقةً لـ
-/// `InvoiceResource` Header Actions:
-///  - عداد (`primary`/آلة حاسبة): من القراءات غير المفوترة
-///
-/// الحقول كلها حية الحساب (subtotal → credit → net) قبل الإرسال، وتُطابق
-/// `InvoiceService::generateInvoice` سطر 62-108، مع التزام قاعدة العزل §3.4-1:
-/// فاتورة العداد تخصم من `meters.balance` وغيرُها من `subscribers.balance`.
+/// Compatibility enum retained for old callers; no manual mode is available.
 enum GenerateInvoiceMode { meter, manual }
 
-/// قائمة اختيار محرّك الإصدار (تُفتح من FAB في `SCR-14` ومن مسار `/invoices/generate`).
-Future<GenerateInvoiceMode?> showGenerateInvoicePicker(BuildContext context) async {
-  final selected = await showModalBottomSheet<GenerateInvoiceMode>(
-    context: context,
-    showDragHandle: true,
-    builder: (sheetContext) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          const Padding(
-            padding: EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: Text(
-              'إصدار فاتورة',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-          ),
-          _PickerTile(
-            icon: Icons.calculate_outlined,
-            color: FinanceColors.meter,
-            title: 'فاتورة عداد',
-            subtitle: 'من القراءات غير المفوترة',
-            onTap: () => Navigator.of(sheetContext).pop(GenerateInvoiceMode.meter),
-          ),
-
-          if (context.canCreateInvoices)
-            _PickerTile(
-              icon: Icons.edit_note_outlined,
-              color: AppColors.neutral,
-              title: 'إنشاء يدوي',
-              subtitle: 'إدخال المبالغ يدوياً (يطابق CreateInvoice)',
-              onTap: () => Navigator.of(sheetContext).pop(GenerateInvoiceMode.manual),
-            ),
-          const SizedBox(height: 8),
-        ],
-      ),
-    ),
-  );
-
-  if (selected == null || !context.mounted) return null;
-
-  if (selected == GenerateInvoiceMode.manual) {
-    await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(builder: (_) => const InvoiceCreateEditScreen()),
-    );
-    return selected;
-  }
-
-  await _openSheet(context, selected);
-  return selected;
-}
-
-Future<void> _openSheet(BuildContext context, GenerateInvoiceMode mode) {
-  return GenerateMeterInvoiceSheet.show(context);
-}
-
-class GenerateMeterInvoiceSheet extends StatelessWidget {
-  const GenerateMeterInvoiceSheet({super.key, this.preselectedSubscriberId});
-
-  final String? preselectedSubscriberId;
-
-  static Future<void> show(BuildContext context, {String? preselectedSubscriberId}) {
-    return showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => _GenerateSheetHost(
-        parentContext: context,
-        mode: GenerateInvoiceMode.meter,
-        preselectedSubscriberId: preselectedSubscriberId,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) => _GenerateSheetHost(
-        parentContext: context,
-        mode: GenerateInvoiceMode.meter,
-        preselectedSubscriberId: preselectedSubscriberId,
-      );
-}
-
-
-class LiveSummaryCard extends StatelessWidget {
-  const LiveSummaryCard({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return BlocBuilder<InvoiceGenerationCubit, InvoiceGenerationState>(
-      builder: (context, state) {
-        return Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: AppColors.primary.withValues(alpha: 0.05),
-            borderRadius: BorderRadius.circular(AppRadius.lg),
-            border: Border.all(color: AppColors.primary.withValues(alpha: 0.15)),
-          ),
-          child: Column(
-            children: <Widget>[
-              const Text(
-                'يحدد الخادم قيمة الاستهلاك والفترة والرصيد عند الإصدار بناءً على القراءات والتعرفات التاريخية المعتمدة.',
-              ),
-            ],
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// بعد الإصدار: نتيجة فورية بأزرار PDF/حراري/واتساب (مسار «التالي» في قاعدة النقرتين).
-Future<void> _afterGenerated(BuildContext context, InvoiceModel invoice) async {
-  final config = sl<FinanceConfigRepository>().cached;
-
+/// Legacy entrypoint retained as a read-only notice.
+Future<GenerateInvoiceMode?> showGenerateInvoicePicker(
+  BuildContext context,
+) async {
   await showModalBottomSheet<void>(
     context: context,
     showDragHandle: true,
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(top: Radius.circular(AppRadius.xxl)),
-    ),
-    builder: (sheetContext) => SafeArea(
+    builder: (_) => const _AutomaticInvoiceOnlyNotice(),
+  );
+  return null;
+}
+
+/// Legacy meter-generation entrypoint retained as a read-only notice.
+class GenerateMeterInvoiceSheet extends StatelessWidget {
+  const GenerateMeterInvoiceSheet({
+    super.key,
+    this.preselectedSubscriberId,
+  });
+
+  final String? preselectedSubscriberId;
+
+  static Future<void> show(
+    BuildContext context, {
+    String? preselectedSubscriberId,
+  }) {
+    return showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (_) => const _AutomaticInvoiceOnlyNotice(),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      const _AutomaticInvoiceOnlyNotice();
+}
+
+class _AutomaticInvoiceOnlyNotice extends StatelessWidget {
+  const _AutomaticInvoiceOnlyNotice();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 6, 18, 18),
+        padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            const Center(
-              child: AppGlyph(
-                icon: Icons.check_circle_rounded,
-                tone: AppColors.success,
-                size: 58,
-              ),
+            Icon(
+              Icons.lock_outline_rounded,
+              size: 44,
+              color: theme.colorScheme.primary,
             ),
-            const SizedBox(height: 10),
+            const SizedBox(height: 12),
             Text(
-              'تم إصدار الفاتورة ${invoice.billNumber}',
+              'الإصدار اليدوي غير متاح',
+              style: theme.textTheme.titleLarge,
               textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.w600,
-                  ),
             ),
             const SizedBox(height: 8),
-            Center(
-              child: LtrNumberText(
-                CurrencyFormatter.withLabel(invoice.netPayable),
-                style: const TextStyle(
-                  fontSize: 21,
-                  fontWeight: FontWeight.w600,
-                  height: 1.15,
-                  letterSpacing: -.4,
-                  fontFeatures: <FontFeature>[FontFeature.tabularFigures()],
-                ),
-              ),
-            ),
-            const SizedBox(height: 4),
             Text(
-              'لصالح ${invoice.beneficiaryName}',
+              'تُصدر الفاتورة تلقائياً من القراءة بعد اعتمادها. '
+              'لا يمكن بدء إصدار يدوي من هذه الشاشة.',
+              style: theme.textTheme.bodyMedium,
               textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 18),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: AppSecondaryButton(
-                    label: 'PDF',
-                    icon: Icons.picture_as_pdf_outlined,
-                    height: 44,
-                    onPressed: () {
-                      Navigator.of(sheetContext).pop();
-                      openInvoicePdfPreview(context, invoice);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: AppSecondaryButton(
-                    label: 'حراري',
-                    icon: Icons.print_outlined,
-                    height: 44,
-                    onPressed: () {
-                      Navigator.of(sheetContext).pop();
-                      printInvoiceThermal(context, invoice);
-                    },
-                  ),
-                ),
-                if (config.whatsappEnabled) ...<Widget>[
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: AppSecondaryButton(
-                      label: 'واتساب',
-                      icon: Icons.chat_outlined,
-                      height: 44,
-                      onPressed: () {
-                        Navigator.of(sheetContext).pop();
-                        sendInvoiceWhatsapp(context, invoice);
-                      },
-                    ),
-                  ),
-                ],
-              ],
-            ),
-            const SizedBox(height: 10),
-            TextButton(
-              onPressed: () => Navigator.of(sheetContext).pop(),
-              child: const Text('إغلاق'),
             ),
           ],
         ),
       ),
-    ),
-  );
-}
-
-// ─── الحقول المشتركة ───────────────────────────────────────────────────────
-
-/// بحث المشترك الفوري + شارة التحديد.
-class SubscriberSearchField extends StatefulWidget {
-  const SubscriberSearchField({super.key});
-
-  @override
-  State<SubscriberSearchField> createState() => _SubscriberSearchFieldState();
-}
-
-class _SubscriberSearchFieldState extends State<SubscriberSearchField> {
-  final TextEditingController _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final cubit = context.read<InvoiceGenerationCubit>();
-
-    return BlocBuilder<InvoiceGenerationCubit, InvoiceGenerationState>(
-      buildWhen: (previous, next) =>
-          previous.selectedSubscriber != next.selectedSubscriber ||
-          previous.subscribers != next.subscribers ||
-          previous.loadingReferences != next.loadingReferences,
-      builder: (context, state) {
-        final selected = state.selectedSubscriber;
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            AppTextField(
-              controller: _controller,
-              label: 'المشترك',
-              hint: 'اكتب للبحث: اسم، هاتف، أو كود عداد',
-              onSubmitted: (value) => cubit.searchSubscribers(value),
-              suffix: IconButton(
-                icon: const Icon(Icons.search),
-                onPressed: () => cubit.searchSubscribers(_controller.text),
-              ),
-            ),
-            if (selected != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Align(
-                  alignment: AlignmentDirectional.centerStart,
-                  child: AppFilterChip(
-                    label: '${selected.name}'
-                        '${selected.squareName == null ? '' : ' • ${selected.squareName}'}',
-                    selected: true,
-                    icon: Icons.person_outline_rounded,
-                    onRemove: cubit.clearSubscriber,
-                  ),
-                ),
-              )
-            else if (state.loadingReferences)
-              const Padding(
-                padding: EdgeInsets.only(top: 8),
-                child: ShimmerSkeleton(height: 4),
-              ),
-            if (selected == null && state.subscribers.isNotEmpty)
-              _QuickPickRow(
-                options: state.subscribers,
-                onPick: cubit.selectSubscriber,
-              ),
-          ],
-        );
-      },
     );
   }
-}
-
-/// رقائق اختيار سريع لنتائج البحث (لمسة واحدة تكفي في الميدان).
-class _QuickPickRow extends StatelessWidget {
-  const _QuickPickRow({required this.options, required this.onPick});
-
-  final List<SubscriberOption> options;
-  final ValueChanged<SubscriberOption> onPick;
-
-  @override
-  Widget build(BuildContext context) {
-    final visible = options.length > 8 ? options.sublist(0, 8) : options;
-
-    return SizedBox(
-      height: 40,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        itemCount: visible.length,
-        itemBuilder: (context, index) {
-          final option = visible[index];
-          return Padding(
-            padding: const EdgeInsets.only(left: 8),
-            child: AppFilterChip(
-              label: option.label,
-              onTap: () => onPick(option),
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-/// اختيار العداد — إلزامي لفاتورة العداد (يعزل الحساب إلى `meters.balance`).
-class MeterPickerField extends StatelessWidget {
-  const MeterPickerField({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return BlocBuilder<InvoiceGenerationCubit, InvoiceGenerationState>(
-      buildWhen: (previous, next) =>
-          previous.selectedMeter != next.selectedMeter ||
-          previous.selectedSubscriber != next.selectedSubscriber,
-      builder: (context, state) {
-        final meters = state.selectedSubscriber?.meters ?? const <MeterOption>[];
-        if (meters.isEmpty) {
-          return const InfoNotice(text: 'لا توجد عدادات مسجّلة لهذا المشترك.');
-        }
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: <Widget>[
-            const Text('العداد', style: TextStyle(fontSize: 12, color: AppColors.neutral)),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: meters.map((meter) {
-                final selected = state.selectedMeter?.id == meter.id;
-                return AppFilterChip(
-                  label: '${meter.label} — مدين ${CurrencyFormatter.amount(meter.debit)}',
-                  selected: selected,
-                  onTap: () =>
-                      context.read<InvoiceGenerationCubit>().selectMeter(meter),
-                );
-              }).toList(),
-            ),
-          ],
-        );
-      },
-    );
-  }
-}
-
-class IncludeReadingsToggle extends StatelessWidget {
-  const IncludeReadingsToggle({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return BlocBuilder<InvoiceGenerationCubit, InvoiceGenerationState>(
-      buildWhen: (previous, next) => previous.includeReadings != next.includeReadings,
-      builder: (context, state) => SwitchListTile.adaptive(
-        contentPadding: EdgeInsets.zero,
-        value: state.includeReadings,
-        onChanged: context.read<InvoiceGenerationCubit>().setIncludeReadings,
-        title: const Text('تضمين القراءات غير المفوترة', style: TextStyle(fontSize: 13)),
-        subtitle: Text(
-          'يُحسب الاستهلاك على الخادم وفق التعرفات التاريخية',
-          style: const TextStyle(fontSize: 11),
-        ),
-      ),
-    );
-  }
-}
-
-
-class GenerationNotesField extends StatefulWidget {
-  const GenerationNotesField({super.key});
-
-  @override
-  State<GenerationNotesField> createState() => _GenerationNotesFieldState();
-}
-
-class _GenerationNotesFieldState extends State<GenerationNotesField> {
-  final TextEditingController _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AppTextField(
-        controller: _controller,
-        label: 'ملاحظات',
-        hint: 'اختياري',
-        maxLines: 2,
-        onChanged: context.read<InvoiceGenerationCubit>().setNotes,
-      );
 }

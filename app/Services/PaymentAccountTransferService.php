@@ -20,7 +20,7 @@ use Illuminate\Validation\ValidationException;
 final class PaymentAccountTransferService
 {
     public function transfer(Payment $receipt, int $destinationId, User $actor, string $reason, string $evidence,
-        ?GatedInvoiceTransferWriter $gatedWriter = null): PaymentAccountTransfer
+        ?GatedInvoiceTransferWriter $gatedWriter = null, ?string $operationUuid = null, ?string $permit = null): PaymentAccountTransfer
     {
         abort_unless($actor->hasRole('super_admin') ||
             ($actor->can('cash_sessions.approve') && $actor->can('payments.void.approve')), 403);
@@ -32,7 +32,10 @@ final class PaymentAccountTransferService
         if ($destinationId === (int) $receipt->subscriber_id) {
             throw ValidationException::withMessages(['to_subscriber_id' => 'يجب اختيار مشترك مختلف.']);
         }
-        return DB::transaction(function () use ($receipt, $destinationId, $actor, $reason, $evidence, $gatedWriter) {
+        return DB::transaction(function () use ($receipt, $destinationId, $actor, $reason, $evidence, $gatedWriter, $operationUuid, $permit) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_subscriber_transfer_writer_required');
+            }
             // Serialize allocation-changing corrections before taking account locks.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
@@ -99,7 +102,11 @@ final class PaymentAccountTransferService
                 'reason' => $reason,
                 'evidence' => $evidence,
             ]);
-            if (! $transfer->save(['financial_correction_writer' => $gatedWriter])) {
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null || $operationUuid === null) throw new \DomainException('gated_subscriber_transfer_writer_required');
+                // The SQL operation owns both ledger legs, allocation histories, projections and audit.
+                return app(FinancialReceiptCorrectionRoutine::class)->transfer($transfer, $gatedWriter, $operationUuid, $permit);
+            } elseif (! $transfer->save(['financial_correction_writer' => $gatedWriter])) {
                 throw new \RuntimeException('Transfer document was not persisted.');
             }
             $out = $ledger->reverseDocument($from, $receipt, 'payment', reversalWriter: $gatedWriter);
@@ -120,15 +127,17 @@ final class PaymentAccountTransferService
                 'to' => (float) ($balances['to'] / 100),
                 'from_minor' => $balances['from'], 'to_minor' => $balances['to'],
             ];
-            app(AuditLogger::class)->recordRequired('payment.account_transferred', [
-                'entity_type' => PaymentAccountTransfer::class, 'entity_id' => $transfer->id,
-                'before' => $auditBalances($before),
-                'after' => $auditBalances($after) + ['payment_id' => $receipt->id, 'from_subscriber_id' => $from->id,
-                    'to_subscriber_id' => $to->id, 'amount' => $receipt->amount, 'reason' => $reason,
-                    'evidence' => $evidence, 'out_transaction_id' => $out->id, 'in_transaction_id' => $in->id,
-                    'cash_movement' => false],
-                'actor_user_id' => $actor->id, 'source' => 'api',
-            ]);
+            if (! FinancialCashControlRoutine::enabled()) {
+                app(AuditLogger::class)->recordRequired('payment.account_transferred', [
+                    'entity_type' => PaymentAccountTransfer::class, 'entity_id' => $transfer->id,
+                    'before' => $auditBalances($before),
+                    'after' => $auditBalances($after) + ['payment_id' => $receipt->id, 'from_subscriber_id' => $from->id,
+                        'to_subscriber_id' => $to->id, 'amount' => $receipt->amount, 'reason' => $reason,
+                        'evidence' => $evidence, 'out_transaction_id' => $out->id, 'in_transaction_id' => $in->id,
+                        'cash_movement' => false],
+                    'actor_user_id' => $actor->id, 'source' => 'api',
+                ]);
+            }
             return $transfer;
         }, 3);
     }

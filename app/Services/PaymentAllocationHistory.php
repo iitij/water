@@ -20,6 +20,12 @@ class PaymentAllocationHistory
         if (DB::transactionLevel() < 1) {
             throw new \LogicException('Allocation snapshots require an account transaction.');
         }
+        // A direct caller must not manufacture allocation evidence outside
+        // the same gate that protects the financial source transaction.
+        if (DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+            $context = FinancialWriteGate::currentContext();
+            if ($context['scope'] !== 'water') throw new \DomainException('allocation_requires_financial_gate');
+        }
         Subscriber::query()->lockForUpdate()->findOrFail($subscriber->id);
         $allocated = 0;
         $unallocated = 0;
@@ -59,6 +65,12 @@ class PaymentAllocationHistory
         if ($latest && hash_equals($latest->allocation_hash, $hash)) {
             return (int) $latest->id;
         }
+        if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+            // The authorized financial parent must already have recorded the
+            // exact deterministic allocation. Never repair a missing revision
+            // by performing a second independent mutation under runtime grants.
+            throw new \DomainException('financial_atomic_allocation_required');
+        }
         $id = DB::table('payment_allocation_revisions')->insertGetId([
             'subscriber_id' => $subscriber->id,
             'revision' => ((int) ($latest->revision ?? 0)) + 1,
@@ -72,6 +84,7 @@ class PaymentAllocationHistory
                 $chunk, array_keys($chunk)
             ));
         }
+        FinancialWriteGate::recordAllocationRevision((int) $id);
         return $id;
     }
 }

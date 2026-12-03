@@ -26,6 +26,7 @@ final class GatedInvoiceTransferWriter
 {
     private ?array $transferIdentity = null;
     private ?array $invoiceIdentity = null;
+    private ?array $issueAuthority = null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -34,14 +35,14 @@ final class GatedInvoiceTransferWriter
     ) {}
 
     public function issue(User $actor, int $subscriberId, int $meterId, string $uuid,
-        DateTimeImmutable $now, ?string $notes = null, ?array $selectedReadingIds = null, ?int $autoReadingId = null): array
+        DateTimeImmutable $now, ?string $notes = null, ?array $selectedReadingIds = null, ?int $autoReadingId = null, ?string $permit = null): array
     {
         if ($selectedReadingIds !== null) {
             $this->need($selectedReadingIds !== [] && count($selectedReadingIds) === count(array_unique($selectedReadingIds)), 'gated_invoice_reading_selection');
             foreach ($selectedReadingIds as $id) $this->need(is_int($id) && $id > 0, 'gated_invoice_reading_selection');
             sort($selectedReadingIds, SORT_NUMERIC);
         }
-        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($subscriberId, $meterId, $uuid, $now, $notes, $selectedReadingIds, $autoReadingId): array {
+        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($subscriberId, $meterId, $uuid, $now, $notes, $selectedReadingIds, $autoReadingId,$permit): array {
             abort_unless($actor->hasRole('super_admin') || $actor->can('Create:Invoice'), 403);
             $subscriber = Subscriber::query()->lockForUpdate()->findOrFail($subscriberId);
             $meter = Meter::query()->where('subscriber_id', $subscriberId)->lockForUpdate()->findOrFail($meterId);
@@ -73,11 +74,25 @@ final class GatedInvoiceTransferWriter
             $balance = app(TransactionService::class);
             $before = $balance->accountBalanceMinor($subscriber);
             $this->need($this->invoiceIdentity === null && DB::transactionLevel() > 0, 'gated_invoice_mutation_scope');
+            $payload = null;
+            if (FinancialWriteGate::hasBoundWriter()) {
+                $this->need($permit !== null,'invoice_issue_independent_permit_required');
+                $this->need(FinancialWriteGate::hasBoundWriter() && preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,
+                    'invoice_issue_independent_permit_invalid');
+                $document=app(InvoiceIssuePermitIssuer::class)->locked($actor,$subscriberId,$meterId,$uuid,$notes,
+                    $selectedReadingIds,$autoReadingId);
+                $payload=InvoiceIssuePermitIssuer::payload($document);
+            } elseif ($permit !== null) {
+                throw new DomainException('invoice_issue_independent_permit_invalid');
+            }
             $this->invoiceIdentity = ['issue', $subscriberId, $meterId];
+            $this->issueAuthority = ['actor'=>(int) $actor->id,'uuid'=>$uuid,'selected'=>$selectedReadingIds,
+                'auto_reading'=>$autoReadingId,'permit'=>$permit,'payload'=>$payload];
             try {
                 $invoice = app(InvoiceService::class)->generateInvoice($subscriber, $meter, $notes, true, 'meter', $this);
             } finally {
                 $this->invoiceIdentity = null;
+                $this->issueAuthority = null;
             }
             $entry = $this->entry(Invoice::class, (int) $invoice->id, 'invoice');
             $leg = $this->ledger->leg((int) $entry->id);
@@ -86,20 +101,23 @@ final class GatedInvoiceTransferWriter
                 && $leg['amount_minor'] === -AccountMoney::stored($invoice, 'total_amount')
                 && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $leg['amount_minor']),
                 'gated_invoice_effect_mismatch');
-            app(AuditLogger::class)->recordRequired('financial.invoice_issued', [
-                'entity_type' => Invoice::class, 'entity_id' => $invoice->id, 'actor_user_id' => $actor->id,
-                'after' => ['operation_uuid' => $uuid, 'subscriber_id' => $subscriberId, 'meter_id' => $meterId, 'notes' => $notes,
-                    'selected_reading_ids' => $selectedReadingIds],
-            ]);
+            $this->need($this->registry->record($context, $uuid, [$leg], $now) === ! FinancialWriteGate::hasBoundWriter(), 'gated_invoice_operation_conflict');
+            if (! FinancialWriteGate::hasBoundWriter()) {
+                app(AuditLogger::class)->recordRequired('financial.invoice_issued', [
+                    'entity_type' => Invoice::class, 'entity_id' => $invoice->id, 'actor_user_id' => $actor->id,
+                    'after' => ['operation_uuid' => $uuid, 'subscriber_id' => $subscriberId, 'meter_id' => $meterId, 'notes' => $notes,
+                        'selected_reading_ids' => $selectedReadingIds],
+                ]);
+            }
             $this->checkIssueAudit($invoice, $actor, $uuid, $selectedReadingIds);
-            $this->need($this->registry->record($context, $uuid, [$leg], $now), 'gated_invoice_operation_conflict');
+            FinancialWriteGate::recordInvoiceDetails((int) $invoice->id, 'issue', $invoice->readings()->pluck('id')->all());
             return ['invoice' => $invoice, 'registry_created' => true];
         });
     }
 
-    public function cancel(User $actor, int $invoiceId, string $reason, string $uuid, DateTimeImmutable $now): array
+    public function cancel(User $actor, int $invoiceId, string $reason, string $uuid, DateTimeImmutable $now, ?string $permit=null): array
     {
-        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($invoiceId, $reason, $uuid, $now): array {
+        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($invoiceId, $reason, $uuid, $now,$permit): array {
             $candidate = Invoice::query()->findOrFail($invoiceId);
             $subscriber = Subscriber::query()->lockForUpdate()->findOrFail($candidate->subscriber_id);
             $invoice = Invoice::query()->lockForUpdate()->findOrFail($invoiceId);
@@ -111,32 +129,36 @@ final class GatedInvoiceTransferWriter
             $this->need($replay === ($this->operation($uuid) !== null), 'gated_invoice_operation_conflict');
             if ($replay) {
                 $this->need((int) $invoice->voided_by === (int) $actor->id && $invoice->void_reason === trim($reason)
-                    && $invoice->voided_at->toDateString() === $context['effective_on'], 'gated_invoice_replay_conflict');
+                    && $invoice->voided_at->copy()->setTimezone('Asia/Aden')->toDateString() === $context['effective_on'], 'gated_invoice_replay_conflict');
                 $this->owned($this->entry(Invoice::class, $invoiceId, 'invoice_reversal'), $uuid, $context['effective_on']);
             }
             $balance = app(TransactionService::class);
             $before = $balance->accountBalanceMinor($subscriber);
             $this->need($this->invoiceIdentity === null && DB::transactionLevel() > 0, 'gated_invoice_mutation_scope');
+            $readingIds = $invoice->readings()->lockForUpdate()->pluck('id')->all();
             $this->invoiceIdentity = ['cancel', $invoiceId, (int) $actor->id];
             try {
-                $invoice = app(InvoiceCancellationService::class)->cancel($invoice, $reason, (int) $actor->id, 'api', $this);
+                $invoice = ! $replay && FinancialWriteGate::hasBoundWriter()
+                    ? app(FinancialInvoiceProjectionRoutine::class)->atomicCancel($invoice, (int) $actor->id, $reason, $uuid,$permit)
+                    : app(InvoiceCancellationService::class)->cancel($invoice, $reason, (int) $actor->id, 'api', $this);
             } finally {
                 $this->invoiceIdentity = null;
             }
             $leg = $this->ledger->leg((int) $this->entry(Invoice::class, $invoiceId, 'invoice_reversal')->id);
-            $this->need($invoice->status === 'cancelled' && $leg['amount_minor'] === AccountMoney::stored($invoice, 'total_amount')
+            $this->need($invoice->status === 'cancelled' && $invoice->voided_at?->copy()->setTimezone('Asia/Aden')->toDateString() === $context['effective_on'] && $leg['amount_minor'] === AccountMoney::stored($invoice, 'total_amount')
                 && $balance->accountBalanceMinor($subscriber) === SignedMinor::add($before, $replay ? 0 : $leg['amount_minor']),
                 'gated_invoice_effect_mismatch');
             $created = $this->registry->record($context, $uuid, [$leg], $now);
-            $this->need($created === ! $replay, 'gated_invoice_operation_conflict');
-            return ['invoice' => $invoice, 'registry_created' => $created];
+            $this->need($created === (! $replay && ! FinancialWriteGate::hasBoundWriter()), 'gated_invoice_operation_conflict');
+            if (! $replay) FinancialWriteGate::recordInvoiceDetails($invoiceId, 'cancel', $readingIds);
+            return ['invoice' => $invoice, 'registry_created' => ! $replay];
         });
     }
 
     public function transfer(User $actor, int $paymentId, int $destinationId, string $reason, string $evidence,
-        string $uuid, DateTimeImmutable $now): array
+        string $uuid, DateTimeImmutable $now, ?string $permit = null): array
     {
-        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($paymentId, $destinationId, $reason, $evidence, $uuid, $now): array {
+        return $this->within($actor, $uuid, $now, function (User $actor, array $context) use ($paymentId, $destinationId, $reason, $evidence, $uuid, $now, $permit): array {
             $candidate = Payment::query()->findOrFail($paymentId);
             $accounts = Subscriber::query()->whereIn('id', [$candidate->subscriber_id, $destinationId])
                 ->orderBy('id')->lockForUpdate()->get()->keyBy('id');
@@ -154,7 +176,7 @@ final class GatedInvoiceTransferWriter
                 $this->need((int) $existing->approved_by === (int) $actor->id
                     && (int) $existing->to_subscriber_id === $destinationId && $existing->reason === trim($reason)
                     && $existing->evidence === trim($evidence)
-                    && $existing->created_at->toDateString() === $context['effective_on'], 'gated_transfer_replay_conflict');
+                    && $existing->created_at->copy()->setTimezone('Asia/Aden')->toDateString() === $context['effective_on'], 'gated_transfer_replay_conflict');
                 $this->owned($this->entry(Payment::class, $paymentId, 'payment_reversal'), $uuid, $context['effective_on']);
                 $this->owned($this->entry(PaymentAccountTransfer::class, (int) $existing->id, 'payment_transfer_in'), $uuid, $context['effective_on']);
             }
@@ -164,21 +186,38 @@ final class GatedInvoiceTransferWriter
             $this->need($this->transferIdentity === null && DB::transactionLevel() > 0, 'gated_subscriber_transfer_mutation_scope');
             $this->transferIdentity = [$paymentId, $destinationId, (int) $actor->id];
             try {
-                $transfer = app(PaymentAccountTransferService::class)->transfer($payment, $destinationId, $actor, $reason, $evidence, $this);
+                $transfer = app(PaymentAccountTransferService::class)->transfer($payment, $destinationId, $actor, $reason, $evidence, $this, $uuid, $permit);
             } finally {
                 $this->transferIdentity = null;
             }
             $out = $this->ledger->leg((int) $this->entry(Payment::class, $paymentId, 'payment_reversal')->id);
             $in = $this->ledger->leg((int) $this->entry(PaymentAccountTransfer::class, (int) $transfer->id, 'payment_transfer_in')->id);
             $minor = AccountMoney::stored($payment);
-            $this->need($minor > 0 && $out['amount_minor'] === -$minor && $in['amount_minor'] === $minor
+            $this->need($transfer->created_at->copy()->setTimezone('Asia/Aden')->toDateString() === $context['effective_on'] && $minor > 0 && $out['amount_minor'] === -$minor && $in['amount_minor'] === $minor
                 && $balance->accountBalanceMinor($from) === SignedMinor::add($beforeFrom, $replay ? 0 : -$minor)
                 && $balance->accountBalanceMinor($to) === SignedMinor::add($beforeTo, $replay ? 0 : $minor),
                 'gated_transfer_effect_mismatch');
             $created = $this->registry->record($context, $uuid, [$out, $in], $now);
-            $this->need($created === ! $replay, 'gated_transfer_operation_conflict');
-            return ['transfer' => $transfer, 'registry_created' => $created];
+            $this->need($created === (! $replay && ! FinancialWriteGate::hasBoundWriter()), 'gated_transfer_operation_conflict');
+            if (! $replay && FinancialWriteGate::hasBoundWriter()) {
+                $audit=\App\Models\AuditEvent::query()->where('event','payment.account_transferred')
+                    ->where('entity_type',PaymentAccountTransfer::class)->where('entity_id',(string) $transfer->id)
+                    ->lockForUpdate()->sole();
+                $this->need($audit->before['from_minor'] === $beforeFrom && $audit->before['to_minor'] === $beforeTo
+                    && $audit->after['from_minor'] === SignedMinor::subtract($beforeFrom, $minor)
+                    && $audit->after['to_minor'] === SignedMinor::add($beforeTo, $minor)
+                    && $audit->after['cash_movement'] === false, 'gated_transfer_audit_mismatch');
+            }
+            return ['transfer' => $transfer, 'registry_created' => ! $replay];
         });
+    }
+
+    public function issueContext(): array
+    {
+        $this->need($this->issueAuthority !== null && $this->invoiceIdentity !== null
+            && $this->invoiceIdentity[0] === 'issue' && DB::transactionLevel()>0, 'gated_invoice_issue_context');
+        FinancialWriteGate::currentContext();
+        return $this->issueAuthority;
     }
 
     public function allowsIssue(int $subscriberId, int $meterId): bool
@@ -212,10 +251,11 @@ final class GatedInvoiceTransferWriter
     {
         $date = $now->setTimezone(new DateTimeZone('Asia/Aden'))->format('Y-m-d');
         return $this->gate->withinOpenPeriod('water', $date, $now, function (array $context) use ($actor, $uuid, $action): array {
+            app(SubscriberFinancialWriteProtection::class)->requireActive();
             $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
             DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
             $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null, 'gated_document_issuance_lock');
-            return $action(User::query()->lockForUpdate()->findOrFail($actor->id), $context);
+            return $action(FinancialActorBoundary::lock($actor), $context);
         });
     }
 

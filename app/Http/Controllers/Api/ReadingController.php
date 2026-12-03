@@ -108,7 +108,7 @@ class ReadingController extends ApiController
         $lastReading = $this->readingService->latestReading($meter->id);
         $period = $this->readingService->calculateReadingPeriod(
             $meterId,
-            request()->query('reading_date') ?: today()->toDateString()
+            request()->query('reading_date') ?: today('Asia/Aden')->toDateString()
         );
 
         return response()->json([
@@ -148,6 +148,8 @@ class ReadingController extends ApiController
             throw $exception;
         } catch (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $exception) {
             throw $exception;
+        } catch (\DomainException $exception) {
+            return response()->json(['message'=>'تعذر اعتماد دليل القراءة.','code'=>$exception->getMessage()],409);
         } catch (\Throwable $exception) {
             Log::error('Mobile reading creation failed', ['exception' => $exception]);
 
@@ -225,8 +227,12 @@ class ReadingController extends ApiController
         $deleted = 0;
         $skipped = 0;
         DB::transaction(function () use ($data, &$deleted, &$skipped) {
+            app(\App\Services\ReadingObservationFence::class)->lock();
             $meterIds = Reading::whereIn('id', $data['ids'])->whereNotNull('meter_id')->pluck('meter_id')->unique()->sort()->values();
-            Meter::query()->whereIn('id', $meterIds)->orderBy('id')->lockForUpdate()->get();
+            $ownerIds = Meter::query()->whereIn('id', $meterIds)->pluck('subscriber_id')->unique()->sort()->values();
+            \App\Models\Subscriber::query()->whereIn('id', $ownerIds)->orderBy('id')->lockForUpdate()->get();
+            $meters = Meter::query()->whereIn('id', $meterIds)->orderBy('id')->lockForUpdate()->get();
+            abort_unless($meters->every(fn ($meter) => $ownerIds->contains($meter->subscriber_id)), 409);
             foreach (Reading::whereIn('id', $data['ids'])->orderBy('id')->lockForUpdate()->get() as $reading) {
                 if ($reading->is_invoiced) {
                     $skipped++;
@@ -243,16 +249,19 @@ class ReadingController extends ApiController
 
     public function bulkInvoice(Request $request, InvoiceService $invoiceService)
     {
+        abort_unless(app()->environment('testing'), 403, 'manual_invoice_issue_disabled');
         $this->authorizeApi(Invoice::class, 'create');
         $data = $request->validate([
             'ids' => ['required', 'array', 'min:1'],
             'ids.*' => ['integer', 'distinct', 'exists:readings,id'],
             'notes' => ['nullable', 'string'],
             'operation_uuid' => ['nullable', 'uuid'],
+            'invoice_permits' => ['sometimes', 'array'],
+            'invoice_permits.*' => ['required','string','regex:/\A[0-9a-f]{64}\z/'],
         ]);
-        if (config('financial_candidate.invoices') === true || isset($data['operation_uuid'])) {
+        if (app(\App\Services\ProspectiveInvoiceEntry::class)->enabled() || isset($data['operation_uuid'])) {
             $result = app(\App\Services\ProspectiveReadingBatchInvoices::class)->issue(
-                $request->user(), $data['ids'], $data['notes'] ?? null, $data['operation_uuid'] ?? null);
+                $request->user(), $data['ids'], $data['notes'] ?? null, $data['operation_uuid'] ?? null, $data['invoice_permits'] ?? []);
             return response()->json($result, $result['invoices_issued'] > 0 ? 201 : 422);
         }
         $readings = Reading::with('meter.subscriber')->whereIn('id', $data['ids'])->where('is_invoiced', false)->get();
@@ -306,6 +315,7 @@ class ReadingController extends ApiController
             'readings.*.image_base64' => ['nullable', 'string'],
             'readings.*.image_filename' => ['nullable', 'string', 'max:255'],
             'readings.*.notes' => ['nullable', 'string'],
+            'readings.*.observation_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ]);
 
         $results = [];
@@ -369,6 +379,7 @@ class ReadingController extends ApiController
             'image_base64' => ['nullable', 'string'],
             'image_filename' => ['nullable', 'string', 'max:255'],
             'notes' => ['nullable', 'string'],
+            'observation_permit'=>['nullable','regex:/^[0-9a-f]{64}$/D'],
         ];
     }
 
@@ -400,6 +411,9 @@ class ReadingController extends ApiController
             }
         }
         abort_unless($sameOwner && $sameReading && $samePeriod, 409, 'معرّف المزامنة مستخدم مسبقاً لقراءة مختلفة أو لحساب آخر.');
+        if ($request->hasHeader(\App\Services\FinancialAdminActionProof::HEADER)) {
+            \App\Services\FinancialAdminActionProof::assertReadingReplay($request,$existing);
+        }
 
         return ['reading' => $existing->load(['meter.subscriber', 'invoice']), 'duplicate' => true, 'invoice_issued' => (bool) $existing->invoice_id, 'invoice_data' => $existing->invoice, 'invoice_error' => null];
     }
@@ -415,16 +429,47 @@ class ReadingController extends ApiController
         if (! empty($data['sync_uuid'])) {
             $data['sync_uuid'] = strtolower($data['sync_uuid']);
         }
+        if (config('database.financial_http_write_worker') === true && empty($data['sync_uuid'])) {
+            throw ValidationException::withMessages(['sync_uuid' => 'يلزم معرّف مزامنة ثابت للقراءة.']);
+        }
         $meter = Meter::with(['subscriber.square'])->findOrFail((int) $data['meter_id']);
         if ($replay = $this->existingReadingReplay($meter, $data, $request)) {
             return $this->finishProtectedReplay($replay, $data, $request);
+        }
+
+        $bound=is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity')!=='';
+        $imageBytes=null;
+        $signedImage=null;
+        $permit=$data['observation_permit']??null;
+        if ($bound) {
+            $date=fn($value)=>Carbon::parse($value)->toDateString();
+            $data['reading_date']=$date($data['reading_date']);
+            $data['actual_reading_date']=$date($data['actual_reading_date']??$data['reading_date']);
+            foreach (['period_start','period_end'] as $key) if (isset($data[$key])) $data[$key]=$date($data[$key]);
+            $file=$batchIndex===null?$request->file('image'):$request->file("readings.$batchIndex.image");
+            if ($file) $imageBytes=$file->get();
+            elseif (!empty($data['image_base64'])) $imageBytes=base64_decode($data['image_base64'],true);
+            if ($imageBytes!==null) {
+                $format=is_string($imageBytes) && strlen($imageBytes)<=5*1024*1024 ? @getimagesizefromstring($imageBytes) : false;
+                $ext=$format ? (['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp','image/gif'=>'gif','image/bmp'=>'bmp'][$format['mime']]??null) : null;
+                if ($ext===null) throw ValidationException::withMessages(['image'=>'صورة القراءة غير صالحة.']);
+                $signedImage='readings/'.$data['sync_uuid'].'-'.hash('sha256',$imageBytes).'.'.$ext;
+            }
+            $authorityInput=['meter_id'=>(int)$data['meter_id'],'reading_date'=>$data['reading_date'],
+                'actual_reading_date'=>$data['actual_reading_date'],'current_reading'=>(string)$data['current_reading'],
+                'submitted_period_start'=>$data['period_start']??null,'submitted_period_end'=>$data['period_end']??null,
+                'sync_uuid'=>$data['sync_uuid'],'notes'=>$data['notes']??null,'image_path'=>$signedImage];
+            // The isolated HTTPS authority runs before acquiring database
+            // locks, so neither worker can wait for its own scope lock.
+            $permit??=app(\App\Services\ReadingInvoiceAuthorityClient::class)->observation($request->user(),$authorityInput);
         }
 
         // Replacement also locks the physical meter row. Keep validation,
         // period calculation and insertion inside that SAME row lock so a
         // reading cannot slip between the preflight guard and meter deletion.
         try {
-            $reading = DB::transaction(function () use ($meter, $data, $request, $batchIndex) {
+            $reading = DB::transaction(function () use ($meter, $data, $request, $batchIndex,$bound,$imageBytes,$signedImage,$permit) {
+                app(\App\Services\ReadingObservationFence::class)->lock();
                 \App\Models\Subscriber::query()->lockForUpdate()->findOrFail($meter->subscriber_id);
                 $locked = Meter::query()->lockForUpdate()->findOrFail($meter->id);
                 abort_unless((int) $locked->subscriber_id === (int) $meter->subscriber_id, 409);
@@ -460,7 +505,7 @@ class ReadingController extends ApiController
                     $data['actual_reading_date'] ?? $data['reading_date'],
                 );
 
-                $created = Reading::create([
+                $readingData = [
                     'meter_id' => $locked->id,
                     'created_by' => $request->user()?->id,
                     'reading_date' => $data['reading_date'],
@@ -473,10 +518,19 @@ class ReadingController extends ApiController
                     'submitted_period_start' => $data['period_start'] ?? null,
                     'submitted_period_end' => $data['period_end'] ?? null,
                     'sync_uuid' => $data['sync_uuid'] ?? null,
-                ]);
+                ];
+                $created = $bound
+                    ? app(\App\Services\FinancialReadingRoutine::class)->record($readingData, $request->user(),$data['notes']??null,$signedImage,$permit)
+                    : Reading::create($readingData);
 
                 app(ProspectiveReadingAutoInvoice::class)->capture($created, $request->user(), $data['notes'] ?? null);
 
+                if ($bound) {
+                    if ($signedImage!==null && !Storage::disk('public')->put($signedImage,$imageBytes)) {
+                        throw new \DomainException('observation_image_storage_failed');
+                    }
+                    return $created;
+                }
                 // Reserve the unique reading identity before creating a file on disk.
                 $imagePath = null;
                 $imageFile = $batchIndex === null
@@ -518,7 +572,7 @@ class ReadingController extends ApiController
         $invoiceError = null;
         $invoiceIssued = false;
         $auto = app(ProspectiveReadingAutoInvoice::class);
-        $protected = config('financial_candidate.invoices') === true || $auto->hasIntent($reading);
+        $protected = app(\App\Services\ProspectiveInvoiceEntry::class)->enabled() || $auto->hasIntent($reading);
         if ($protected || filter_var(Setting::get('auto_issue_invoice_on_reading', '0'), FILTER_VALIDATE_BOOLEAN)) {
             try {
                 $invoice = $protected

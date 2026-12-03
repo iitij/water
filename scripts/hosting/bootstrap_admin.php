@@ -44,7 +44,7 @@ try {
     $actual = $db->table('migrations')->pluck('migration')->sort()->values()->all();
     $expected = array_map(static fn ($file) => basename($file, '.php'), glob('database/migrations/*.php'));
     sort($expected);
-    if (count($expected) !== 51 || $actual !== $expected) throw new RuntimeException('migration-mismatch');
+    if (count($expected) !== 150 || $actual !== $expected) throw new RuntimeException('migration-mismatch');
     $engineCheck = $db->selectOne(
         'SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = ? AND ENGINE <> ?',
         ['BASE TABLE','InnoDB']

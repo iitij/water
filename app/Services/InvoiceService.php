@@ -34,6 +34,9 @@ class InvoiceService
         }
 
         return DB::transaction(function () use ($subscriber, $meter, $notes, $includeReadings, $invoiceType, $gatedWriter) {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_invoice_writer_required');
+            }
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
                 throw new \LogicException('Financial issuance lock is missing.');
             }
@@ -126,7 +129,8 @@ class InvoiceService
             $totalAmount = $subtotal;
 
             // 8. إنشاء الفاتورة
-            $issuedAt = now();
+            // The financial gate and issuance sequence share the Aden civil day.
+            $issuedAt = now()->setTimezone('Asia/Aden');
             $invoice = new Invoice([
                 'subscriber_id' => $subscriber->id,
                 'meter_id' => $meter?->id,
@@ -143,46 +147,52 @@ class InvoiceService
                 'status' => 'issued',
                 'notes' => $notes,
             ]);
-            if (! $invoice->save(['financial_invoice_writer' => $gatedWriter])) {
-                throw new \RuntimeException('Invoice was not persisted.');
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_invoice_writer_required');
+                $invoice = app(FinancialInvoiceDocumentRoutine::class)->issue($invoice, $gatedWriter, $uninvoicedReadings->modelKeys());
+            } else {
+                if (! $invoice->save(['financial_invoice_writer' => $gatedWriter])) {
+                    throw new \RuntimeException('Invoice was not persisted.');
+                }
+
+                // 8. إنشاء بنود الفاتورة
+                $items = [];
+
+                if ($subtotalMoney->minor > 0) {
+                    $items[] = [
+                        'invoice_id' => $invoice->id,
+                        'type' => 'consumption',
+                        'description' => 'استهلاك مياه وفق تفاصيل التعرفة التاريخية',
+                        'amount' => $consumptionFee,
+                    ];
+                }
+
+                if ($previousMinor > 0) {
+                    $items[] = [
+                        'invoice_id' => $invoice->id,
+                        'type' => 'previous_balance',
+                        'description' => 'متأخرات سابقة',
+                        'amount' => $previousBalance,
+                    ];
+                }
+
+    // removed creditApplied item
+
+                foreach ($items as $item) {
+                    InvoiceItem::create(array_merge($item, [
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]));
+                }
+
+                foreach ($pricing['lines'] as $line) {
+                    DB::table('invoice_tariff_lines')->insert($line + ['invoice_id' => $invoice->id]);
+                }
             }
 
-            // 8. إنشاء بنود الفاتورة
-            $items = [];
-
-            if ($subtotalMoney->minor > 0) {
-                $items[] = [
-                    'invoice_id' => $invoice->id,
-                    'type' => 'consumption',
-                    'description' => 'استهلاك مياه وفق تفاصيل التعرفة التاريخية',
-                    'amount' => $consumptionFee,
-                ];
-            }
-
-            if ($previousMinor > 0) {
-                $items[] = [
-                    'invoice_id' => $invoice->id,
-                    'type' => 'previous_balance',
-                    'description' => 'متأخرات سابقة',
-                    'amount' => $previousBalance,
-                ];
-            }
-
-// removed creditApplied item
-
-            foreach ($items as $item) {
-                InvoiceItem::create(array_merge($item, [
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]));
-            }
-
-            foreach ($pricing['lines'] as $line) {
-                DB::table('invoice_tariff_lines')->insert($line + ['invoice_id' => $invoice->id]);
-            }
-
-            // 9. تحديث حالة القراءات إلى مفوترة
-            $uninvoicedReadings->each(fn ($r) => $r->update(['is_invoiced' => true, 'invoice_id' => $invoice->id]));
+            // The bound executor already linked observations and posted every monetary effect.
+            if (! ($gatedWriter !== null && FinancialWriteGate::hasBoundWriter())) {
+                $uninvoicedReadings->each(fn ($r) => $r->update(['is_invoiced' => true, 'invoice_id' => $invoice->id]));
 
 
             // 12. تسجيل العملية في دفتر الأستاذ (الـ Ledger)
@@ -213,6 +223,8 @@ class InvoiceService
                 foreach ($unpaidInvoices as $unpaidInvoice) {
                     $unpaidInvoice->updateStatus();
                 }
+            }
+
             }
 
             if (app(\App\Services\WhatsAppService::class)->isEnabled() && in_array(app(\App\Services\WhatsAppService::class)->getMethod(), ['meta_api', 'local_api'])) {

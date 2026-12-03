@@ -75,10 +75,13 @@ final class CashHandoverService
             || mb_strlen($evidence) < 10 || mb_strlen($evidence) > 2000
             || ! preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             || ! checkdate((int) substr($date, 5, 2), (int) substr($date, 8, 2), (int) substr($date, 0, 4))
-            || $date > now()->toDateString()) {
+            || $date > now('Asia/Aden')->toDateString()) {
             throw ValidationException::withMessages(['handover' => 'بيانات التسليم أو المبلغ أو التاريخ غير صالحة.']);
         }
         return DB::transaction(function () use ($session, $receiver, $requested, $reference, $date, $evidence, $gatedWriter): CashHandover {
+            if ($gatedWriter === null && DB::table('financial_scopes')->where('scope_key', 'water')->lockForUpdate()->first()) {
+                throw new \DomainException('gated_handover_writer_required');
+            }
             // Global financial issuance lock serializes reference checks across tills.
             // No subscriber locks are acquired by this custody-only operation.
             if (! DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first()) {
@@ -115,27 +118,34 @@ final class CashHandoverService
             if ($before < 0 || $before > $target || $requested > SignedMinor::subtract($target, $before)) {
                 throw ValidationException::withMessages(['amount' => 'المبلغ يتجاوز النقد المعدود المتبقي للتسليم.']);
             }
-            $handover = CashHandover::create([
+            if (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '') {
+                if ($gatedWriter === null) throw new \DomainException('gated_handover_writer_required');
+                $handover = app(FinancialTreasuryCustodyRoutine::class)->handover($session, $receiver, $requested, $reference, $date, $evidence, $gatedWriter);
+            } else {
+                $handover = CashHandover::create([
                 'cash_session_id' => $session->id,
                 'received_by' => $receiver->id,
                 'amount' => Cash::sessionDecimal($requested),
                 'reference' => $reference,
                 'received_on' => $date,
                 'evidence' => $evidence,
-            ]);
+                ]);
+            }
             if (! $handover->exists || $handover->getKey() === null) {
                 throw new \RuntimeException('Cash handover was not persisted.');
             }
-            $audit = app(AuditLogger::class)->recordRequired('cash_handover.received', [
-                'entity_type' => CashHandover::class,
-                'entity_id' => $handover->id,
-                'actor_user_id' => $receiver->id,
-                'before' => ['received_minor' => $before],
-                'after' => $handover->toArray() + ['received_minor' => SignedMinor::add($before, $requested),
-                    'target_minor' => $target, 'subscriber_receipt_created' => false],
-            ]);
-            if (! $audit->exists || $audit->getKey() === null) {
-                throw new \RuntimeException('Cash handover requires a persisted audit event.');
+            if (! (is_string(config('database.financial_runtime_identity')) && config('database.financial_runtime_identity') !== '')) {
+                $audit = app(AuditLogger::class)->recordRequired('cash_handover.received', [
+                    'entity_type' => CashHandover::class,
+                    'entity_id' => $handover->id,
+                    'actor_user_id' => $receiver->id,
+                    'before' => ['received_minor' => $before],
+                    'after' => $handover->toArray() + ['received_minor' => SignedMinor::add($before, $requested),
+                        'target_minor' => $target, 'subscriber_receipt_created' => false],
+                ]);
+                if (! $audit->exists || $audit->getKey() === null) {
+                    throw new \RuntimeException('Cash handover requires a persisted audit event.');
+                }
             }
             return $handover;
         }, 3);

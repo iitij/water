@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:dio/dio.dart';
 
+import '../../../../core/error/failures.dart';
 import '../../../../core/network/api_endpoints.dart';
 import '../../../../core/network/paginated_collection.dart';
 import '../models/reading.dart';
@@ -99,21 +100,14 @@ class ReadingsRemoteDataSource {
     await _dio.delete<dynamic>(ApiEndpoints.reading(readingId));
   }
 
-  Future<Map<String, dynamic>> bulkIssueInvoices(List<int> readingIds) async {
-    try {
-      final response = await _dio.post<dynamic>(
-        ApiEndpoints.readingBulkInvoice,
-        data: {'ids': readingIds},
-      );
-      return _asMap(response.data);
-    } on DioException catch (error) {
-      if (error.response?.statusCode != 404) rethrow;
-      final response = await _dio.post<dynamic>(
-        ApiEndpoints.readingBulkIssueInvoices,
-        data: {'ids': readingIds},
-      );
-      return _asMap(response.data);
-    }
+  /// Manual bulk invoice issuance is disabled; each invoice is created by its source reading.
+  Future<Map<String, dynamic>> bulkIssueInvoices(
+    List<int> readingIds, {
+    String? operationUuid,
+  }) async {
+    throw const UnexpectedFailure(
+      'إصدار الفواتير جماعياً يدوياً غير متاح؛ تصدر الفواتير من القراءات.',
+    );
   }
 
   Future<Map<String, dynamic>> bulkDelete(List<int> readingIds) async {

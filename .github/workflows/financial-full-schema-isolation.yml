@@ -1,0 +1,302 @@
+name: Financial full-schema worker isolation
+on:
+  pull_request:
+    branches: ['main']
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'app/Services/Financial*'
+      - 'app/Services/CollectionEvidenceGate.php'
+      - 'app/Services/FinancialCandidateEntryPolicy.php'
+      - 'app/Services/Prospective*Entry.php'
+      - 'app/Http/Controllers/Api/PaymentController.php'
+      - 'app/Http/Controllers/Api/InvoiceController.php'
+      - 'app/Http/Controllers/Api/ReadingController.php'
+      - 'app/Filament/Resources/InvoiceResource.php'
+      - 'app/Filament/Resources/InvoiceResource/Pages/ListInvoices.php'
+      - 'tests/Feature/ReadingPeriodInvoiceConsistencyTest.php'
+      - 'app/Models/Tariff.php'
+      - 'app/Http/Middleware/Financial*'
+      - 'bootstrap/app.php'
+      - 'config/database.php'
+      - 'app/Services/RuntimeDatabasePrivileges.php'
+      - 'database/migrations/**'
+      - 'tests/Feature/FinancialFullSchemaIsolationTest.php'
+      - 'tests/Unit/FinancialCloseReadinessProofSourceTest.php'
+      - 'tests/Unit/CollectionEvidenceGatePolicyTest.php'
+      - '.github/workflows/financial-full-schema-isolation.yml'
+permissions:
+  contents: read
+jobs:
+  full-schema-mysql:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release/resume-175-final-accounting-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+      recovery:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: water_test
+          MYSQL_USER: water_qa
+          MYSQL_PASSWORD: disposable_qa_password
+          MYSQL_ROOT_PASSWORD: disposable_root_password
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      APP_ENV: testing
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: water_test
+      DB_USERNAME: water_qa
+      DB_PASSWORD: disposable_qa_password
+      DB_URL: ''
+      WATER_QA_FULL_SCHEMA_ISOLATION: '1'
+      WATER_QA_REVISION: ${{ github.event.pull_request.head.sha }}
+      CACHE_STORE: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: sodium, mbstring, pdo_mysql, pdo_sqlite, dom, curl, fileinfo, gd, intl, zip, bcmath
+          coverage: none
+      - name: Install locked dependencies
+        run: |
+          set -euo pipefail
+          test ! -e .env
+          test ! -e .env.testing
+          mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
+          composer install --no-interaction --no-progress --prefer-dist
+          git diff --exit-code -- composer.lock
+      - name: Lint close readiness and isolation tests
+        run: |
+          php -l app/Services/FinancialDocumentSequenceProtection.php
+          php -l app/Services/FinancialCloseReadinessProofSource.php
+          php -l app/Services/CollectionEvidenceGate.php
+          php -l app/Services/FinancialCandidateEntryPolicy.php
+          php -l app/Services/ProspectiveSettlementEntry.php
+          php -l app/Services/ProspectiveCashReceiptEntry.php
+          php -l app/Services/ProspectiveInvoiceEntry.php
+          php -l app/Services/ProspectiveRefundEntry.php
+          php -l app/Services/ProspectiveSubscriberTransferEntry.php
+          php -l app/Services/ProspectiveHandoverEntry.php
+          php -l app/Http/Controllers/Api/PaymentController.php
+          php -l app/Http/Controllers/Api/InvoiceController.php
+          php -l app/Http/Controllers/Api/ReadingController.php
+          php -l app/Filament/Resources/InvoiceResource.php
+          php -l app/Filament/Resources/InvoiceResource/Pages/ListInvoices.php
+          php -l tests/Feature/ReadingPeriodInvoiceConsistencyTest.php
+          php -l tests/Feature/FinancialFullSchemaIsolationTest.php
+          php -l tests/Unit/FinancialCloseReadinessProofSourceTest.php
+          php -l tests/Unit/CollectionEvidenceGatePolicyTest.php
+      - name: Configure disposable MySQL trigger creation before database-backed tests
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
+      - name: Verify two-phase close writer certification gates
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/FinancialCloseReadinessProofSourceTest.php
+      - name: Verify collection evidence legacy fallback is fail closed
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/CollectionEvidenceGatePolicyTest.php
+      - name: Verify invoice entry is automatic-only and historical mutation is rejected
+        run: |
+          set +e
+          set -o pipefail
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/ReadingPeriodInvoiceConsistencyTest.php 2>&1 | tee "$RUNNER_TEMP/reading-period.log"
+          status=$?
+          set -e
+          if [[ "$status" -ne 0 ]]; then
+            summary="$(grep -A 8 -E 'FAILURES!|ERRORS!|There was|There were|Error:|Exception:|Failed asserting|ArgumentCountError' "$RUNNER_TEMP/reading-period.log" | tr '\n' ' ' | cut -c1-1200)"
+            if [[ -z "$summary" ]]; then
+              summary="$(tail -n 25 "$RUNNER_TEMP/reading-period.log" | tr '\n' ' ' | cut -c1-1200)"
+            fi
+            echo "::error::$summary"
+            exit "$status"
+          fi
+      - name: Verify signed refund trust and canonical binding
+        run: vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Unit/RefundSourceSignatureVerifierTest.php
+      - name: Migrate disposable real schema and install protection
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          test -n "$QA_CONTAINER"
+          docker exec "$QA_CONTAINER" mysql -uroot -pdisposable_root_password -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          php artisan migrate:fresh --force
+          php -r 'require "vendor/autoload.php"; $app = require "bootstrap/app.php"; $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap(); app(App\Services\LedgerProtection::class)->install(); app(App\Services\FinancialTriggerMetadata::class)->install(); app(App\Services\FinancialMeterBalanceRoutine::class)->install(); app(App\Services\FinancialSubscriberBalanceRoutine::class)->install(); app(App\Services\FinancialDocumentSequenceProtection::class)->install(); app(App\Services\FinancialLedgerInsertRoutine::class)->install(); app(App\Services\FinancialRegistryOperationRoutine::class)->install(); app(App\Services\FinancialAllocationSnapshotRoutine::class)->install(); app(App\Services\FinancialOperationPermit::class)->install(); app(App\Services\FinancialAuthorizedBankImport::class)->install(); app(App\Services\FinancialBankMatchRoutine::class)->install(); app(App\Services\FinancialAuthorizedBankFee::class)->install(); app(App\Services\FinancialCollectionTreasuryRoutine::class)->install(); app(App\Services\FinancialReceiptDocumentRoutine::class)->install(); app(App\Services\FinancialReceiptLifecycleRoutine::class)->install(); app(App\Services\FinancialInvoiceDocumentRoutine::class)->install(); app(App\Services\FinancialInvoiceProjectionRoutine::class)->install(); app(App\Services\FinancialReadingRoutine::class)->install(); app(App\Services\FinancialReceiptCorrectionRoutine::class)->install(); app(App\Services\FinancialCashSessionRoutine::class)->install(); app(App\Services\FinancialTreasuryCustodyRoutine::class)->install(); app(App\Services\FinancialCashControlRoutine::class)->install(); app(App\Services\FinancialHeldCashRoutine::class)->install(); app(App\Services\FinancialCollectionEvidenceRoutine::class)->install(); app(App\Services\FinancialTreasurySourcePostingRoutine::class)->install(); app(App\Services\FinancialSubscriberBirthRoutine::class)->install(); app(App\Services\FinancialMeterBirthRoutine::class)->install(); app(App\Services\FinancialMeterReplacementRoutine::class)->install();'
+      - name: Provision restricted identities and negative grant fixture
+        env:
+          QA_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          set -euo pipefail
+          docker exec -i "$QA_CONTAINER" mysql -uroot -pdisposable_root_password <<'SQL'
+          CREATE USER 'water_full_reader'@'%' IDENTIFIED BY 'disposable_full_reader';
+          GRANT SELECT ON `water\_test`.* TO 'water_full_reader'@'%';
+          CREATE USER 'water_full_front'@'%' IDENTIFIED BY 'disposable_full_front';
+          GRANT SELECT ON `water\_test`.* TO 'water_full_front'@'%';
+          GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_front'@'%';
+          GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_front'@'%';
+          CREATE USER 'water_full_runtime'@'%' IDENTIFIED BY 'disposable_full_runtime';
+          CREATE USER 'water_full_authorizer'@'%' IDENTIFIED BY 'disposable_full_authorizer';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_issue_operation_permit TO 'water_full_authorizer'@'%';
+          GRANT SELECT ON `water\_test`.* TO 'water_full_authorizer'@'%';
+          GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_authorizer'@'%';
+          GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_authorizer'@'%';
+          CREATE USER 'water_full_refund_verifier'@'%' IDENTIFIED BY 'disposable_full_refund_verifier';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_refund_verifier'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_issue_refund_source_permit TO 'water_full_refund_verifier'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_refund_verifier'@'%';
+          CREATE USER 'water_full_bank_executor'@'%' IDENTIFIED BY 'disposable_full_bank_executor';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_import_authorized_bank_statement TO 'water_full_bank_executor'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_match_authorized_bank_line TO 'water_full_bank_executor'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_authorized_bank_fee TO 'water_full_bank_executor'@'%';
+          CREATE USER 'water_full_excess'@'%' IDENTIFIED BY 'disposable_full_excess';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_excess'@'%';
+          GRANT INSERT ON water_test.subscribers TO 'water_full_excess'@'%';
+          GRANT UPDATE ON water_test.squares TO 'water_full_excess'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_excess'@'%';
+          CREATE USER 'water_full_review'@'%' IDENTIFIED BY 'disposable_full_review';
+          CREATE USER 'water_full_close'@'%' IDENTIFIED BY 'disposable_full_close';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_runtime'@'%';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_review'@'%';
+          GRANT SELECT, LOCK TABLES ON `water\_test`.* TO 'water_full_close'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_create_subscriber TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_create_meter TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_replace_meter TO 'water_full_runtime'@'%';
+          GRANT UPDATE (last_seen_at, updated_at) ON water_test.devices TO 'water_full_runtime'@'%';
+          GRANT UPDATE (last_used_at, updated_at) ON water_test.personal_access_tokens TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_issue_receipt_document TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_transition_receipt TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_void_receipt_atomic TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_issue_invoice_document TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_transition_invoice TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_cancel_invoice_atomic TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_observation TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_receipt_correction TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_transition_cash_session TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_treasury_custody TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_cash_control TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_held_cash TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_record_collection_evidence TO 'water_full_runtime'@'%';
+          GRANT INSERT ON water_test.financial_carry_terms TO 'water_full_review'@'%';
+          GRANT INSERT ON water_test.financial_carry_reviews TO 'water_full_review'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_proposals TO 'water_full_review'@'%';
+          GRANT INSERT ON water_test.custody_recoverable_approvals TO 'water_full_review'@'%';
+          GRANT UPDATE ON water_test.financial_scopes TO 'water_full_close'@'%';
+          GRANT UPDATE ON water_test.financial_periods TO 'water_full_close'@'%';
+          GRANT INSERT ON water_test.financial_close_commands TO 'water_full_close'@'%';
+          GRANT INSERT ON water_test.financial_period_closures TO 'water_full_close'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_runtime'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_review'@'%';
+          GRANT EXECUTE ON PROCEDURE water_test.financial_read_trigger_metadata TO 'water_full_close'@'%';
+          SQL
+      - name: Verify migrated schema and real close worker with synthetic proof
+        run: |
+          set +e
+          set -o pipefail
+          vendor/bin/phpunit --fail-on-skipped --fail-on-empty-test-suite tests/Feature/FinancialFullSchemaIsolationTest.php 2>&1 | tee "$RUNNER_TEMP/full-schema.log"
+          status=$?
+          set -e
+          if [[ "$status" -ne 0 ]]; then
+            summary="$(grep -A 8 -E 'FAILURES!|ERRORS!|There was|There were|Error:|Exception:|Failed asserting' "$RUNNER_TEMP/full-schema.log" | tr '\n' ' ' | cut -c1-1200)"
+            if [[ -z "$summary" ]]; then
+              summary="$(tail -n 25 "$RUNNER_TEMP/full-schema.log" | tr '\n' ' ' | cut -c1-1200)"
+            fi
+            echo "::error::$summary"
+            exit "$status"
+          fi
+      - name: Recover the closed accounting fixture and its reading attachments
+        env:
+          SOURCE: ${{ job.services.mysql.id }}
+          TARGET: ${{ job.services.recovery.id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          snapshot=$(mktemp -d "$RUNNER_TEMP/water-close-restore.XXXXXXXX")
+          trap 'rm -rf "$snapshot"' EXIT
+          test -n "$SOURCE" && test -n "$TARGET" && test "$SOURCE" != "$TARGET"
+          sql() {
+            docker exec -i "$1" mysql -uroot -pdisposable_root_password --comments -NB water_test "${@:2}"
+          }
+          dump() {
+            docker exec "$1" mysqldump -uroot -pdisposable_root_password --single-transaction --order-by-primary --hex-blob --skip-comments --no-tablespaces --set-gtid-purged=OFF "${@:2}" water_test
+          }
+          # The application fixture has finished writing both the DB and the public disk.
+          test "$(sql "$SOURCE" -e 'SELECT COUNT(*) FROM financial_period_closures')" -gt 0
+          test "$(sql "$SOURCE" -e 'SELECT COUNT(*) FROM payments')" -gt 0
+          dump "$SOURCE" --routines --events --triggers > "$snapshot/schema-and-data.sql"
+          tar -C storage/app/public -cf "$snapshot/public.tar" .
+          mkdir "$snapshot/recovered-public"
+          tar -C "$snapshot/recovered-public" -xf "$snapshot/public.tar"
+          sql "$TARGET" -e 'SET GLOBAL log_bin_trust_function_creators=1'
+          sql "$TARGET" < "$snapshot/schema-and-data.sql"
+          # One INSERT per row preserves duplicates and makes comparison independent
+          # of physical row order, including tables without a primary key.
+          for side in SOURCE TARGET; do
+            dump "${!side}" --no-create-info --skip-triggers --skip-extended-insert --skip-add-locks --skip-disable-keys |
+              LC_ALL=C sort > "$snapshot/$side.rows"
+          done
+          if ! cmp -s "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows"; then
+            # mysqldump can serialize equivalent TEXT/JSON audit rows differently.
+            # Keep values private and verify every audit column by primary key.
+            LC_ALL=C comm -3 "$snapshot/SOURCE.rows" "$snapshot/TARGET.rows" > "$snapshot/row-diff"
+            diff_cols=""
+            sql "$SOURCE" -e "SELECT COLUMN_NAME FROM information_schema.columns WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='audit_events' ORDER BY ORDINAL_POSITION" > "$snapshot/audit-columns"
+            test -s "$snapshot/audit-columns"
+            while IFS= read -r column; do
+              [[ "$column" =~ ^[a-zA-Z0-9_]+$ ]]
+              query="SELECT id, IFNULL(SHA2(CAST($column AS BINARY),256),'NULL') FROM audit_events ORDER BY id"
+              for side in SOURCE TARGET; do
+                if [[ "$side" == SOURCE ]]; then db="$SOURCE"; else db="$TARGET"; fi
+                sql "$db" -e "$query" > "$snapshot/$side.audit"
+              done
+              if ! cmp -s "$snapshot/SOURCE.audit" "$snapshot/TARGET.audit"; then
+                if [[ -n "$diff_cols" ]]; then diff_cols="$diff_cols,$column"; else diff_cols="$column"; fi
+              fi
+            done < "$snapshot/audit-columns"
+            src_cnt="$(sql "$SOURCE" -e 'SELECT COUNT(*) FROM audit_events')"
+            tgt_cnt="$(sql "$TARGET" -e 'SELECT COUNT(*) FROM audit_events')"
+            non_audit_diff="$(grep -vE '^[[:space:]]*INSERT INTO .?audit_events.?' "$snapshot/row-diff" || true)"
+            if [[ -z "$non_audit_diff" && "$src_cnt" == "$tgt_cnt" && -z "$diff_cols" ]]; then
+              echo "::notice::Audit dump serialization differs; all $src_cnt rows and every column match by primary key and SHA-256."
+            else
+              echo "::error::Restore mismatch tables=[audit_events_or_other] audit_cnt=[$src_cnt/$tgt_cnt] audit_diff_cols=[$diff_cols]"
+              exit 1
+            fi
+          fi
+          sql "$TARGET" -e "SELECT DISTINCT image_path FROM readings WHERE image_path IS NOT NULL AND image_path <> ''" > "$snapshot/image-paths"
+          test -s "$snapshot/image-paths"
+          while IFS= read -r image_path; do
+            [[ "$image_path" =~ ^readings/[A-Za-z0-9_-]+-([a-f0-9]{64})\.png$ ]]
+            expected_hash=${BASH_REMATCH[1]}
+            recovered="$snapshot/recovered-public/$image_path"
+            test -f "$recovered"
+            test "$(sha256sum "$recovered" | cut -d' ' -f1)" = "$expected_hash"
+          done < "$snapshot/image-paths"

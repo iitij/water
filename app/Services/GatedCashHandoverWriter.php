@@ -25,6 +25,7 @@ use Illuminate\Support\Facades\DB;
 final class GatedCashHandoverWriter
 {
     private ?array $mutationIdentity = null;
+    private ?array $authority=null;
 
     public function __construct(
         private FinancialWriteGate $gate,
@@ -37,14 +38,48 @@ final class GatedCashHandoverWriter
     ) {}
 
     public function receive(User $actor, int $sessionId, int $accountId, string $amount,
-        string $reference, string $date, string $evidence, string $uuid, DateTimeImmutable $now): array
+        string $reference, string $date, string $evidence, string $uuid, DateTimeImmutable $now,?string $permit=null): array
+    {
+        return $this->process($actor,$sessionId,$accountId,$amount,$reference,$date,$evidence,$uuid,$now,$permit,null);
+    }
+
+    public function prepare(User $actor,int $sessionId,int $accountId,string $amount,string $reference,string $date,
+        string $evidence,string $uuid,DateTimeImmutable $now): string
+    {
+        CompletedCashRefundRequest::authenticated($actor);
+        $connection=app(RefundSourcePermitIssuer::class)->enter();
+        return $this->process($actor,$sessionId,$accountId,$amount,$reference,$date,$evidence,$uuid,$now,null,$connection)['permit'];
+    }
+
+    public function prepareWithinVerifierGate(User $actor,int $sessionId,int $accountId,string $amount,string $reference,string $date,
+        string $evidence,string $uuid,DateTimeImmutable $now,int $connection): string
+    {
+        app(RefundSourcePermitIssuer::class)->assertLocked($connection);
+        if (FinancialWriteGate::currentContext()['effective_on']!==$date) throw new DomainException('handover_permit_context');
+        return $this->process($actor,$sessionId,$accountId,$amount,$reference,$date,$evidence,$uuid,$now,null,$connection,true)['permit'];
+    }
+
+    private function process(User $actor,int $sessionId,int $accountId,string $amount,string $reference,string $date,
+        string $evidence,string $uuid,DateTimeImmutable $now,?string $permit,?int $verifier,bool $existingVerifierGate=false): array
     {
         $reference = mb_strtoupper(trim($reference));
-        return $this->gate->withinOpenPeriod('water', $date, $now, function (array $context) use ($actor, $sessionId, $accountId, $amount, $reference, $date, $evidence, $uuid, $now): array {
+        $evidence=trim($evidence);
+        $action=function (array $context) use ($actor, $sessionId, $accountId, $amount, $reference, $date, $evidence, $uuid, $now,$permit,$verifier): array {
+            if ($verifier!==null) app(RefundSourcePermitIssuer::class)->assertLocked($verifier);
+            app(TreasuryFinancialWriteProtection::class)->requireActive();
+            try {
+                $active = app(LedgerSourceInsertProtection::class)->active()
+                    && app(RegisteredDocumentProtection::class)->active();
+            } catch (\LogicException $error) {
+                throw new DomainException('cash_handover_write_protection_missing', 0, $error);
+            }
+            $this->need($active, 'cash_handover_write_protection_missing');
             $this->need(preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $uuid) === 1, 'posting_uuid');
             DB::table('financial_periods')->where('scope_key', 'water')->orderBy('id')->lockForUpdate()->get();
             $this->need(DB::table('payment_issuance_locks')->where('id', 1)->lockForUpdate()->first() !== null, 'gated_handover_issuance_lock');
-            $actor = User::query()->lockForUpdate()->findOrFail($actor->id);
+            $actor = FinancialActorBoundary::lock($actor);
+            abort_if($actor->isDisabled(),403);
+            $actor->setRelation('roles',$actor->roles()->lockForUpdate()->get());
             $this->treasury->authorize($actor);
             abort_unless($this->handovers->canRecord($actor), 403);
             $account = DB::table('treasury_accounts')->where('id', $accountId)->lockForUpdate()->first();
@@ -61,7 +96,7 @@ final class GatedCashHandoverWriter
             $this->need($session->isApproved() && $session->settlement_basis === 'physical_cash'
                 && $session->closed_at !== null && $session->approved_at !== null
                 && $session->closed_at <= $session->approved_at
-                && $date >= $session->closed_at->toDateString()
+                && $date >= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString()
                 && (int) $session->approved_by > 0 && (int) $session->approved_by !== (int) $session->user_id
                 && $openingMinor !== null && $openingMinor >= 0
                 && $counted !== null && $counted > 0 && $expected !== null && $variance !== null
@@ -102,7 +137,7 @@ final class GatedCashHandoverWriter
                 $this->need(! $payment->trashed() && ! $payment->hasPendingVoidRequest()
                     && $payment->payment_method === 'cash' && (int) $payment->user_id === (int) $session->user_id
                     && $payment->payment_date->toDateString() >= $session->session_date->toDateString()
-                    && $payment->payment_date->toDateString() <= $session->closed_at->toDateString(), 'gated_handover_session_scope');
+                    && $payment->payment_date->toDateString() <= $session->closed_at->copy()->setTimezone('Asia/Aden')->toDateString(), 'gated_handover_session_scope');
                 $entry = Transaction::query()->where('reference_type', Payment::class)->where('reference_id', $payment->id)
                     ->where('type', 'payment')->lockForUpdate()->sole();
                 $leg = $this->ledger->leg((int) $entry->id);
@@ -110,13 +145,13 @@ final class GatedCashHandoverWriter
                 $this->need($leg['amount_minor'] > 0, 'gated_handover_count_mismatch');
                 if ($payment->isVoided()) {
                     $this->need(in_array($payment->voided_via, ['gated', 'approval'], true)
-                        && $payment->voided_at >= $payment->payment_date->copy()->startOfDay()
+                        && $payment->voided_at->copy()->setTimezone('Asia/Aden')->toDateString() >= $payment->payment_date->toDateString()
                         && $payment->voided_at <= $session->closed_at, 'gated_handover_void_unverified');
                     $reversal = Transaction::query()->where('reference_type', Payment::class)->where('reference_id', $payment->id)
                         ->where('type', 'payment_reversal')->lockForUpdate()->sole();
                     $reverseLeg = $this->ledger->leg((int) $reversal->id);
                     $this->need($reverseLeg['amount_minor'] === -$leg['amount_minor'], 'gated_handover_void_unverified');
-                    $this->registered($reverseLeg, $payment->voided_at->toDateString());
+                    $this->registered($reverseLeg, $payment->voided_at->copy()->setTimezone('Asia/Aden')->toDateString());
                     continue;
                 }
                 $total = SignedMinor::add($total, $leg['amount_minor']);
@@ -140,6 +175,34 @@ final class GatedCashHandoverWriter
                         'gated_handover_operation_conflict');
                 }
             }
+            $bound=FinancialCashControlRoutine::enabled();
+            if ($verifier!==null || ($bound && ! $replay)) {
+                $minor=Cash::input($amount,'handover',DecimalDomain::D14,1);
+                $priorMinor=0;
+                foreach (CashHandover::where('cash_session_id',$sessionId)->orderBy('id')->lockForUpdate()->get() as $prior) {
+                    $priorMinor=SignedMinor::add($priorMinor,Cash::positiveStored($prior->getRawOriginal('amount'),$driver,DecimalDomain::D14));
+                }
+                $this->need(! $replay && (int)$session->user_id!==(int)$actor->id && $minor<=SignedMinor::subtract($counted,$priorMinor)
+                    && mb_strlen($reference)>=3 && mb_strlen($reference)<=150 && mb_strlen($evidence)>=10 && mb_strlen($evidence)<=2000,
+                    'handover_permit_source_invalid');
+                foreach (['treasury_accounts'=>'opening_reference','treasury_postings'=>'evidence_reference','treasury_transfers'=>'reference',
+                    'treasury_transfer_receipts'=>'reference','cash_handovers'=>'reference','payment_refunds'=>'disbursement_reference',
+                    'late_receipt_reviews'=>'evidence_reference'] as $table=>$column) {
+                    $this->need(! DB::table($table)->where($column,$reference)->exists(),'handover_permit_reference_invalid');
+                }
+                $openingHash=$this->opening->opening($accountId,$account->opening_on)['source_hash'];
+                $watermark=json_decode(DB::selectOne('SELECT '.CashRefundPermitIssuer::watermarkSql().' AS evidence')->evidence,true,512,JSON_THROW_ON_ERROR);
+                $document=['operation'=>'cash_handover','scope'=>'water','currency'=>'YER','actor_id'=>(int)$actor->id,
+                    'session_id'=>$sessionId,'account_id'=>$accountId,'operation_uuid'=>$uuid,'amount_minor'=>$minor,
+                    'effective_on'=>$date,'reference'=>$reference,'evidence'=>$evidence,'period_id'=>$context['period_id'],
+                    'period_version'=>$context['version'],'fence_epoch'=>$context['epoch'],'opening_hash'=>$openingHash,
+                    'approval_id'=>(int)$approval->id,'collector_id'=>(int)$session->user_id,'expected_minor'=>$expected,
+                    'counted_minor'=>$counted,'variance_minor'=>$variance,'prior_minor'=>$priorMinor,'source_watermark'=>$watermark];
+                $payload=CashRefundPermitIssuer::payload($document);
+                if ($verifier!==null) return ['permit'=>app(RefundSourcePermitIssuer::class)->issueLocked($verifier,(int)$actor->id,$context['period_id'],$payload,'cash_handover')];
+                $this->need(is_string($permit) && preg_match('/\A[0-9a-f]{64}\z/',$permit)===1,'handover_independent_permit_required');
+                $this->authority=[$uuid,$accountId,$permit,$payload];
+            }
             $before = $session->getRawOriginal();
             $paymentBytes = $payments->map(fn ($p) => $p->getRawOriginal())->all();
             $this->need($this->mutationIdentity === null && DB::transactionLevel() > 0, 'gated_handover_mutation_scope');
@@ -149,6 +212,7 @@ final class GatedCashHandoverWriter
                 $posting = $this->treasury->post($actor, $accountId, 'cash_handover', (int) $handover->id, $this);
             } finally {
                 $this->mutationIdentity = null;
+                $this->authority=null;
             }
             $leg = $this->custody->leg((int) $posting['id']);
             $this->need($leg['amount_minor'] === Cash::positiveStored($handover->getRawOriginal('amount'), $driver, DecimalDomain::D14)
@@ -157,9 +221,12 @@ final class GatedCashHandoverWriter
                 && Payment::withTrashed()->where('cash_session_id', $sessionId)->orderBy('id')->lockForUpdate()->get()
                     ->map(fn ($p) => $p->getRawOriginal())->all() === $paymentBytes, 'gated_handover_effect_mismatch');
             $created = $this->registry->record($context, $uuid, [$leg], $now);
-            $this->need($created === ! $replay, 'gated_handover_operation_conflict');
+            if ($bound) {
+                $this->need(! $created,'handover_atomic_registry_missing');
+                $created=! $replay;
+            } else $this->need($created === ! $replay, 'gated_handover_operation_conflict');
             if ($variance > 0) {
-                if ($created) {
+                if ($created && ! $bound) {
                     app(AuditLogger::class)->recordRequired('financial.handover_surplus_reserved', [
                         'entity_type' => CashHandover::class, 'entity_id' => $handover->id,
                         'actor_user_id' => $actor->id,
@@ -170,7 +237,15 @@ final class GatedCashHandoverWriter
                     'gated_handover_surplus_reserve_invalid');
             }
             return ['handover' => $handover, 'posting' => $posting, 'registry_created' => $created];
-        });
+        };
+        return $existingVerifierGate?$action(FinancialWriteGate::currentContext())
+            :$this->gate->withinOpenPeriod('water',$date,$now,$action);
+    }
+
+    public function operationAuthority(): array
+    {
+        $this->need($this->mutationIdentity!==null && $this->authority!==null,'handover_independent_permit_required');
+        return $this->authority;
     }
 
     public function allowsRecord(int $sessionId, string $reference, int $actorId): bool

@@ -20,6 +20,9 @@ class CreatePayment extends CreateRecord
     {
         Gate::authorize('create', \App\Models\Payment::class);
         $subscriber = Subscriber::findOrFail($data['subscriber_id']);
+        if (config('database.financial_admin_bridge_worker')===true) {
+            return \App\Filament\Actions\ProspectiveCashReceiptAction::collect($subscriber,$data);
+        }
         $entry = app(ProspectiveCashReceiptEntry::class);
         if ($entry->enabled()) {
             try {
