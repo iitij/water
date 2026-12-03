@@ -1,4 +1,4 @@
-const CACHE_NAME = 'water-project-static-v3';
+const CACHE_NAME = 'water-project-static-v4';
 
 const STATIC_ASSETS = [
   './icon-192x192.png',

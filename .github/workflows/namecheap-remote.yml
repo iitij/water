@@ -1624,13 +1624,25 @@ jobs:
               files=(favicon.ico icon-192x192.png icon-512x512.png manifest.json robots.txt sw.js)
               for entry in "${dirs[@]}"; do
                 test -d "public/$entry" && test ! -L "public/$entry"
-                if [[ -n "$(find "public/$entry" ! -type f ! -type d -print -quit)" ]] || \
-                   [[ -n "$(find "public/$entry" -mindepth 1 -name '.*' -print -quit)" ]] || \
-                   [[ -n "$(find "public/$entry" -type f ! \( -iname '*.css' -o -iname '*.js' -o -iname '*.json' -o -iname '*.woff' -o -iname '*.woff2' -o -iname '*.ttf' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.ico' -o -iname '*.svg' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.txt' \) -print -quit)" ]]; then
-                  echo "Disallowed file inside public/$entry; aborting public sync."
+                cp -R "public/$entry" "$stage/pub/$entry"
+              done
+              "$php84" -r '
+                require "vendor/autoload.php";
+                $app = require "bootstrap/app.php";
+                $app->usePublicPath($argv[1]);
+                $kernel = $app->make(\Illuminate\Contracts\Console\Kernel::class);
+                $status = $kernel->call("filament:assets");
+                echo $kernel->output();
+                if ($status !== 0) exit($status);
+              ' "$stage/pub"
+              for entry in "${dirs[@]}"; do
+                test -d "$stage/pub/$entry" && test ! -L "$stage/pub/$entry"
+                if [[ -n "$(find "$stage/pub/$entry" ! -type f ! -type d -print -quit)" ]] || \
+                   [[ -n "$(find "$stage/pub/$entry" -mindepth 1 -name '.*' -print -quit)" ]] || \
+                   [[ -n "$(find "$stage/pub/$entry" -type f ! \( -iname '*.css' -o -iname '*.js' -o -iname '*.json' -o -iname '*.woff' -o -iname '*.woff2' -o -iname '*.ttf' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.ico' -o -iname '*.svg' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.txt' \) -print -quit)" ]]; then
+                  echo "Disallowed file inside staged $entry; aborting public sync."
                   exit 1
                 fi
-                cp -R "public/$entry" "$stage/pub/$entry"
                 find "$stage/pub/$entry" -type d -exec chmod 755 {} +
                 find "$stage/pub/$entry" -type f -exec chmod 644 {} +
               done
@@ -1639,18 +1651,36 @@ jobs:
                 cp "public/$entry" "$stage/pub/$entry"
                 chmod 644 "$stage/pub/$entry"
               done
+              cat > "$stage/pub/index.php" <<'PHP_ENTRY'
+          <?php
+
+          use Illuminate\Http\Request;
+
+          define('LARAVEL_START', microtime(true));
+          $root = '/home/alweufti/repositories/water';
+          if (file_exists($maintenance = $root.'/storage/framework/maintenance.php')) {
+              require $maintenance;
+          }
+          require $root.'/vendor/autoload.php';
+          $app = require_once $root.'/bootstrap/app.php';
+          $app->usePublicPath(__DIR__);
+          $app->handleRequest(Request::capture());
+          PHP_ENTRY
+              "$php84" -l "$stage/pub/index.php"
+              chmod 644 "$stage/pub/index.php"
               for entry in "${dirs[@]}"; do
                 if [[ -e "$docroot/$entry.bak" || -L "$docroot/$entry.bak" ]]; then rm -rf -- "$docroot/$entry.bak"; fi
                 if [[ -e "$docroot/$entry" || -L "$docroot/$entry" ]]; then mv -T -- "$docroot/$entry" "$docroot/$entry.bak"; fi
                 mv -T --no-clobber "$stage/pub/$entry" "$docroot/$entry"
                 rm -rf -- "$docroot/$entry.bak"
               done
-              for entry in "${files[@]}"; do
+              for entry in "${files[@]}" index.php; do
                 cp -f -- "$stage/pub/$entry" "$docroot/$entry.tmp.$$"
                 mv -f -- "$docroot/$entry.tmp.$$" "$docroot/$entry"
               done
               rm -f -- "$docroot/test_upload.php" "$docroot/test.pdf"
               test -s "$docroot/index.php" && test -s "$docroot/build/manifest.json"
+              grep -Fq "/home/alweufti/repositories/water" "$docroot/index.php"
 
               echo '=== CLEAR CACHES AND VERIFY LOCAL HTTP KERNEL ==='
               "$php84" artisan optimize:clear --no-interaction
@@ -1739,13 +1769,18 @@ jobs:
                   self.urls = set()
               def handle_starttag(self, tag, attrs):
                   attrs = dict(attrs)
-                  value = attrs.get("src") if tag == "script" else attrs.get("href") if tag == "link" and "stylesheet" in attrs.get("rel", "").lower().split() else None
-                  if not value:
-                      return
-                  url = urljoin("https://alweshah.online/admin/login", value)
-                  parts = urlsplit(url)
-                  if parts.scheme == "https" and parts.netloc == "alweshah.online":
-                      self.urls.add(url)
+                  candidates = [attrs.get("x-load-src")]
+                  if tag == "script":
+                      candidates.append(attrs.get("src"))
+                  elif tag == "link" and "stylesheet" in attrs.get("rel", "").lower().split():
+                      candidates.append(attrs.get("href"))
+                  for value in candidates:
+                      if not value:
+                          continue
+                      url = urljoin("https://alweshah.online/admin/login", value)
+                      parts = urlsplit(url)
+                      if parts.scheme == "https" and parts.netloc == "alweshah.online":
+                          self.urls.add(url)
           parser = Assets()
           with open(sys.argv[1], encoding="utf-8") as f:
               parser.feed(f.read())
