@@ -1,6 +1,6 @@
 # Permanent close — locked balances (2026-11-26)
 
-**Status: NOT APPROVED.** PR #202 is a draft candidate. No production merge, migration, data mutation, or deployment is authorized by this record.
+**Status: NOT APPROVED.** PR #202 has been merged to main, but no permanent-close approval, production migration, data mutation, or deployment is authorized by this record.
 
 ## Approved ancestry
 
@@ -297,3 +297,20 @@ PR #202 was merged into `main` by the repository owner while the scheduled verif
 The five candidate workflows were green on the exact pre-merge head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a` (runs 47010747062, 47010747046, 47010747040, 47010747189, 47010747024). They are CI evidence for that code head, not proof of a production deployment or independent real-world close. The four strict close flags remain false until externally evidenced. Actual staging shortage/commitment documents, exhaustive writer/grant coverage, separately owned verifier and durable challenge journal, real two-person close, full staging acceptance, G2–G6 and operational handover remain open.
 
 No staging or production workflow, migration, backup against the live host, database write, deletion, reset or deployment was performed in this run. Subscriber and reading records remain untouched. Continue from the merged `main` commit only for safe, non-destructive work; do not deploy or close until all independent gates pass.
+
+## Post-merge verification and current blockers (2026-12-03)
+
+PR #202 was merged to main by repository activity; merge commit `bb32a7f52891b63faeb9b8e3c6a4e12987eb4a1b`, with tested PR head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a`. This was not a deployment authorization. The approved ancestry comparison from #201 (`e150d285512cbf94854a80b6ad466fee1bd6959c`) to main reports 1,174 commits ahead, zero behind, merge base exactly #201. The fixed #175-to-#201 segment remains 40 commits. Excluded PR ranges and the foundation branch were not used as the accepted base.
+
+Five candidate acceptance workflows were recorded successful on the tested PR head: accounting integration SQLite/MySQL (47010747062), full-schema MySQL (47010747046), review isolation (47010747040), MySQL backup/restore (47010747189), and Flutter invoice boundary (47010747024). These prove their disposable CI scenarios only; they do not prove Namecheap staging or permanent-close independence.
+
+The subsequent push-to-main workflow sweep exposed separate outstanding CI failures that must be corrected before declaring the repository's wider acceptance green:
+- ACC-07 (47012779933), ACC-08 (47012780027), and ACC-06 (47012779877): MySQL migration job fails creating `protect_user_identity_delete` with MySQL 1419 because binary logging is enabled and the CI service variable `log_bin_trust_function_creators` was not enabled before `migrate:fresh`. This is a CI service configuration issue; do not grant SUPER to the application/test account and do not weaken the trigger.
+- The SQLite focused regression in those accounting workflows has three stale assertions in `FinancialReversalTest`: historical correction endpoints intentionally return 403 now, while old tests still expect validation 422. Update those tests to assert 403 and unchanged financial rows; do not reopen historical correction.
+- Single-meter acceptance (47012779840) fails in `MobileApiIntegrationTest::test_meters_readings_sync_uuid_invoices_and_payments_flow` because it still calls manual `POST /api/invoices/generate-meter` and expects 201. The endpoint is intentionally disabled (403); revise the integration test to assert manual issuance is rejected and verify invoice creation through the approved reading-approval automatic path instead.
+
+The failures above are targeted acceptance regressions, not evidence that financial data was mutated. Flutter collection jobs passed in the affected workflows. The unrelated UI acceptance, icon audit, subscription-removal and legacy UI audit jobs also passed.
+
+The four permanent delivery gates remain open: (1) source-document-backed shortage/commitment and adjacent-period roll-forward on staging; (2) complete live entrypoint and exact runtime/review/close grant inventory including CLI, queue, scheduler and raw SQL; (3) targeted integrated accounting acceptance after the above test/CI corrections; (4) independently hosted verifier and durable journal with distinct identities/connections, trusted keys, two-person approval, immutable snapshots, rollback, replay rejection and consecutive-close continuity. Strict flags remain false until observed proof exists. No Namecheap staging workflow or production deployment was performed in this run. No migration, deletion, reset, empty-database prerequisite, or subscriber/reading data mutation was performed.
+
+Next action: correct the three affected CI workflow configurations and obsolete test expectations in a bounded main-based follow-up PR; rerun only ACC-06/07/08, single-meter, and any directly affected financial acceptance. Then proceed to staging evidence and G2–G6. Production and permanent close remain NOT APPROVED.
