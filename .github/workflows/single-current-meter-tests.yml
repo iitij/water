@@ -9,6 +9,8 @@ on:
       - "tests/**"
       - "database/migrations/**"
       - ".github/workflows/single-current-meter-tests.yml"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
