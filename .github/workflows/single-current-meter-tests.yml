@@ -64,6 +64,8 @@ jobs:
           php -l database/migrations/2026_11_16_000001_final_retired_billing_cleanup.php
           # Review every active PHP source, not just a manually maintained shortlist.
           find app database/migrations tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Reading create route regression
+        run: php artisan test tests/Feature/SingleMeterFilamentIntegrationTest.php --filter=test_reading_resource_registers_create_route_used_by_meter_action
       - name: Single meter and subscriber metadata tests
         run: php artisan test --filter='SingleCurrentMeterTest|SubscriberListMetadataTest|FouadModulesApiTest|MobileApiIntegrationTest|FinancialReportsTest|WebMobileParityTest|PaymentVoidApprovalTest'
       - name: Full Laravel regression suite

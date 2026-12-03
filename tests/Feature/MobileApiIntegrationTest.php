@@ -102,9 +102,11 @@ class MobileApiIntegrationTest extends TestCase
             ->getJson("/api/meters/{$meterId}/period")
             ->assertOk();
 
-        // Store reading with sync_uuid and verify idempotency
+        // Store reading with sync_uuid and verify idempotency. Invoice issuance
+        // now follows the reading setting; the legacy manual endpoint is forbidden.
+        \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
         $readingUuid = (string) Str::uuid();
-        $this->actingAs($this->admin, 'sanctum')
+        $readingResp = $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/readings', [
                 'meter_id' => $meterId,
                 'reading_date' => now()->toDateString(),
@@ -115,7 +117,8 @@ class MobileApiIntegrationTest extends TestCase
             ])
             ->assertCreated()
             ->assertJsonPath('duplicate', false)
-            ->assertJsonPath('reading.consumption_units', '15.00');
+            ->assertJsonPath('reading.consumption_units', '15.00')
+            ->assertJsonPath('invoice_issued', true);
 
         // Duplicate sync_uuid returns 200 with duplicate=true
         $this->actingAs($this->admin, 'sanctum')
@@ -128,16 +131,9 @@ class MobileApiIntegrationTest extends TestCase
             ->assertOk()
             ->assertJsonPath('duplicate', true);
 
-        // Generate meter invoice
-        $invoiceResp = $this->actingAs($this->admin, 'sanctum')
-            ->postJson('/api/invoices/generate-meter', [
-                'subscriber_id' => $subscriber->id,
-                'meter_id' => $meterId,
-            ])
-            ->assertCreated();
-
-        $invoiceId = $invoiceResp->json('invoice.id');
-        $this->assertEquals(4500.0, (float) $invoiceResp->json('invoice.total_amount'));
+        $invoiceId = $readingResp->json('invoice_data.id');
+        $this->assertNotNull($invoiceId);
+        $this->assertEquals(4500.0, (float) $readingResp->json('invoice_data.total_amount'));
 
         // Pay invoice with sync_uuid
         $paymentUuid = (string) Str::uuid();
