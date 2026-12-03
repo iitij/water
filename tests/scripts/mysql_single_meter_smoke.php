@@ -6,7 +6,6 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Validation\ValidationException;
 
 /**
  * Run only against an isolated synthetic MySQL water_test database.
@@ -123,10 +122,13 @@ function legacyScenario(bool $financial): void
     assertForeignKey();
 
     $subscriber = subscriber('QA historical single meter');
-    $historical = meter($subscriber, 'qa-legacy-removed', ['removed_at' => '2026-11-01']);
-    $oldCurrent = meter($subscriber, 'qa-legacy-current-old');
-    $newCurrent = meter($subscriber, 'qa-legacy-current-new');
-    $softDeleted = meter($subscriber, 'qa-legacy-soft-deleted', ['deleted_at' => now()]);
+    // The migration must reject ambiguous duplicate current rows, not choose
+    // or delete one. The positive upgrade fixture therefore starts with one
+    // current row; the financial fixture separately carries one retired row.
+    $historical = $financial
+        ? meter($subscriber, 'qa-legacy-removed', ['removed_at' => '2026-11-01'])
+        : null;
+    $newCurrent = meter($subscriber, 'qa-legacy-current');
     // The clean scenario represents obsolete meters without pending consumption.
     // Owner decision: exclude the synthetic pending observation from this fixture.
     // Keep the separate financial-history fixture and its rollback coverage.
@@ -141,11 +143,10 @@ function legacyScenario(bool $financial): void
     // The actual older migration must remove only the obsolete current meter.
     migratePaths([$first]);
     requireCondition(Schema::hasColumn('meters', 'current_subscriber_id')
-        && ! DB::table('meters')->where('id', $oldCurrent)->exists()
         && DB::table('meters')->where('id', $newCurrent)->exists()
-        && DB::table('meters')->where('id', $historical)->exists()
-        && DB::table('meters')->where('id', $softDeleted)->exists(),
-        'Earlier migration did not preserve the expected historical/current rows.');
+        && DB::table('meters')->where('subscriber_id', $subscriber)->count() === ($financial ? 2 : 1)
+        && ($historical === null || DB::table('meters')->where('id', $historical)->exists()),
+        'Earlier migration did not preserve the expected current and explicitly supplied historical rows.');
     assertForeignKey();
     expectDuplicateMeter($subscriber, 'qa-legacy-duplicate-current');
 
@@ -170,8 +171,9 @@ function legacyScenario(bool $financial): void
         try {
             // Call the unchanged migration directly to inspect its domain exception.
             (require $strict)->up();
-        } catch (ValidationException $exception) {
-            $rejected = array_key_exists('meter_id', $exception->errors());
+        } catch (RuntimeException $exception) {
+            $rejected = $exception->getMessage()
+                === 'single_meter_physical_uniqueness_blocked:historical_rows_present; no data was changed.';
             if (! $rejected) {
                 throw $exception;
             }
@@ -179,22 +181,24 @@ function legacyScenario(bool $financial): void
         requireCondition($rejected, 'Strict migration did not reject a financially protected meter.');
         requireCondition($before == $snapshot(), 'Financial rejection changed fixture records.');
         requireCondition(Schema::hasColumn('meters', 'current_subscriber_id')
+            && DB::table('meters')->where('id', $historical)->exists()
+            && DB::table('meters')->where('id', $newCurrent)->exists()
             && ! DB::table('migrations')->where('migration', basename($strict, '.php'))->exists(),
-            'Rejected strict migration changed the schema or migration history.');
+            'Rejected strict migration changed the schema, historical/current rows or migration history.');
         assertForeignKey();
         expectDuplicateMeter($subscriber, 'qa-legacy-after-rejection');
         echo "PASS: historical financial protection and rollback\n";
         return;
     }
 
-    requireCondition(! DB::table('readings')->whereIn('meter_id', [$oldCurrent, $historical, $softDeleted])->exists(),
-        'Clean fixture must not contain pending observations for obsolete meters.');
+    requireCondition($historical === null
+        && ! DB::table('readings')->where('meter_id', $newCurrent)->exists(),
+        'Clean fixture must contain exactly one current meter and no retired-meter observations.');
     migratePaths([$strict]);
     requireCondition(DB::table('meters')->where('subscriber_id', $subscriber)->count() === 1
         && DB::table('meters')->where('id', $newCurrent)->exists()
-        && ! DB::table('meters')->whereIn('id', [$oldCurrent, $historical, $softDeleted])->exists()
-        && ! DB::table('readings')->whereIn('meter_id', [$oldCurrent, $historical, $softDeleted])->exists(),
-        'Strict migration did not remove obsolete clean meter records.');
+        && ! DB::table('readings')->where('meter_id', $newCurrent)->exists(),
+        'Strict migration did not preserve the sole clean current meter.');
     assertStrictSchema();
     expectDuplicateMeter($subscriber, 'qa-legacy-final-duplicate');
     echo "PASS: historical operational cleanup and final constraints\n";

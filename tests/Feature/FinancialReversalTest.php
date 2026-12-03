@@ -408,82 +408,47 @@ class FinancialReversalTest extends TestCase
     }
 
 
-    public function test_historical_invoice_correction_preserves_archived_readings_and_allocates_original_receipt(): void
+    public function test_historical_invoice_correction_is_forbidden_without_mutating_financial_history(): void
     {
         [$subscriber, $old, $reading, $invoice] = $this->fixture();
         $payment = app(PaymentService::class)->collectPayment($subscriber, 2000.25, $invoice->id);
-        $new = app(\App\Services\SingleMeterService::class)->replace($old, [
+        app(\App\Services\SingleMeterService::class)->replace($old, [
             'unique_code' => 'HIST-CORRECTION-NEW', 'initial_reading' => 100,
-        ], '2026-02-02', 'Synthetic meter replacement after billing')['current_meter'];
+        ], '2026-02-02', 'Synthetic meter replacement after billing');
+
         $admin = User::factory()->create(['role' => 'admin']);
         $admin->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
         $collector = User::factory()->create(['role' => 'collector']);
         $payload = [
             'corrected_units' => '7.50', 'historical_unit_price' => '600.00',
-            'reason' => 'Synthetic historical consumption correction',
-            'evidence' => 'Synthetic verified archived meter evidence',
+            'reason' => 'Synthetic historical correction',
+            'evidence' => 'Synthetic archived reading evidence',
         ];
         $url = '/api/invoices/'.$invoice->id.'/correct-historical';
+        $tables = ['invoices', 'transactions', 'readings', 'payments', 'invoice_tariff_lines',
+            'payment_allocation_revisions', 'payment_allocations', 'historical_invoice_corrections',
+            'audit_events', 'subscribers', 'meters'];
+        $state = static fn () => collect($tables)->mapWithKeys(
+            fn ($table) => [$table => \Illuminate\Support\Facades\DB::table($table)->orderBy('id')->get()->toArray()]
+        )->all();
+        $before = $state();
+
         $this->actingAs($collector, 'sanctum')->postJson($url, $payload)->assertForbidden();
-        $this->actingAs($admin, 'sanctum');
-        $this->postJson($url, array_replace($payload, ['historical_unit_price' => '800.00']))
-            ->assertUnprocessable()->assertJsonValidationErrors('historical_unit_price');
+        $this->actingAs($admin, 'sanctum')->postJson($url, $payload)->assertForbidden();
+        $this->postJson($url, array_replace($payload, ['historical_unit_price' => '800.00']))->assertForbidden();
+
+        $this->assertEquals($before, $state());
         $this->assertDatabaseCount('historical_invoice_corrections', 0);
         $this->assertDatabaseCount('invoices', 1);
-        $this->assertDatabaseCount('transactions', 2);
-        $this->assertSame(3999.75, $subscriber->getAccountDebt());
         $this->assertSame('partially_paid', $invoice->fresh()->status);
-        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $invoice->id,
-            'reading_id' => $reading->id, 'units' => 10, 'unit_price' => 600, 'amount' => 6000]);
-
-        $response = $this->postJson($url, $payload)->assertOk();
-        $id = $response->json('correction.id');
-        $replacementId = $response->json('correction.replacement_invoice_id');
-        $this->postJson($url, $payload)->assertOk()->assertJsonPath('correction.id', $id);
-        $this->postJson($url, array_replace($payload, ['corrected_units' => '8.00']))->assertConflict();
-        $replacement = Invoice::findOrFail($replacementId);
-        $this->assertDatabaseCount('historical_invoice_corrections', 1);
-        $this->assertDatabaseCount('invoices', 2);
-        $this->assertDatabaseCount('transactions', 4);
-        $this->assertSame('cancelled', $invoice->fresh()->status);
-        $this->assertSame('6000.00', $invoice->fresh()->total_amount);
-        $this->assertSame('4500.00', $replacement->total_amount);
-        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $replacementId,
-            'reading_id' => $reading->id, 'units' => 7.50, 'unit_price' => 600, 'amount' => 4500]);
-        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $invoice->id,
-            'reading_id' => $reading->id, 'units' => 10, 'unit_price' => 600, 'amount' => 6000]);
-        $this->assertSame('2000.25', $replacement->amount_paid);
-        $this->assertSame(2499.75, $subscriber->getAccountDebt());
-        $this->assertSame($invoice->id, $payment->fresh()->invoice_id);
+        $this->assertSame('2000.25', $payment->fresh()->amount);
         $this->assertSame($invoice->id, $reading->fresh()->invoice_id);
         $this->assertTrue($reading->fresh()->is_invoiced);
-        $this->assertNull($reading->fresh()->meter_id);
-        $this->assertSame($old->id, $replacement->retired_meter_id);
-        $this->assertSame($invoice->billing_period_start->toDateString(), $replacement->billing_period_start->toDateString());
-        $this->assertSame(1, Meter::withTrashed()->where('subscriber_id', $subscriber->id)->count());
-        $this->assertSame(100.0, $new->getLastReadingValue());
-        $this->assertDatabaseHas('transactions', ['reference_type' => Invoice::class,
-            'reference_id' => $invoice->id, 'type' => 'invoice_reversal', 'amount' => 6000]);
-        $this->assertDatabaseHas('audit_events', ['event' => 'invoice.historical_corrected', 'entity_id' => (string) $id]);
-
-        // The replacement must not fall through the normal cancellation path.
-        $this->postJson('/api/invoices/'.$replacementId.'/cancel', ['reason' => 'Synthetic unsupported second correction'])->assertUnprocessable();
-        $this->createMeasuredReading([
-            'meter_id' => $new->id, 'reading_date' => '2026-03-01',
-            'period_start' => '2026-02-02', 'period_end' => '2026-03-01',
-            'previous_reading' => 100, 'current_reading' => 102,
-        ]);
-        $next = app(InvoiceService::class)->generateInvoice($subscriber, $new);
-        $this->assertSame('1200.00', $next->total_amount);
-        $this->assertSame(3699.75, $subscriber->getAccountDebt());
-        $this->assertSame($invoice->id, $reading->fresh()->invoice_id);
+        $this->assertSame(3999.75, $subscriber->getAccountDebt());
     }
 
-
-    public function test_legacy_correction_requires_original_snapshot_even_if_current_catalog_matches(): void
+    public function test_legacy_historical_correction_is_forbidden_even_without_original_snapshot(): void
     {
-        // Construct a pre-snapshot synthetic invoice at creation time, without
-        // deleting or changing any protected historical pricing/ledger rows.
         $subscriber = Subscriber::create(['name' => 'Synthetic pre-snapshot account',
             'square_id' => Square::create(['name' => 'Pre-snapshot test'])->id, 'status' => 'active']);
         $old = Meter::create(['subscriber_id' => $subscriber->id, 'unique_code' => 'LEGACY-PROOF']);
@@ -497,23 +462,24 @@ class FinancialReversalTest extends TestCase
         app(\App\Services\TransactionService::class)->recordTransaction($subscriber, 'invoice', '-6000.00', reference: $invoice, meter: $old);
         app(\App\Services\SingleMeterService::class)->replace($old, ['unique_code' => 'LEGACY-PROOF-NEW'],
             '2026-02-02', 'Synthetic historical meter replacement');
+
         $admin = User::factory()->create(['role' => 'admin']);
         $admin->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
         $this->actingAs($admin, 'sanctum');
         $payload = ['corrected_units' => '8.00', 'historical_unit_price' => '600.00',
             'reason' => 'Synthetic historical correction reason', 'evidence' => 'Synthetic archived reading evidence'];
         $url = '/api/invoices/'.$invoice->id.'/correct-historical';
-        $state = static fn () => collect(['invoices', 'transactions', 'readings', 'payments', 'invoice_tariff_lines',
-            'payment_allocation_revisions', 'payment_allocations', 'historical_invoice_corrections', 'audit_events',
-            'subscribers', 'meters'])->mapWithKeys(fn ($table) => [$table => \Illuminate\Support\Facades\DB::table($table)->orderBy('id')->get()->toArray()])->all();
+        $tables = ['invoices', 'transactions', 'readings', 'payments', 'invoice_tariff_lines',
+            'payment_allocation_revisions', 'payment_allocations', 'historical_invoice_corrections',
+            'audit_events', 'subscribers', 'meters', 'tariffs'];
+        $state = static fn () => collect($tables)->mapWithKeys(
+            fn ($table) => [$table => \Illuminate\Support\Facades\DB::table($table)->orderBy('id')->get()->toArray()]
+        )->all();
         $before = $state();
-        $this->postJson($url, $payload)->assertUnprocessable()->assertJsonValidationErrors('invoice');
-        $this->assertEquals($before, $state());
-        $tariff = \App\Models\Tariff::sole();
-        $tariff->update(['unit_price' => '800.00']);
-        $before = $state();
-        $this->postJson($url, array_replace($payload, ['historical_unit_price' => '800.00']))
-            ->assertUnprocessable()->assertJsonValidationErrors('invoice');
+
+        $this->postJson($url, $payload)->assertForbidden();
+        $this->postJson($url, array_replace($payload, ['historical_unit_price' => '800.00']))->assertForbidden();
+
         $this->assertEquals($before, $state());
         $this->assertDatabaseCount('transactions', 1);
         $this->assertDatabaseCount('historical_invoice_corrections', 0);
@@ -522,8 +488,7 @@ class FinancialReversalTest extends TestCase
         $this->assertSame($invoice->id, $reading->fresh()->invoice_id);
     }
 
-
-    public function test_aggregate_correction_cannot_allocate_units_across_multiple_readings(): void
+    public function test_aggregate_historical_correction_is_forbidden_without_mutating_any_period(): void
     {
         $subscriber = Subscriber::create(['name' => 'Synthetic multi-period correction',
             'square_id' => Square::create(['name' => 'Multi-period test'])->id, 'status' => 'active']);
@@ -540,54 +505,31 @@ class FinancialReversalTest extends TestCase
         app(\App\Services\SingleMeterService::class)->replace($meter, [
             'unique_code' => 'MULTI-CORRECT-NEW',
         ], '2026-03-02', 'Synthetic historical meter replacement');
+
         $admin = User::factory()->create(['role' => 'admin']);
         $admin->assignRole(\Spatie\Permission\Models\Role::findOrCreate('super_admin', 'web'));
-        $this->actingAs($admin, 'sanctum')->postJson('/api/invoices/'.$invoice->id.'/correct-historical', [
-            'corrected_units' => '12.00', 'historical_unit_price' => '600.00',
-            'reason' => 'Synthetic historical correction reason', 'evidence' => 'Synthetic archived reading evidence',
-        ])->assertUnprocessable()->assertJsonValidationErrors('corrected_units');
-        $this->assertDatabaseCount('historical_invoice_corrections', 0);
-        $this->assertDatabaseCount('transactions', 1);
-        $this->assertDatabaseCount('invoice_tariff_lines', 2);
-        $this->assertSame(10000.0, $subscriber->getAccountDebt());
-
+        $this->actingAs($admin, 'sanctum');
         [$first, $second] = $invoice->readings()->orderBy('id')->get()->all();
-        $url = '/api/invoices/'.$invoice->id.'/correct-historical';
         $payload = ['readings' => [
             ['reading_id' => $first->id, 'corrected_units' => '8.00'],
             ['reading_id' => $second->id, 'corrected_units' => '4.50'],
         ], 'reason' => 'Synthetic historical correction reason', 'evidence' => 'Synthetic archived reading evidence'];
-        $this->postJson($url, array_replace($payload, ['readings' => [$payload['readings'][0]]]))
-            ->assertUnprocessable()->assertJsonValidationErrors('readings');
-        $this->postJson($url, array_replace($payload, ['readings' => [$payload['readings'][0], $payload['readings'][0]]]))
-            ->assertUnprocessable();
-        $this->postJson($url, array_replace($payload, ['readings' => [
-            $payload['readings'][0], ['reading_id' => 999999, 'corrected_units' => 4],
-        ]]))->assertUnprocessable()->assertJsonValidationErrors('readings');
-        $this->postJson($url, $payload + ['historical_unit_price' => 600])->assertUnprocessable();
+        $tables = ['invoices', 'transactions', 'readings', 'payments', 'invoice_tariff_lines',
+            'payment_allocation_revisions', 'payment_allocations', 'historical_invoice_corrections',
+            'audit_events', 'subscribers', 'meters', 'tariffs'];
+        $state = static fn () => collect($tables)->mapWithKeys(
+            fn ($table) => [$table => \Illuminate\Support\Facades\DB::table($table)->orderBy('id')->get()->toArray()]
+        )->all();
+        $before = $state();
+
+        $this->postJson('/api/invoices/'.$invoice->id.'/correct-historical', $payload)->assertForbidden();
+        $this->assertEquals($before, $state());
         $this->assertDatabaseCount('transactions', 1);
         $this->assertDatabaseCount('historical_invoice_corrections', 0);
-
-        $response = $this->postJson($url, $payload)->assertOk()
-            ->assertJsonPath('correction.historical_unit_price', null)
-            ->assertJsonPath('correction.corrected_units', '12.50')
-            ->assertJsonPath('correction.corrected_amount', '8400.00');
-        $replacementId = $response->json('correction.replacement_invoice_id');
-        $correctionId = $response->json('correction.id');
-        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $replacementId,
-            'reading_id' => $first->id, 'units' => 8, 'unit_price' => 600, 'amount' => 4800]);
-        $this->assertDatabaseHas('invoice_tariff_lines', ['invoice_id' => $replacementId,
-            'reading_id' => $second->id, 'units' => 4.5, 'unit_price' => 800, 'amount' => 3600]);
-        $this->assertDatabaseCount('invoice_tariff_lines', 4);
-        $this->assertDatabaseCount('transactions', 3);
-        $this->assertSame(8400.0, $subscriber->getAccountDebt());
+        $this->assertDatabaseCount('invoice_tariff_lines', 2);
+        $this->assertSame(10000.0, $subscriber->getAccountDebt());
         $this->assertSame($invoice->id, $first->fresh()->invoice_id);
         $this->assertSame($invoice->id, $second->fresh()->invoice_id);
-        $this->postJson($url, array_replace($payload, ['readings' => array_reverse($payload['readings'])]))
-            ->assertOk()->assertJsonPath('correction.id', $correctionId);
-        $payload['readings'][0]['corrected_units'] = '8.01';
-        $this->postJson($url, $payload)->assertConflict();
-        $this->assertDatabaseCount('transactions', 3);
     }
 
     public function test_field_pack_contains_unified_balance_after_meter_billing_and_payment(): void

@@ -7,6 +7,7 @@ use App\Models\Meter;
 use App\Models\Payment;
 use App\Models\Reading;
 use App\Models\Square;
+use App\Models\Setting;
 use App\Models\Subscriber;
 use App\Models\Tariff;
 use App\Models\User;
@@ -102,9 +103,10 @@ class MobileApiIntegrationTest extends TestCase
             ->getJson("/api/meters/{$meterId}/period")
             ->assertOk();
 
-        // Store reading with sync_uuid and verify idempotency
+        // Invoice issuance is automatic on approved reading creation; manual issuance remains forbidden.
+        Setting::set('auto_issue_invoice_on_reading', '1');
         $readingUuid = (string) Str::uuid();
-        $this->actingAs($this->admin, 'sanctum')
+        $readingResp = $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/readings', [
                 'meter_id' => $meterId,
                 'reading_date' => now()->toDateString(),
@@ -115,7 +117,8 @@ class MobileApiIntegrationTest extends TestCase
             ])
             ->assertCreated()
             ->assertJsonPath('duplicate', false)
-            ->assertJsonPath('reading.consumption_units', '15.00');
+            ->assertJsonPath('reading.consumption_units', '15.00')
+            ->assertJsonPath('invoice_issued', true);
 
         // Duplicate sync_uuid returns 200 with duplicate=true
         $this->actingAs($this->admin, 'sanctum')
@@ -128,16 +131,19 @@ class MobileApiIntegrationTest extends TestCase
             ->assertOk()
             ->assertJsonPath('duplicate', true);
 
-        // Generate meter invoice
-        $invoiceResp = $this->actingAs($this->admin, 'sanctum')
+        // The invoice is created by the approved reading path, never by manual issuance.
+        $invoiceId = Reading::where('sync_uuid', $readingUuid)->value('invoice_id');
+        $this->assertNotNull($invoiceId);
+        $invoice = Invoice::findOrFail($invoiceId);
+        $this->assertEquals(4500.0, (float) $invoice->total_amount);
+
+        $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/invoices/generate-meter', [
                 'subscriber_id' => $subscriber->id,
                 'meter_id' => $meterId,
             ])
-            ->assertCreated();
-
-        $invoiceId = $invoiceResp->json('invoice.id');
-        $this->assertEquals(4500.0, (float) $invoiceResp->json('invoice.total_amount'));
+            ->assertForbidden();
+        $this->assertDatabaseCount('invoices', 1);
 
         // Pay invoice with sync_uuid
         $paymentUuid = (string) Str::uuid();

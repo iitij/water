@@ -9,11 +9,13 @@ on:
       - "tests/**"
       - "database/migrations/**"
       - ".github/workflows/single-current-meter-tests.yml"
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read

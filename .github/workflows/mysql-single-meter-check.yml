@@ -7,6 +7,9 @@ on:
       - "database/migrations/**"
       - "tests/scripts/mysql_single_meter_smoke.php"
       - ".github/workflows/mysql-single-meter-check.yml"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -63,6 +66,8 @@ jobs:
         run: |
           mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
           composer install --no-interaction --no-progress --prefer-dist
+      - name: Enable trigger creation on disposable MySQL service
+        run: php -r '$pdo = new PDO("mysql:host=127.0.0.1;port=3306;dbname=water_test", "root", "ci_root_only"); $pdo->exec("SET GLOBAL log_bin_trust_function_creators = 1");'
       - name: Build current schema in fresh scenario
         if: matrix.scenario == 'fresh'
         run: php artisan migrate --force --no-interaction

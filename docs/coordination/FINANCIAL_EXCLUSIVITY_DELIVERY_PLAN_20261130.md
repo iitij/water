@@ -884,3 +884,18 @@ Post-merge main push exposed acceptance-suite failures:
 - Single-meter workflow's MobileApiIntegrationTest still expects manual `/api/invoices/generate-meter` to create a 201 response; it now correctly returns 403. Rewrite the scenario around automatic invoice creation on reading approval and assert manual route denial.
 
 These are CI/test alignment and service initialization issues; no production or staging database was touched. Candidate five-workflow success does not clear these separate mainline suites. Staging and permanent close remain unapproved.
+
+
+## 2026-12-03 mainline follow-up checkpoint
+
+Main advanced to `a193b58b5f12cb200c88e55d1f3313a71280f359` through owner-merged PR #203, which updates Namecheap public asset refresh, the public entrypoint and service-worker cache version. The repository owner separately dispatched successful first-administrator initialization on Namecheap ([47020609031](https://github.com/iitij/water/actions/runs/47020609031)); this is not a full staging deployment or financial acceptance.
+
+Current-main comparison against accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c`: 1,179 ahead, zero behind, exact merge base. No excluded ancestry used.
+
+Post-#203 CI:
+- ACC-06/07/08 fail in MySQL before tests because the disposable MySQL service lacks `log_bin_trust_function_creators=1`; SQLite has three obsolete historical-correction expectations (422 vs required 403). Flutter collection jobs pass.
+- ACC-01–05 and reading-period acceptance were still running at observation.
+- This continuation created `fix/post-merge-accounting-acceptance` from the observed main head. It adds the MySQL trigger-creator setting through a root-only SQL command against the disposable CI service before migrations, changes the three stale tests to assert forbidden historical corrections and unchanged records, and adds pull-request triggers to the affected MySQL/accounting acceptance workflows. No application DB grant is expanded.
+- Candidate code/tests and workflow changes are not accepted until exact-head PR CI completes. Do not merge based on the ancestor green suite.
+
+Financial gates remain unchanged: source-backed shortage/commitment evidence on staging; exhaustive live writer/grant inventory; integrated SQLite/MySQL acceptance on the corrected head; independently hosted verifier and durable one-use journal with distinct identities, trusted keys, two-person approval and consecutive-close proof. Production, permanent close, and full staging remain NOT APPROVED. No migration, database write, deletion, reset, or data repair was performed.
