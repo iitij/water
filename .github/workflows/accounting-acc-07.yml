@@ -4,6 +4,9 @@ on:
     branches:
       - main
       - 'fix/accounting-acc-07'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 permissions:
   contents: read
