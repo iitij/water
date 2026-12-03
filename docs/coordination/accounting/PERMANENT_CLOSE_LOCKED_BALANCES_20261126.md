@@ -396,3 +396,20 @@ Re-read the delivery record and exact-head PR workflow results. PR #204 remains 
 No application code, database, staging, production, hosting configuration, or migration was changed in this checkpoint. The only work was read-only CI/job-log inspection and this coordination update. No empty-database prerequisite, deletion, reset, subscriber/reading repair or inferred historical/opening balance was introduced.
 
 Next implementation must remain on PR #204: (1) correct positive treasury/custody fixtures through gated writers and valid registered source identities; (2) split migration smoke into clean success and populated fail-closed cases with before/after row, schema and migration-ledger fingerprints; (3) prove retired invoice/fee and linked-evidence preservation; (4) instrument MySQL parallel workers/lock waits; (5) rerun affected tests only, then the consolidated SQLite/MySQL package. Shortage/commitment source evidence on staging, exhaustive live entrypoint/effective-grant certification, independently owned verifier and durable challenge journal, actual two-person close, full Water staging and backup/restore, G2–G6 remain open. Strict flags remain false and production remains NOT APPROVED.
+
+
+## Scheduled verification checkpoint — 2026-12-03 16:32 Asia/Aden
+
+Read-only verification against the live PR and exact-head workflow records:
+
+- PR #204 is OPEN, unmerged, based on `main`. Its API-reported head is `231eb1c2a4ff6b03f1a0e9982de4ebe4c980343a`; base is `a193b58b5f12cb200c88e55d1f3313a71280f359`. The candidate remains the only active PR; no competing branch was created.
+- The PR body confirms the scope remains CI/test alignment only: disposable MySQL trigger initialization and tests for historical correction denial. No production/staging DB action is authorized.
+- Exact-head workflow listing for `231eb1c`: ACC-01 through ACC-08 and reading-period acceptance concluded failure; both single-meter workflows concluded failure; final accounting integration was skipped. Flutter collection jobs succeeded within the observed runs. Skipped integration is not a pass.
+- Job-level inspection: ACC-06 and ACC-08 both failed in the SQLite full Laravel regression and in `Real parallel MySQL financial writes`. The available job summary does not prove a specific deadlock; instrument worker progress, connection IDs, active statements and InnoDB lock waits before changing lock order or timeout.
+- MySQL single-meter: `fresh` migration job succeeded, while `legacy-clean` and `legacy-financial` failed at the explicit scenario-success assertion. Preserve fail-closed behavior and capture before/after row/schema/migration-ledger fingerprints in isolated fixtures; do not delete or repair subscriber/meter/reading records.
+- Final accounting integration jobs for this head were skipped. No integrated SQLite/MySQL acceptance can be claimed from this run.
+- Approved ancestry comparison remains exact: accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` is the merge base, candidate is 1,209 ahead / 0 behind; #175 fixed base is likewise retained. No excluded PR range or foundation branch was selected.
+
+No application code, database, staging, production, hosting configuration, migration, backup, reset, deletion, or data repair was performed in this checkpoint. This entry records evidence only. The four release gates remain open; strict writer/close flags remain false and production remains NOT APPROVED.
+
+Next implementation remains: repair positive treasury/custody fixtures using authorized gated writers and valid registered source identities; separate clean-success from populated fail-closed migration fixtures; prove retired invoice/fee evidence preservation; instrument MySQL concurrency; then run only affected tests followed by consolidated SQLite/MySQL acceptance. Actual dated shortage/commitment evidence, exhaustive live entrypoint/effective grants, independently owned verifier and durable challenge journal, actual two-person close, full staging/backup/restore and G2–G6 remain outstanding.
