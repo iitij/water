@@ -73,6 +73,8 @@ jobs:
           coverage: none
       - run: mkdir -p bootstrap/cache storage/framework/views storage/framework/cache/data storage/framework/sessions storage/framework/testing storage/logs
       - run: composer install --no-interaction --no-progress --prefer-dist
+      - name: Enable trigger creation on disposable MySQL service
+        run: php -r '$pdo = new PDO("mysql:host=127.0.0.1;port=3306;dbname=water_test", "root", "ci_root_only"); $pdo->exec("SET GLOBAL log_bin_trust_function_creators = 1");'
       - run: php artisan migrate:fresh --force --no-interaction
       - name: MySQL live collection regression
         run: php artisan test --filter='HistoricalTariffTest|PaymentAllocationHistoryTest|FinancialReversalTest|CashSessionApiTest|PaymentVoidApprovalTest|PostedFinancialDocumentTest|UnifiedSubscriberAccountTest|LiveCollectionAmountTest|ReadingPeriodInvoiceConsistencyTest'
