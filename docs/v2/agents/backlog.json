@@ -1767,6 +1767,17 @@
  "owner_acceptance": "not_tested",
  "issue_url": "https://github.com/5krm/water/issues/40",
  "evidence": "مراجعة مستقلة كشفت بقايا محلية ومشكلات دفعات وتزامن/DDL واختبار صور فعلي؛ انظر #40 والتقرير. لا تؤشَّر كمكتملة قبل نجاح جميع اختبارات القبول."
+},
+{
+ "id": "LIVE-READING-CREATE-ROUTE-20261203-01",
+ "sprint": "production-repair",
+ "agent": "A6+A10+A1",
+ "task": "إعادة تسجيل صفحة إنشاء القراءة في مورد القراءات حتى يعمل رابط تسجيل قراءة من عداد المشترك",
+ "files": "app/Filament/Resources/ReadingResource.php; tests/Feature/SingleMeterFilamentIntegrationTest.php; docs/v2/agents/backlog.json",
+ "status": "partial",
+ "verification_status": "focused_phpunit_pending_ci_and_live_acceptance",
+ "owner_acceptance": "not_tested",
+ "evidence": "سجل Laravel الإنتاجي في 2026-12-03 أظهر أن filament.admin.resources.readings.create غير مسجل، وMetersRelationManager يولّد هذا الرابط. أضيف تسجيل المسار واختبار Feature؛ يتبقى تشغيل PHPUnit في CI ثم التحقق من الحفظ على بيئة الاستضافة بعد النشر المعتمد. لم تُكتب قراءة اختبارية أثناء التشخيص."
 }
 ]
 }

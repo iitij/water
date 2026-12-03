@@ -413,6 +413,7 @@ class ReadingResource extends Resource
     {
         return [
             'index' => Pages\ListReadings::route('/'),
+            'create' => Pages\CreateReading::route('/create'),
         ];
     }
 }

@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Filament\Resources\ReadingResource;
 use App\Filament\Resources\ReadingResource\Pages\CreateReading;
 use App\Models\Meter;
 use App\Models\Square;
@@ -9,6 +10,7 @@ use App\Models\Subscriber;
 use App\Models\User;
 use Filament\Facades\Filament;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Route;
 use Livewire\Livewire;
 use Spatie\Permission\Models\Permission;
 use Tests\TestCase;
@@ -16,6 +18,17 @@ use Tests\TestCase;
 class SingleMeterFilamentIntegrationTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_reading_resource_registers_create_route_used_by_meter_action(): void
+    {
+        Filament::setCurrentPanel(Filament::getPanel('admin'));
+
+        $this->assertTrue(Route::has('filament.admin.resources.readings.create'));
+
+        $url = ReadingResource::getUrl('create', ['meter_id' => 123]);
+        $this->assertStringContainsString('/admin/readings/create', $url);
+        $this->assertStringContainsString('meter_id=123', $url);
+    }
 
     public function test_filament_livewire_form_rejects_a_new_reading_on_a_retired_meter(): void
     {
