@@ -1773,11 +1773,11 @@
  "sprint": "production-repair",
  "agent": "A6+A10+A1",
  "task": "إعادة تسجيل صفحة إنشاء القراءة في مورد القراءات حتى يعمل رابط تسجيل قراءة من عداد المشترك",
- "files": ".github/workflows/single-current-meter-tests.yml; app/Filament/Resources/ReadingResource.php; tests/Feature/SingleMeterFilamentIntegrationTest.php; docs/v2/agents/backlog.json",
+ "files": ".github/workflows/single-current-meter-tests.yml; app/Filament/Resources/ReadingResource.php; tests/Feature/SingleMeterFilamentIntegrationTest.php; tests/Feature/MobileApiIntegrationTest.php; docs/v2/agents/backlog.json",
  "status": "partial",
- "verification_status": "focused_regression_passed_broad_acceptance_failed_live_acceptance_pending",
+ "verification_status": "focused_and_acceptance_passed_full_suite_failed_live_acceptance_pending",
  "owner_acceptance": "not_tested",
- "evidence": "سجل Laravel الإنتاجي في 2026-12-03 أظهر أن filament.admin.resources.readings.create غير مسجل، وMetersRelationManager يولّد هذا الرابط. أضيف تسجيل المسار واختبار Feature وتشغيله الموجه في CI. فحص PHP والاختبار الموجه نجحا في GitHub Actions #161؛ فشلت مجموعة القبول الأوسع في MobileApiIntegrationTest عند توقع 201 واستلام 403 من مسار إصدار فاتورة، فتخطى التشغيل المجموعة الكاملة. لم ينشر الإصلاح إلى الاستضافة ولم تنشأ قراءة اختبارية بعد؛ يلزم التحقق من الحفظ هناك بعد النشر المعتمد."
+ "evidence": "سجل Laravel الإنتاجي في 2026-12-03 أظهر أن filament.admin.resources.readings.create غير مسجل، وMetersRelationManager يولّد هذا الرابط. أضيف تسجيل المسار واختبار Feature؛ وحُدّث MobileApiIntegrationTest ليستخدم الإصدار التلقائي للفاتورة من القراءة بدلاً من مسار الإصدار اليدوي الممنوع. في GitHub Actions #164 نجحت فحوص PHP واختبار مسار القراءة ومجموعة قبول العداد، ثم فشلت المجموعة الكاملة: 116 اختباراً فاشلاً و99 ناجحاً و798 تحذيراً واختبار risky واحد، وتشمل الإخفاقات اختبارات مالية وخزانة وتنظيف ميزات قديمة خارج هذا الإصلاح. لم ينشر الإصلاح إلى الاستضافة ولم تنشأ قراءة اختبارية بعد؛ يلزم نجاح بوابات الإصدار والنشر المعتمد ثم التحقق من الحفظ هناك."
 }
 ]
 }
