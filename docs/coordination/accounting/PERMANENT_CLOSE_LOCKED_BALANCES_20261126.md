@@ -477,3 +477,27 @@ No application code or test was changed in this run. No staging/production actio
 4. Add bounded diagnostics to the MySQL concurrency harness before altering production locking behavior.
 5. Rerun only affected suites, then consolidated SQLite/MySQL acceptance on the resulting exact code head.
 6. Keep actual staging shortage/commitment evidence, exhaustive entrypoint/grant proof, independent verifier/journal/two-person close, full staging and backup/restore, G2–G6, permanent close and production approval open. Strict flags remain false.
+
+
+## Scheduled continuation — 2026-12-03 21:26 Asia/Aden
+
+Fresh GitHub verification of the live PR #204 continuation branch, permanent-close record, delivery plan and Actions attached to the last candidate code checkpoint.
+
+- The sole continuation branch is `fix/post-merge-accounting-acceptance`; PR #204 remains open and unmerged. Current documentation head is `23a9f5540bdff704a9a84146630c7ab18ffb9d38` (commit message: `docs(accounting): record scheduled exact-head acceptance findings`). It changes this coordination record only; it is not a code fix.
+- Exact ancestry comparisons: accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` → branch: 1,213 ahead / 0 behind, merge base exactly #201; fixed #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → branch: 1,253 ahead / 0 behind, merge base exactly #175; current main `a193b58b5f12cb200c88e55d1f3313a71280f359` → branch: 34 ahead / 0 behind, merge base exactly main. No excluded PR range (#176–#190 or #192–#194) or foundation branch was selected.
+- Actions attached to exact documentation head `23a9f55`: ACC-01–08 all concluded failure; Reading Period failed; Single Meter Acceptance and Single Meter MySQL failed; Final Accounting Integration was skipped. Run IDs: ACC-01 47150962893, ACC-02 47150962859, ACC-03 47150962918, ACC-04 47150962536, ACC-05 47150962629, ACC-06 47150962803, ACC-07 47150962707, ACC-08 47150962686, Reading Period 47150962762, Single Meter Acceptance 47150962568, Single Meter MySQL 47150962451, Final Integration 47150962573. No successful integrated acceptance is established.
+- The most recent detailed failure evidence remains the 19:26 checkpoint below: SQLite full regression is 113 failed / 99 passed / 27,217 assertions with 800 warnings and one risky test; positive treasury/custody fixtures still bypass the gated opening writer and a negative fixture uses nonexistent source `treasury_posting` id 99999. Preserve the gate and identity trigger; repair only positive fixtures using the authorized gated writer and real persisted source rows.
+- MySQL migration and bounded reconciliation checks passed in the referenced ACC-08 run, but the parallel financial-write step timed out at five minutes. This establishes a timeout only, not a deadlock. Do not change lock ordering or transaction semantics without worker progress, connection IDs, active SQL and InnoDB lock-wait evidence.
+- Fresh-schema single-meter migration passed, while populated legacy scenarios fail closed on duplicate current rows. Keep all subscriber/meter/reading data untouched; prove rejection with before/after row, schema and migration-ledger fingerprints. Retired invoice/fee migrations must preserve linked evidence.
+- The current record and delivery plan still require actual dated shortage/recovery/commitment documents and adjacent-period roll-forward on staging; complete live API, Filament, Flutter UI, CLI, queue, scheduler and raw-SQL entrypoint/effective-grant inventory; independent verifier and durable append-only challenge journal; trusted keys, distinct identities/connections and actual two-person close; integrated SQLite/MySQL acceptance; full application staging and encrypted backup/restore; and G2–G6.
+
+No application code or tests were changed in this run. The available GitHub connector exposed repository file/commit/Actions operations but no remote shell or PHPUnit execution environment, so it was not possible to safely implement or run the required test-fixture repairs in this run. No staging/production command, hosting change, migration, database write, backup, reset, deletion, subscriber/reading repair or historical/opening-balance inference was performed. No unrelated accepted suite was rerun.
+
+### Next execution boundary
+
+1. Repair positive treasury/custody fixtures through the gated writer and valid persisted source identity; preserve negative direct-DML and invalid-source rejection tests.
+2. Split the single-meter harness into clean success and populated fail-closed scenarios with explicit unchanged-state fingerprints.
+3. Prove retired invoice/fee and linked-evidence preservation.
+4. Instrument the MySQL concurrency harness with bounded per-worker progress, connection IDs, active SQL and InnoDB lock-wait diagnostics before changing locking behavior.
+5. Run only affected suites, then consolidated SQLite/MySQL accounting acceptance on the resulting exact code head.
+6. Keep all four release gates, staging evidence, independent close, full backup/restore, G2–G6 and production approval open. Strict close flags remain false; permanent close and production remain NOT APPROVED.
