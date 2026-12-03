@@ -501,3 +501,40 @@ No application code or tests were changed in this run. The available GitHub conn
 4. Instrument the MySQL concurrency harness with bounded per-worker progress, connection IDs, active SQL and InnoDB lock-wait diagnostics before changing locking behavior.
 5. Run only affected suites, then consolidated SQLite/MySQL accounting acceptance on the resulting exact code head.
 6. Keep all four release gates, staging evidence, independent close, full backup/restore, G2–G6 and production approval open. Strict close flags remain false; permanent close and production remain NOT APPROVED.
+
+
+## Automation continuation — 2026-12-03 22:33 Asia/Aden
+
+### Live candidate and authorized ancestry
+- Re-read PR #204 metadata. It remains open, non-draft, unmerged, base `main` at `a193b58b5f12cb200c88e55d1f3313a71280f359`; sole head branch `fix/post-merge-accounting-acceptance`, exact head `fe9aa9551fe399d72aded5852136411f989de42b`.
+- #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` → head: 1,214 ahead / 0 behind; merge base exactly #201.
+- Fixed #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → head: 1,254 ahead / 0 behind; merge base exactly #175.
+- Current main → head: 35 ahead / 0 behind; merge base exactly main. No excluded #176–#190, #192–#194 or foundation branch was used. No competing branch was created.
+
+### Exact-head Actions
+Runs fetched for head `fe9aa955`:
+- ACC-01 [47173913485], ACC-02 [47173913495], ACC-03 [47173913417], ACC-04 [47173913434], ACC-05 [47173913691], ACC-06 [47173913445], ACC-07 [47173913428], ACC-08 [47173913446]: all concluded failure.
+- Reading period [47173913408]: failure.
+- Single-meter acceptance [47173913410]: failure.
+- Single-meter MySQL [47173913559]: failure.
+- Final accounting integration [47173913435]: skipped.
+- Flutter collection job in ACC-01 and ACC-06 completed successfully; MySQL live collection/migration path in ACC-01 completed successfully. These are targeted green jobs, not full-suite acceptance.
+
+Detailed logs establish:
+1. SQLite full regression: 113 failed, 99 passed, 27,217 assertions, 800 warnings, one risky test. The recurring positive fixture failures are `gated_treasury_opening_writer_required` from `TreasuryRegisterService`; a negative registry fixture also attempts nonexistent `treasury_posting` source id 99999 and is correctly rejected by the identity constraint. Keep both protections; positive fixtures must use `GatedTreasuryOpeningFundingWriter` and actual persisted source records, while negative tests should assert the rejection explicitly.
+2. Single-meter MySQL fresh scenario passes. Both `legacy-clean` and `legacy-financial` stop at the first migration with `single_current_meter_migration_blocked:duplicate_current_rows; no data was changed.` The smoke fixture creates two current meters for one subscriber before invoking that migration. The migration correctly refuses ambiguous duplicate current rows and performs no cleanup. Repair the fixture contract: a positive historical-upgrade fixture must have exactly one current meter before applying the guard; a separate negative fixture must preserve the duplicate-current rows and assert unchanged row/schema/migration-ledger fingerprints after rejection. Never delete one of the duplicates to make the migration pass.
+3. MySQL parallel-write job reached `Real parallel MySQL financial writes` and failed. The service log repeatedly reports `InnoDB Redo log writer is waiting for a new redo log file` with redo capacity 100 MiB fully consumed. This is concrete storage/redo pressure evidence, not proof of a row-lock deadlock. Instrument worker progress, connection IDs, active SQL and InnoDB lock waits; assess disposable CI redo capacity/fixture workload separately before any production locking change.
+4. The MySQL migration job's fresh-schema case passes; legacy cases do not. Retired/strict migrations inspected in this run explicitly promise fail-closed behavior without deleting or rewriting meter/reading data.
+
+### Work performed and limits
+- Inspected the exact current smoke script, both one-meter migrations, `TreasuryRegisterService`, `GatedTreasuryOpeningFundingWriter` and `FinancialPostingRegistry`.
+- No application code/test was changed because the available GitHub connector exposes repository contents and Actions evidence but no remote shell/PHPUnit environment. Editing these accounting fixtures blind would risk weakening a money-safety assertion. This checkpoint is documentation only and has no CI result of its own.
+- No staging/production action, hosting change, migration, database write, backup, reset, deletion, subscriber/reading repair or historical/opening-balance inference was performed. No accepted unrelated suite was rerun.
+
+### Next execution boundary
+1. Correct the positive treasury/custody test setup to go through the gated writer with genuine source rows; retain direct-write and invalid-source negative tests.
+2. Split the single-meter legacy smoke into one-current-meter successful upgrade and duplicate-current fail-closed/no-change proof. Keep the no-data-deletion contract in both migrations.
+3. Add before/after schema, row and migration-history fingerprints to rejection tests; verify retired invoice/fee and linked evidence preservation.
+4. Add bounded MySQL concurrency diagnostics for worker progress, connection IDs, active SQL, redo-log pressure and InnoDB lock waits; do not infer deadlock or change application lock order from timeout alone.
+5. Run only affected suites, then integrated SQLite/MySQL acceptance on the resulting exact code head.
+6. Real dated shortage/commitment evidence and adjacent-period roll-forward on staging, exhaustive API/Filament/Flutter UI/CLI/queue/scheduler/raw-SQL writer and grant inventory, independent verifier plus durable one-use challenge journal, trusted keys, distinct identities/connections, two-person approval, full staging, encrypted backup/restore and G2–G6 remain unproven. Strict flags remain false; permanent close and production remain NOT APPROVED.
