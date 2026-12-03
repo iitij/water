@@ -862,3 +862,12 @@ Exact-head CI is green:
 These CI results validate the tested candidate scenarios only. They do not certify production writer exclusivity, actual staging shortage/commitment evidence, independently owned close-verifier/journal identities, or operational hosting readiness. The four final accounting release gates remain open as recorded in `accounting/PERMANENT_CLOSE_LOCKED_BALANCES_20261126.md`. Strict writer/close certification flags remain false. Do not merge or deploy.
 
 No production/staging operation or data mutation was performed. No subscriber/reading data was changed. Next work should be source-level coverage/grant inventory and a protected staging evidence plan; retain green CI and rerun only affected checks after relevant changes.
+
+
+## Exact-head checkpoint — 2026-12-03 04:33 Asia/Aden
+
+PR #202 remains draft/open/unmerged. Live head at verification: `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a`; accepted #201 → head 1,171 ahead / 0 behind, exact merge base #201; approved #175 → head 1,211 ahead / 0 behind, exact merge base #175; #175 → #201 remains 40 commits. Excluded PR ranges and the foundation branch are absent.
+
+All five exact-head workflows completed successfully: accounting integration [47010747062](https://github.com/iitij/water/actions/runs/47010747062) (SQLite + MySQL), full-schema worker isolation [47010747046](https://github.com/iitij/water/actions/runs/47010747046), review worker isolation [47010747040](https://github.com/iitij/water/actions/runs/47010747040), isolated MySQL backup/restore [47010747189](https://github.com/iitij/water/actions/runs/47010747189), and Flutter invoice write boundary [47010747024](https://github.com/iitij/water/actions/runs/47010747024). These establish candidate CI only.
+
+Remaining acceptance blockers: actual staging shortage/commitment source documents and adjacent-period carry; exhaustive live writer and effective grant proof across API/Filament/Flutter/CLI/queue/scheduler/import/raw SQL; separately owned staging verifier and durable challenge journal with distinct identities and trusted public keys; full Namecheap staging, protected migration-impact review, scheduled backup/retention and complete database plus attachment restore; G2–G6 and operational/security handover. Strict close flags remain false. No staging or production action/data mutation was performed. Do not merge or deploy.
