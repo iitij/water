@@ -10,6 +10,9 @@ on:
       - 'resources/views/pdf/invoice.blade.php'
       - 'tests/Feature/ReadingPeriodInvoiceConsistencyTest.php'
       - '.github/workflows/reading-period-acceptance.yml'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 permissions:
   contents: read
