@@ -567,3 +567,36 @@ No staging/production command, host configuration change, migration, database wr
 3. Add bounded MySQL concurrency instrumentation before considering any lock or capacity change.
 4. Run only affected suites, then consolidated SQLite/MySQL acceptance.
 5. Keep staging source evidence, exhaustive grants/entrypoints, independent close, backup/restore and G2–G6 as hard gates. Do not merge or deploy until every gate is independently evidenced.
+
+
+## Automation verification — 2026-12-04 00:30 Asia/Aden
+
+### Live PR and ancestry (re-read from GitHub)
+- PR #204 is open, unmerged, base `main`, head branch `fix/post-merge-accounting-acceptance`, exact GitHub head `7e6661051523bf61415fa4dadb52b7475733524c`. The previous checkpoint's reference to `c971108` is not the current PR head; do not report it as the active head.
+- Accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` → head: 1,218 ahead / 0 behind, merge base exactly #201. Fixed #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → head: 1,258 ahead / 0 behind, merge base exactly #175. Current main `a193b58b5f12cb200c88e55d1f3313a71280f359` → head: 39 ahead / 0 behind, merge base exactly main. No excluded PR range or foundation branch appears in the selected ancestry.
+
+### Exact-head Actions (head `7e666105`)
+- ACC-01 [47196188600], ACC-02 [47196188766], ACC-03 [47196188612], ACC-04 [47196188583], ACC-05 [47196188683], ACC-06 [47196188528], ACC-07 [47196188930], ACC-08 [47196188740]: all failed.
+- Reading period [47196188714]: failed.
+- Single-meter acceptance [47196188638]: failed.
+- Single-meter MySQL compatibility [47196188660]: success. The fresh and legacy-clean scenarios passed; legacy-financial also completed successfully. The prior test-only exception-contract correction is therefore validated by this exact-head workflow.
+- Final accounting integration [47196188550]: skipped, not passed.
+- ACC-02 and ACC-08 logs: focused collection regression passed; Flutter collection/analyze suites passed. SQLite full Laravel regression failed with 113 failed, 99 passed, 27,217 assertions, 800 warnings and one risky test. Treasury positive fixtures still call `TreasuryRegisterService` without `GatedTreasuryOpeningFundingWriter`, raising `gated_treasury_opening_writer_required`. A negative test inserts nonexistent `treasury_posting` source id 99999 and the financial registry correctly rejects it. Preserve both protections; fix only positive fixture setup through the gated writer and real persisted source rows.
+- ACC-08 MySQL migration and focused live-collection regression passed, but `Real parallel MySQL financial writes` failed. This run's captured service log does not establish a deadlock or provide sufficient worker/lock diagnostics. Instrument progress, connection IDs, active SQL and InnoDB waits before changing locking behavior.
+
+### Current release gates
+- Actual dated source documents, independent approvals, recoverability/loss decisions, accountable owners/due dates and adjacent-period carry for shortage/commitment evidence remain unproven on staging.
+- Exhaustive live writer and effective-grant inventory across API, Filament, Flutter UI, CLI, queue, scheduler and raw SQL remains unapproved.
+- Integrated SQLite/MySQL accounting acceptance is not green; final integration is skipped.
+- Independently hosted verifier, durable append-only one-use challenge journal, trusted external keys, distinct identities/connections, two-person approval and consecutive-close proof remain unproven.
+- Full staging acceptance, encrypted backup and complete restore of MySQL schema/data/routines/triggers plus reading attachments, and G2–G6 remain open.
+- Strict flags remain false: `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, `closure_authorized`.
+
+No application code was changed in this run. The available GitHub connector permits repository/Actions inspection and file updates, but no remote shell or PHPUnit execution environment was available. No staging or production command, migration, database write, backup, deletion, reset, subscriber/reading repair or historical/opening-balance inference was performed. No unrelated accepted suite was rerun. Permanent close and production remain NOT APPROVED.
+
+### Next bounded work
+1. Correct positive treasury/custody fixtures via the gated writer and genuine registered source records; keep negative direct-write and invalid-source rejection tests.
+2. Keep the now-green single-meter smoke contract; extend explicit unchanged-state fingerprints only if a focused gap is identified.
+3. Instrument MySQL parallel workers and InnoDB lock/redo diagnostics before any lock-order or transaction change.
+4. Rerun only affected tests, then exact-head integrated SQLite/MySQL acceptance.
+5. Do not merge or deploy until all four release gates and staging/backup/restore/G2–G6 are independently evidenced.
