@@ -349,3 +349,27 @@ The focused ACC/reading-period/MySQL single-meter runs at this head are not gree
 This full-regression run proves the PR's targeted fixes are insufficient for the broader suite. Keep PR #204 unmerged. Next: inventory all failing direct treasury test entrypoints, convert test fixtures to supported gated operations without weakening runtime fences, isolate the parallel-write timeout, then rerun the affected suites. Preserve the already-green candidate evidence and do not rerun unrelated accepted workflows.
 
 No production/staging action or database mutation occurred. All failures are in disposable CI. The four release gates remain unapproved; no shortage/commitment source evidence, exhaustive effective-grant certification, independent external close verifier/journal, or full staging restore/deployment acceptance has been demonstrated.
+
+
+## Scheduled verification checkpoint — 2026-12-03 14:26 Asia/Aden
+
+Revalidated PR #204 and exact-head Actions during this continuation.
+
+- PR #204 remains OPEN and unmerged, based on `main`; candidate head is `47daa9da7e434b4d9a563d486b303a0ca477d411`, base head `a193b58b5f12cb200c88e55d1f3313a71280f359`. The PR remains the sole active candidate; no competing branch was created.
+- The controlling approved ancestry remains #175 `9c7b5eca59559d12439ec164dc64f78df278344a`, followed by #191 and accepted #195–#201 only. The approved #175→#201 segment is 40 commits; #201 is the accepted ancestry anchor. No excluded range or foundation branch was selected.
+- Exact-head workflow listing confirms ACC-01–08 and reading-period acceptance failed, both single-meter workflows failed, and final accounting integration was skipped. Flutter collection passed. The skipped integration workflow is not a pass.
+- Job-log inspection confirms SQLite full regression failed with 113 failures / 99 passes / 27,217 assertions. Representative causes remain positive legacy treasury fixtures invoking ungated `TreasuryRegisterService` after `financial_scopes` exists, and a registry test inserting a posting event for nonexistent `treasury_posting` id 99999. The DB source-identity trigger correctly rejects the latter. Fix positive fixtures through the authorized gated writer and valid registered sources; preserve explicit negative direct-DML rejection tests. Do not weaken service guards or triggers.
+- MySQL 8.0.46 schema/migration jobs passed their fresh-schema path, but `FinancialConcurrencyTest.php` real parallel-write step exceeded its five-minute limit. The log proves timeout only, not a specific deadlock. Capture worker/connection progress and lock-wait diagnostics before changing lock semantics or timeout.
+- MySQL populated legacy meter scenarios failed closed at the explicit duplicate-current-row guard. The fixture contains ambiguous duplicate current rows; no data was changed. Keep this as a migration blocker requiring a non-mutating impact report and owner-reviewed reconciliation policy. Do not select/delete a meter or require an empty database.
+- Retired-billing compatibility migrations are preservation markers; acceptance must prove retained invoice/fee records, linked evidence and schema objects, not cleanup.
+
+No code, staging, production, hosting configuration, or database was changed in this checkpoint. No migration, deletion, reset, empty-database prerequisite, subscriber/reading repair, or historical/opening balance inference was performed.
+
+### Required next implementation
+
+1. Convert positive treasury/custody test setup to the authorized gated writer and valid source identity; retain negative direct-write tests.
+2. Correct the isolated MySQL smoke harness into distinct positive and fail-closed negative fixtures, and assert unchanged rows/schema/migration ledger on rejection.
+3. Verify retired invoice/fee evidence preservation across compatibility migrations.
+4. Instrument the MySQL concurrency test to identify the blocked worker/statement and lock wait before making any behavioral change.
+5. Rerun only the affected tests, then run the consolidated SQLite/MySQL acceptance package on the new exact head.
+6. Keep shortage/commitment staging evidence, exhaustive effective grants/entrypoints, independently owned verifier and durable challenge journal, two-person real close, and full staging/backup/restore/G2–G6 open. The strict flags remain false and production remains NOT APPROVED.
