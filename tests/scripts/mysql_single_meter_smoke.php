@@ -6,7 +6,6 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
-use Illuminate\Validation\ValidationException;
 
 /**
  * Run only against an isolated synthetic MySQL water_test database.
@@ -172,8 +171,9 @@ function legacyScenario(bool $financial): void
         try {
             // Call the unchanged migration directly to inspect its domain exception.
             (require $strict)->up();
-        } catch (ValidationException $exception) {
-            $rejected = array_key_exists('meter_id', $exception->errors());
+        } catch (RuntimeException $exception) {
+            $rejected = $exception->getMessage()
+                === 'single_meter_physical_uniqueness_blocked:historical_rows_present; no data was changed.';
             if (! $rejected) {
                 throw $exception;
             }
