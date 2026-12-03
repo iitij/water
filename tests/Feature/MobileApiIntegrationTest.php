@@ -104,7 +104,7 @@ class MobileApiIntegrationTest extends TestCase
 
         // Store reading with sync_uuid and verify idempotency. Invoice issuance
         // now follows the reading setting; the legacy manual endpoint is forbidden.
-        \\App\\Models\\Setting::set('auto_issue_invoice_on_reading', '1');
+        \App\Models\Setting::set('auto_issue_invoice_on_reading', '1');
         $readingUuid = (string) Str::uuid();
         $readingResp = $this->actingAs($this->admin, 'sanctum')
             ->postJson('/api/readings', [
