@@ -8,7 +8,7 @@
 - Accepted continuation: #191 and accepted #195–#201 only.
 - The accepted #175-to-#201 ancestry was verified as exactly 40 commits, ending at `e150d285512cbf94854a80b6ad466fee1bd6959c`.
 - Excluded: #176–#190, #192–#194, and the foundation branch.
-- Candidate: PR #202, `release/resume-175-final-accounting-integration`, based on `main`. Do not merge while any gate below remains unproven.
+- Integration change: PR #202 was merged into `main` as `bb32a7f52891b63faeb9b8e3c6a4e12987eb4a1b` from tested head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a`. This merge does not approve permanent close or production deployment; the gates below remain mandatory.
 
 ## Latest repository observation
 
