@@ -373,3 +373,26 @@ No code, staging, production, hosting configuration, or database was changed in 
 4. Instrument the MySQL concurrency test to identify the blocked worker/statement and lock wait before making any behavioral change.
 5. Rerun only the affected tests, then run the consolidated SQLite/MySQL acceptance package on the new exact head.
 6. Keep shortage/commitment staging evidence, exhaustive effective grants/entrypoints, independently owned verifier and durable challenge journal, two-person real close, and full staging/backup/restore/G2–G6 open. The strict flags remain false and production remains NOT APPROVED.
+
+
+## Scheduled verification checkpoint — 2026-12-03 15:25 Asia/Aden
+
+Re-read the delivery record and exact-head PR workflow results. PR #204 remains open and unmerged; no competing branch was created. The candidate's code remains unaccepted.
+
+### Exact-head CI evidence
+- Candidate documentation checkpoint: `398ebec22fe98bbcf74bd11738643966aac98fb2`; its recorded tested code head remains `47daa9da7e434b4d9a563d486b303a0ca477d411`. Do not treat a documentation-only checkpoint as a code fix.
+- ACC-01 [47096167051]: MySQL job passed its migration and live-collection regression; SQLite focused collection passed, but full Laravel regression failed. Flutter collection passed.
+- ACC-08 [47096167005]: Flutter suite passed; MySQL real parallel financial writes failed at its bounded five-minute step; SQLite full regression failed.
+- Single-meter MySQL [47096167065]: fresh-schema scenario passed, while both populated legacy scenarios failed closed before subsequent checks with `single_current_meter_migration_blocked:duplicate_current_rows`. No data was changed. The skipped follow-on steps are not passes.
+- Final accounting integration [47096167106] was skipped on both engines; skipped is not accepted.
+- Other ACC-02–07 and reading-period runs on this checkpoint also concluded failure. Exact job listings show the trigger-creator setting and migrations now succeed on MySQL; this removes the prior 1419 setup blocker but does not make the suite green.
+
+### Confirmed failure detail
+- SQLite full regression remains 113 failed / 99 passed / 27,217 assertions, with 800 warnings and one risky test. Logs identify positive treasury fixtures still calling `TreasuryRegisterService` without its gated writer after `financial_scopes` exists. `TreasuryRegistryVerificationTest` also attempts to register a `treasury_posting` source id 99999 that does not exist; the source-identity trigger correctly rejects it. Update only positive fixture setup to use the authorized writer and real registered source rows; preserve negative rejection assertions and the trigger.
+- MySQL concurrency job reaches `Real parallel MySQL financial writes` and fails there. The job summary proves a bounded-step failure, not a specific deadlock. Capture per-worker progress, connection IDs, current statements and InnoDB lock waits before changing production lock order or timeout.
+- Legacy meter smoke: fresh schema succeeds; populated synthetic legacy data is deliberately ambiguous (duplicate current rows), so migration aborts with no data changed. Keep a read-only impact report and fail-closed behavior. Do not delete, choose, repair or reset meters/readings.
+
+### Execution boundary and next work
+No application code, database, staging, production, hosting configuration, or migration was changed in this checkpoint. The only work was read-only CI/job-log inspection and this coordination update. No empty-database prerequisite, deletion, reset, subscriber/reading repair or inferred historical/opening balance was introduced.
+
+Next implementation must remain on PR #204: (1) correct positive treasury/custody fixtures through gated writers and valid registered source identities; (2) split migration smoke into clean success and populated fail-closed cases with before/after row, schema and migration-ledger fingerprints; (3) prove retired invoice/fee and linked-evidence preservation; (4) instrument MySQL parallel workers/lock waits; (5) rerun affected tests only, then the consolidated SQLite/MySQL package. Shortage/commitment source evidence on staging, exhaustive live entrypoint/effective-grant certification, independently owned verifier and durable challenge journal, actual two-person close, full Water staging and backup/restore, G2–G6 remain open. Strict flags remain false and production remains NOT APPROVED.
