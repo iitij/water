@@ -34,6 +34,7 @@ on:
           - pdf-library-audit
           - pdf-browser-diagnose
           - migrate-empty
+          - refresh-app
           - sync
 
 permissions:
@@ -91,14 +92,46 @@ jobs:
           curl -sS --connect-timeout 15 --max-time 30 -o /dev/null https://alweshah.online/
           echo 'DOMAIN_TLS: VERIFIED (certificate validation enabled)'
 
+      - name: Setup Node.js for refresh build
+        if: ${{ inputs.operation == 'refresh-app' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Build and upload Vite assets for refresh
+        if: ${{ inputs.operation == 'refresh-app' }}
+        shell: bash
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: 'true'
+          REFRESH_ARCHIVE: .water-refresh-${{ github.run_id }}-${{ github.run_attempt }}.tar.gz
+        run: |
+          set -euo pipefail
+          test -s package-lock.json
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          test -s public/build/manifest.json
+          tar -czf "$RUNNER_TEMP/water-build.tar.gz" -C public build
+          ssh -T -p 21098 \
+            -i "$RUNNER_TEMP/namecheap_ssh/id_ed25519" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/namecheap_ssh/known_hosts" \
+            -o ConnectTimeout=20 \
+            alweufti@66.29.146.205 \
+            "umask 077; rm -f \"\$HOME/$REFRESH_ARCHIVE\"; cat > \"\$HOME/$REFRESH_ARCHIVE\"" \
+            < "$RUNNER_TEMP/water-build.tar.gz"
+
       - name: Perform requested operation (never as root)
         shell: bash
         env:
           OPERATION: ${{ inputs.operation }}
+          REFRESH_ARCHIVE: ${{ inputs.operation == 'refresh-app' && format('.water-refresh-{0}-{1}.tar.gz', github.run_id, github.run_attempt) || '' }}
         run: |
           set -euo pipefail
           case "$OPERATION" in
-            audit|diagnose|selector-status|php-readiness|composer-setup|composer-install|laravel-preflight|prepare-storage|init-env|database-audit|database-schema-audit|database-engine-audit|recover-empty-schema|prepare-frontend|web-publish-audit|sync-web-preflight|publish-web-initial|diagnose-public-web|verify-public-web|pdf-runtime-audit|pdf-browser-trial|pdf-browser-retest|pdf-library-audit|pdf-browser-diagnose|migrate-empty|sync) ;;
+            audit|diagnose|selector-status|php-readiness|composer-setup|composer-install|laravel-preflight|prepare-storage|init-env|database-audit|database-schema-audit|database-engine-audit|recover-empty-schema|prepare-frontend|web-publish-audit|sync-web-preflight|publish-web-initial|diagnose-public-web|verify-public-web|pdf-runtime-audit|pdf-browser-trial|pdf-browser-retest|pdf-library-audit|pdf-browser-diagnose|migrate-empty|refresh-app|sync) ;;
             *) echo "::error::Unsupported operation"; exit 1 ;;
           esac
           ssh -T -p 21098 \
@@ -108,10 +141,11 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$RUNNER_TEMP/namecheap_ssh/known_hosts" \
             -o ConnectTimeout=20 \
-            alweufti@66.29.146.205 "bash -se -- $OPERATION" <<'REMOTE_SCRIPT'
+            alweufti@66.29.146.205 "bash -se -- $OPERATION $REFRESH_ARCHIVE" <<'REMOTE_SCRIPT'
           set -euo pipefail
 
           operation="${1:?missing operation}"
+          refresh_archive="${2:-}"
           project="$HOME/repositories/water"
           if [[ "$(id -un)" != "alweufti" ]]; then
             echo 'Refusing to run under unexpected account.'
@@ -1473,6 +1507,171 @@ jobs:
               '
               echo 'Database schema initialization completed. No seeders, SQL imports, existing data removal, or web deployment performed.'
               ;;
+            refresh-app)
+              echo '=== REFRESH APPLICATION RELEASE, ASSETS, PUBLIC WEB, AND SCHEMA ==='
+              php84='/opt/alt/php84/usr/bin/php'
+              composer_bin="$HOME/.local/bin/composer"
+              docroot="$HOME/public_html"
+              test -f "$composer_bin" || { echo 'Missing user Composer binary; run composer-setup first.'; exit 1; }
+              test -s .env || { echo 'Missing private Laravel env.'; exit 1; }
+              test -d "$docroot" && test ! -L "$docroot" || { echo 'Missing public_html docroot.'; exit 1; }
+              if [[ -n "$(git status --porcelain)" ]]; then
+                echo 'Working tree has uncommitted changes; aborting release refresh.'
+                exit 1
+              fi
+              [[ "$refresh_archive" =~ ^\.water-refresh-[0-9]+-[0-9]+\.tar\.gz$ ]] || { echo 'Invalid staged Vite archive.'; exit 1; }
+              test -s "$HOME/$refresh_archive" || { echo 'Missing staged Vite archive.'; exit 1; }
+              stage="$(mktemp -d "$HOME/.water-refresh-stage.XXXXXXXX")"
+              chmod 700 "$stage"
+              trap 'rm -rf -- "$HOME/$refresh_archive" "$stage"' EXIT
+
+              echo '=== VERIFY MYSQL CONFIG BEFORE PULL ==='
+              "$php84" -r '
+                $lines = file(".env", FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+                $env = [];
+                foreach ($lines ?: [] as $line) {
+                  if (str_starts_with(trim($line), "#") || !str_contains($line, "=")) continue;
+                  [$k, $v] = explode("=", $line, 2);
+                  $env[trim($k)] = trim($v, " \t\r\n\"'\''");
+                }
+                foreach (["DB_CONNECTION","DB_HOST","DB_PORT","DB_DATABASE","DB_USERNAME","DB_PASSWORD","APP_KEY"] as $key) {
+                  if (!isset($env[$key]) || $env[$key] === "") throw new RuntimeException("missing-setting:$key");
+                }
+                if ($env["DB_CONNECTION"] !== "mysql" ||
+                    $env["DB_DATABASE"] !== "alweufti_water" ||
+                    $env["DB_USERNAME"] !== "alweufti_water" ||
+                    ($env["APP_ENV"] ?? "") !== "production" ||
+                    ($env["APP_DEBUG"] ?? "") !== "false") {
+                  throw new RuntimeException("unexpected-settings");
+                }
+              '
+
+              echo '=== FAST-FORWARD CODE FROM ORIGIN/MAIN ==='
+              git fetch --no-tags origin main
+              if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+                echo 'Refusing non-fast-forward update.'
+                exit 1
+              fi
+              git merge --ff-only FETCH_HEAD
+              echo "DEPLOY_COMMIT: $(git rev-parse HEAD)"
+
+              echo '=== INSTALL LOCKED PRODUCTION DEPENDENCIES ==='
+              rm -f bootstrap/cache/*.php
+              export COMPOSER_NO_INTERACTION=1
+              export COMPOSER_HOME="$HOME/.cache/water-composer-home"
+              export COMPOSER_CACHE_DIR="$HOME/.cache/water-composer-cache"
+              mkdir -p "$COMPOSER_HOME" "$COMPOSER_CACHE_DIR"
+              "$php84" "$composer_bin" validate --no-check-publish
+              "$php84" "$composer_bin" install \
+                --no-dev --no-scripts --no-plugins --no-progress \
+                --prefer-dist --optimize-autoloader --no-interaction
+              "$php84" "$composer_bin" check-platform-reqs --no-dev
+              test -s vendor/autoload.php
+              "$php84" artisan package:discover --ansi --no-interaction
+
+              echo '=== EXTRACT AND VALIDATE VITE ASSETS ==='
+              mkdir -p "$stage/vite"
+              tar -xzf "$HOME/$refresh_archive" -C "$stage/vite"
+              test -d "$stage/vite/build" && test -s "$stage/vite/build/manifest.json"
+              "$php84" -r '
+                $root = realpath($argv[1]);
+                if ($root === false) exit(1);
+                $manifest = json_decode(file_get_contents($root . "/manifest.json"), true, 512, JSON_THROW_ON_ERROR);
+                foreach (["resources/css/app.css","resources/js/app.js"] as $entry) {
+                  if (!isset($manifest[$entry]["file"])) throw new RuntimeException("missing-entry");
+                }
+                foreach ($manifest as $entry) {
+                  if (!is_array($entry) || !is_string($entry["file"] ?? null)) throw new RuntimeException("invalid-entry");
+                  foreach (array_merge([$entry["file"]], $entry["css"] ?? [], $entry["assets"] ?? []) as $file) {
+                    $resolved = realpath($root . "/" . $file);
+                    if ($resolved === false || !str_starts_with($resolved, $root . "/") || !is_file($resolved)) {
+                      throw new RuntimeException("missing-asset");
+                    }
+                  }
+                }
+                echo "VITE_MANIFEST: VERIFIED\n";
+              ' "$stage/vite/build"
+              find "$stage/vite/build" -type d -exec chmod 755 {} +
+              find "$stage/vite/build" -type f -exec chmod 644 {} +
+              if [[ -e public/build.bak || -L public/build.bak ]]; then rm -rf -- public/build.bak; fi
+              if [[ -e public/build || -L public/build ]]; then mv -T -- public/build public/build.bak; fi
+              mv -T --no-clobber "$stage/vite/build" public/build
+              rm -rf -- public/build.bak
+              test -s public/build/manifest.json
+
+              echo '=== RUN DATABASE MIGRATIONS (SINGLE MYSQL DATABASE) ==='
+              "$php84" artisan migrate --force --no-interaction
+              "$php84" -r '
+                require "vendor/autoload.php";
+                $env = \Dotenv\Dotenv::parse(file_get_contents(".env"));
+                $pdo = new PDO(
+                  "mysql:host={$env["DB_HOST"]};port={$env["DB_PORT"]};dbname={$env["DB_DATABASE"]};charset=utf8mb4",
+                  $env["DB_USERNAME"], $env["DB_PASSWORD"],
+                  [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 8]
+                );
+                $tables = (int) $pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = \"BASE TABLE\"")->fetchColumn();
+                $nonInnodb = (int) $pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = \"BASE TABLE\" AND ENGINE <> \"InnoDB\"")->fetchColumn();
+                $actual = (int) $pdo->query("SELECT COUNT(*) FROM migrations")->fetchColumn();
+                $expected = count(glob("database/migrations/*.php"));
+                $users = (int) $pdo->query("SELECT COUNT(*) FROM users")->fetchColumn();
+                echo "CREATED_TABLES: $tables\nNON_INNODB_TABLES: $nonInnodb\nRECORDED_MIGRATIONS: $actual / $expected\nUSERS_COUNT: $users\n";
+                if ($tables === 0 || $nonInnodb !== 0 || $actual !== $expected) throw new RuntimeException("schema-verification-failed");
+              '
+
+              echo '=== SYNC ALLOWLISTED PUBLIC ASSETS TO PUBLIC_HTML ==='
+              mkdir -p "$stage/pub"
+              dirs=(build css fonts js vendor)
+              files=(favicon.ico icon-192x192.png icon-512x512.png manifest.json robots.txt sw.js)
+              for entry in "${dirs[@]}"; do
+                test -d "public/$entry" && test ! -L "public/$entry"
+                if [[ -n "$(find "public/$entry" ! -type f ! -type d -print -quit)" ]] || \
+                   [[ -n "$(find "public/$entry" -mindepth 1 -name '.*' -print -quit)" ]] || \
+                   [[ -n "$(find "public/$entry" -type f ! \( -iname '*.css' -o -iname '*.js' -o -iname '*.json' -o -iname '*.woff' -o -iname '*.woff2' -o -iname '*.ttf' -o -iname '*.png' -o -iname '*.webp' -o -iname '*.ico' -o -iname '*.svg' -o -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.gif' -o -iname '*.txt' \) -print -quit)" ]]; then
+                  echo "Disallowed file inside public/$entry; aborting public sync."
+                  exit 1
+                fi
+                cp -R "public/$entry" "$stage/pub/$entry"
+                find "$stage/pub/$entry" -type d -exec chmod 755 {} +
+                find "$stage/pub/$entry" -type f -exec chmod 644 {} +
+              done
+              for entry in "${files[@]}"; do
+                test -f "public/$entry" && test ! -L "public/$entry"
+                cp "public/$entry" "$stage/pub/$entry"
+                chmod 644 "$stage/pub/$entry"
+              done
+              for entry in "${dirs[@]}"; do
+                if [[ -e "$docroot/$entry.bak" || -L "$docroot/$entry.bak" ]]; then rm -rf -- "$docroot/$entry.bak"; fi
+                if [[ -e "$docroot/$entry" || -L "$docroot/$entry" ]]; then mv -T -- "$docroot/$entry" "$docroot/$entry.bak"; fi
+                mv -T --no-clobber "$stage/pub/$entry" "$docroot/$entry"
+                rm -rf -- "$docroot/$entry.bak"
+              done
+              for entry in "${files[@]}"; do
+                cp -f -- "$stage/pub/$entry" "$docroot/$entry.tmp.$$"
+                mv -f -- "$docroot/$entry.tmp.$$" "$docroot/$entry"
+              done
+              rm -f -- "$docroot/test_upload.php" "$docroot/test.pdf"
+              test -s "$docroot/index.php" && test -s "$docroot/build/manifest.json"
+
+              echo '=== CLEAR CACHES AND VERIFY LOCAL HTTP KERNEL ==='
+              "$php84" artisan optimize:clear --no-interaction
+              "$php84" -d display_errors=0 -r '
+                require "vendor/autoload.php";
+                $app = require "bootstrap/app.php";
+                $app->usePublicPath(getenv("HOME") . "/public_html");
+                $kernel = $app->make(\Illuminate\Contracts\Http\Kernel::class);
+                foreach (["/up", "/admin/login"] as $path) {
+                  $request = \Illuminate\Http\Request::create("https://alweshah.online" . $path, "GET");
+                  $response = $kernel->handle($request);
+                  $status = $response->getStatusCode();
+                  echo "LOCAL_HTTP $path: $status\n";
+                  $kernel->terminate($request, $response);
+                  if ($status !== 200) throw new RuntimeException("unexpected-http-status");
+                }
+                echo "LOCAL_SMOKE_TEST: PASSED\n";
+              '
+              test -z "$(git status --porcelain)"
+              echo 'REFRESH_APP: PASSED'
+              ;;
             sync)
               if [[ -n "$(git status --porcelain)" ]]; then
                 echo 'Refusing to synchronize: local working tree is not clean.'
@@ -1497,7 +1696,7 @@ jobs:
           REMOTE_SCRIPT
 
       - name: Verify the public website without signing in
-        if: ${{ inputs.operation == 'publish-web-initial' || inputs.operation == 'verify-public-web' }}
+        if: ${{ inputs.operation == 'publish-web-initial' || inputs.operation == 'verify-public-web' || inputs.operation == 'refresh-app' }}
         shell: bash
         run: |
           set -euo pipefail
