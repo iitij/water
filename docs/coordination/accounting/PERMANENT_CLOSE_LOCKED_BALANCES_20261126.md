@@ -286,3 +286,31 @@ These are meaningful current-head CI passes, including the SQLite/MySQL integrat
 No staging or production command, migration, database write, deployment, or configuration change was performed in this run. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances. Production remains unchanged.
 
 Next: preserve the green current-head CI as accepted evidence; continue the source-level writer/privilege inventory and prepare the protected staging proof package. Do not rerun the five green workflows without a relevant code/workflow regression. Keep PR #202 draft and unmerged until all release gates have independent evidence.
+
+
+## Execution checkpoint — 2026-12-03 04:33 Asia/Aden
+
+### Live candidate and ancestry
+- Re-read this record and the delivery plan from PR #202 branch `release/resume-175-final-accounting-integration`.
+- PR #202 is OPEN, DRAFT and UNMERGED; base `main` at `0681c12f47d6b542c35d6d487a2bb810762bfb16`; live head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a`.
+- Accepted #201 `e150d285512cbf94854a80b6ad466fee1bd6959c` → head: 1,171 ahead, 0 behind, exact merge base #201. Approved #175 `9c7b5eca59559d12439ec164dc64f78df278344a` → head: 1,211 ahead, 0 behind, exact merge base #175. The accepted #175 → #201 segment remains exactly 40 commits. No excluded PR range or foundation branch is in this ancestry.
+
+### Exact-head CI — all five completed successfully
+All runs below are attached to exact head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a`, completed with conclusion SUCCESS:
+- Final accounting integration candidate [47010747062](https://github.com/iitij/water/actions/runs/47010747062) — SQLite and MySQL integration jobs.
+- Financial full-schema worker isolation [47010747046](https://github.com/iitij/water/actions/runs/47010747046) — MySQL full-schema, restricted worker and close-flow scenario.
+- Financial review worker isolation [47010747040](https://github.com/iitij/water/actions/runs/47010747040) — restricted review worker scenario.
+- Isolated MySQL backup/restore [47010747189](https://github.com/iitij/water/actions/runs/47010747189) — isolated restore drill.
+- Flutter invoice write boundary [47010747024](https://github.com/iitij/water/actions/runs/47010747024) — invoice write contract.
+
+These are candidate CI passes, not production or staging certification. Preserve them; do not rerun absent a relevant code/workflow regression.
+
+### Acceptance gates remain NOT APPROVED
+1. Shortage/commitments: code and synthetic CI cover shortage decisions, recovery proposals/approvals, carry terms, custody/transit/held obligations and cutoff behavior. Actual dated source documents, independent approvals, recoverability/loss decisions, owner/due-date evidence and adjacent-period roll-forward have not been demonstrated on staging.
+2. Posting-path exhaustiveness: targeted API/Filament and Flutter invoice boundaries exist, but a complete independent inventory and effective-grant proof across every API, Filament action, Flutter affordance, CLI, queue worker, scheduler, imports and raw SQL remains unaccepted. Strict flags remain false: `raw_sql_exclusivity_verified`, `exclusive_entrypoints_verified`, `complete_writer_coverage_verified`, `closure_authorized`. Held-cash release and signed-refund restricted execution remain target-unverified.
+3. Integrated accounting: SQLite and MySQL current-head CI passed. This gate is accepted at candidate-CI level; rerun only for an affected regression.
+4. Independent permanent close: CI exercises synthetic three-role signatures and isolated worker grants, but does not prove separately owned staging verifier/journal, distinct OS/service identities and DB connections, externally provisioned trust roots, durable one-use challenge storage, actual two-person approval and consecutive real closes. Keep the coordinator fail-closed.
+5. Hosting/G2–G6: no full Water staging deployment/acceptance is evidenced. cPanel SSH authorization, staging routing/TLS and secret provisioning, migration-impact inspection against a protected populated copy, scheduled backup/retention and full MySQL plus attachment restore remain open. G2–G6 and final operational/security handover remain open.
+
+### Safety and next work
+No Namecheap/staging/production workflow was dispatched in this run; no migration, database write, deployment or configuration change was made. Subscriber and reading data were not repaired, deleted or reset; no historical/opening balances were inferred. Production remains unchanged. Next: preserve the five exact-head green runs, continue source-level writer/grant inventory, and obtain the independently controlled staging evidence required by the gates. Do not merge or deploy this draft.
