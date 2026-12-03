@@ -286,3 +286,14 @@ These are meaningful current-head CI passes, including the SQLite/MySQL integrat
 No staging or production command, migration, database write, deployment, or configuration change was performed in this run. No subscriber/reading data was repaired, deleted, reset, or used to infer historical/opening balances. Production remains unchanged.
 
 Next: preserve the green current-head CI as accepted evidence; continue the source-level writer/privilege inventory and prepare the protected staging proof package. Do not rerun the five green workflows without a relevant code/workflow regression. Keep PR #202 draft and unmerged until all release gates have independent evidence.
+
+
+## Post-merge safety clarification — 2026-12-03 04:34 Asia/Aden
+
+PR #202 was merged into `main` by the repository owner while the scheduled verification run was in progress. Merge commit: `bb32a7f52891b63faeb9b8e3c6a4e12987eb4a1b`. This was not performed by this run. The merge incorporates the candidate code; it does not certify permanent close, stage the application, or deploy production.
+
+**Controlling data-safety instruction:** the latest owner instruction explicitly prohibits an empty-database requirement, deletion, truncation, reset or zeroing of current subscriber/reading data. This supersedes any older empty-schema sequence text carried in PR #202's historical body or prior coordination notes. Do not execute the PR body's fresh-schema/drop-table step. Any staging/production preparation must preserve the existing populated MySQL schema and records, first create an independent encrypted backup and restore it to a separate temporary database, compare schema/data/routines/triggers and attachments, and inspect each pending migration's impact before any non-destructive forward migration. No destructive database operation is authorized.
+
+The five candidate workflows were green on the exact pre-merge head `77ff4e96069de0ecd3a6620ab9cbd1d365a77e1a` (runs 47010747062, 47010747046, 47010747040, 47010747189, 47010747024). They are CI evidence for that code head, not proof of a production deployment or independent real-world close. The four strict close flags remain false until externally evidenced. Actual staging shortage/commitment documents, exhaustive writer/grant coverage, separately owned verifier and durable challenge journal, real two-person close, full staging acceptance, G2–G6 and operational handover remain open.
+
+No staging or production workflow, migration, backup against the live host, database write, deletion, reset or deployment was performed in this run. Subscriber and reading records remain untouched. Continue from the merged `main` commit only for safe, non-destructive work; do not deploy or close until all independent gates pass.
