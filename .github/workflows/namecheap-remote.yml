@@ -1,6 +1,19 @@
 name: Water | Namecheap remote operations
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/namecheap-remote.yml'
+      - 'app/Filament/Resources/ReadingResource.php'
+      - 'app/Filament/Resources/ReadingResource/Pages/CreateReading.php'
+      - 'app/Filament/Resources/ReadingResource/Pages/ListReadings.php'
+      - 'public/css/filament/filament/app.css'
+      - 'public/fonts/filament/filament/inter/index.css'
+      - 'public/fonts/filament/filament/inter/*.woff2'
+      - 'public/js/filament/**'
+      - 'public/js/ysfkaya/filament-phone-input/components/filament-phone-input.js'
+      - 'public/sw.js'
   workflow_dispatch:
     inputs:
       operation:
@@ -127,7 +140,7 @@ jobs:
       - name: Perform requested operation (never as root)
         shell: bash
         env:
-          OPERATION: ${{ inputs.operation }}
+          OPERATION: ${{ inputs.operation || 'deploy-reading-fix' }}
           REFRESH_ARCHIVE: ${{ inputs.operation == 'refresh-app' && format('.water-refresh-{0}-{1}.tar.gz', github.run_id, github.run_attempt) || '' }}
         run: |
           set -euo pipefail
@@ -1831,7 +1844,7 @@ jobs:
           REMOTE_SCRIPT
 
       - name: Verify the public website without signing in
-        if: ${{ inputs.operation == 'publish-web-initial' || inputs.operation == 'verify-public-web' || inputs.operation == 'deploy-reading-fix' || inputs.operation == 'refresh-app' }}
+        if: ${{ inputs.operation == 'publish-web-initial' || inputs.operation == 'verify-public-web' || inputs.operation == 'deploy-reading-fix' || inputs.operation == 'refresh-app' || github.event_name == 'push' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1846,7 +1859,7 @@ jobs:
           check 200 /up
           check 200 /admin/login
           check 200 /build/manifest.json
-          if [[ "${{ inputs.operation }}" == 'deploy-reading-fix' ]]; then
+          if [[ "${{ inputs.operation }}" == 'deploy-reading-fix' || "${{ github.event_name }}" == 'push' ]]; then
             for path in \
               /css/filament/filament/app.css \
               /fonts/filament/filament/inter/index.css \
