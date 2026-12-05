@@ -1578,9 +1578,10 @@ jobs:
 
                 if [[ "$file" == public/* ]]; then
                   relative="${file#public/}"
-                  mkdir -p "$stage/assets/${relative%/*}"
-                  git show "$target:$file" > "$stage/assets/$relative"
-                  test -s "$stage/assets/$relative" || { echo "Missing target asset: $file"; exit 1; }
+                  asset_path="$stage/assets/$relative"
+                  mkdir -p "${asset_path%/*}"
+                  git show "$target:$file" > "$asset_path"
+                  test -s "$asset_path" || { echo "Missing target asset: $file"; exit 1; }
                   public_count=$((public_count + 1))
                 fi
               done < <(git diff --name-only -z "$before" "$target")
