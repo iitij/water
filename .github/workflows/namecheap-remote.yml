@@ -34,6 +34,7 @@ on:
           - pdf-library-audit
           - pdf-browser-diagnose
           - migrate-empty
+          - deploy-reading-fix
           - refresh-app
           - sync
 
@@ -131,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$OPERATION" in
-            audit|diagnose|selector-status|php-readiness|composer-setup|composer-install|laravel-preflight|prepare-storage|init-env|database-audit|database-schema-audit|database-engine-audit|recover-empty-schema|prepare-frontend|web-publish-audit|sync-web-preflight|publish-web-initial|diagnose-public-web|verify-public-web|pdf-runtime-audit|pdf-browser-trial|pdf-browser-retest|pdf-library-audit|pdf-browser-diagnose|migrate-empty|refresh-app|sync) ;;
+            audit|diagnose|selector-status|php-readiness|composer-setup|composer-install|laravel-preflight|prepare-storage|init-env|database-audit|database-schema-audit|database-engine-audit|recover-empty-schema|prepare-frontend|web-publish-audit|sync-web-preflight|publish-web-initial|diagnose-public-web|verify-public-web|pdf-runtime-audit|pdf-browser-trial|pdf-browser-retest|pdf-library-audit|pdf-browser-diagnose|migrate-empty|deploy-reading-fix|refresh-app|sync) ;;
             *) echo "::error::Unsupported operation"; exit 1 ;;
           esac
           ssh -T -p 21098 \
@@ -1507,6 +1508,110 @@ jobs:
               '
               echo 'Database schema initialization completed. No seeders, SQL imports, existing data removal, or web deployment performed.'
               ;;
+            deploy-reading-fix)
+              echo '=== DEPLOY READING FIX AND ADMIN ASSETS WITHOUT TOUCHING DATABASE ==='
+              php84='/opt/alt/php84/usr/bin/php'
+              docroot="$HOME/public_html"
+              test -d "$docroot" && test ! -L "$docroot" || { echo 'Missing public_html docroot.'; exit 1; }
+              if [[ -n "$(git status --porcelain)" ]]; then
+                echo 'Working tree has uncommitted changes; refusing deployment.'
+                exit 1
+              fi
+
+              before="$(git rev-parse HEAD)"
+              git fetch --no-tags origin main
+              target="$(git rev-parse FETCH_HEAD)"
+              git merge-base --is-ancestor "$before" "$target" || { echo 'Refusing non-fast-forward deployment.'; exit 1; }
+
+              required=(
+                app/Filament/Resources/ReadingResource.php
+                app/Filament/Resources/ReadingResource/Pages/CreateReading.php
+                app/Filament/Resources/ReadingResource/Pages/ListReadings.php
+              )
+              for file in "${required[@]}"; do
+                if git diff --quiet "$before" "$target" -- "$file"; then
+                  echo "Expected reading fix is absent: $file"
+                  exit 1
+                fi
+              done
+
+              stage="$(mktemp -d "$HOME/.water-reading-deploy.XXXXXXXX")"
+              chmod 700 "$stage"
+              cleanup() {
+                code=$?
+                if [[ "$code" != 0 && "$(git rev-parse HEAD)" == "$target" && "$before" != "$target" ]]; then
+                  git reset --hard "$before"
+                fi
+                rm -rf -- "$stage"
+                exit "$code"
+              }
+              trap cleanup EXIT
+
+              public_count=0
+              while IFS= read -r -d '' file; do
+                case "$file" in
+                  .github/workflows/namecheap-remote.yml|\
+                  app/Filament/Resources/ReadingResource.php|\
+                  app/Filament/Resources/ReadingResource/Pages/CreateReading.php|\
+                  app/Filament/Resources/ReadingResource/Pages/ListReadings.php|\
+                  public/css/filament/filament/app.css|\
+                  public/fonts/filament/filament/inter/index.css|\
+                  public/fonts/filament/filament/inter/inter-*.woff2|\
+                  public/js/filament/*.js|\
+                  public/js/ysfkaya/filament-phone-input/components/filament-phone-input.js|\
+                  public/sw.js) ;;
+                  *) echo "Unexpected changed path; refusing deployment: $file"; exit 1 ;;
+                esac
+
+                if [[ "$file" == public/* ]]; then
+                  relative="${file#public/}"
+                  mkdir -p "$stage/assets/${relative%/*}"
+                  git show "$target:$file" > "$stage/assets/$relative"
+                  test -s "$stage/assets/$relative" || { echo "Missing target asset: $file"; exit 1; }
+                  public_count=$((public_count + 1))
+                fi
+              done < <(git diff --name-only -z "$before" "$target")
+              test "$public_count" -gt 0 || { echo 'No allowlisted public assets found.'; exit 1; }
+
+              echo "DEPLOY_FROM: $before"
+              echo "DEPLOY_TARGET: $target"
+              echo "PUBLIC_ASSET_COUNT: $public_count"
+              git merge --ff-only "$target"
+
+              for file in "${required[@]}"; do
+                "$php84" -l "$file"
+              done
+              "$php84" artisan view:clear --no-interaction
+              "$php84" artisan view:cache --no-interaction
+
+              public_root="$(realpath "$docroot")"
+              while IFS= read -r -d '' staged; do
+                relative="${staged#"$stage/assets/"}"
+                destination="$docroot/$relative"
+                destination_dir="${destination%/*}"
+                mkdir -p "$destination_dir"
+                resolved_dir="$(realpath "$destination_dir")"
+                [[ "$resolved_dir" == "$public_root" || "$resolved_dir" == "$public_root/"* ]] || {
+                  echo "Refusing destination outside public_html: $relative"
+                  exit 1
+                }
+                [[ ! -L "$destination" ]] || { echo "Refusing symlink asset destination: $relative"; exit 1; }
+                temporary="$(mktemp "$destination_dir/.water-reading-asset.XXXXXXXX")"
+                cp "$staged" "$temporary"
+                chmod 644 "$temporary"
+                mv -f -- "$temporary" "$destination"
+                test -s "$destination"
+              done < <(find "$stage/assets" -type f -print0)
+
+              test -s "$docroot/fonts/filament/filament/inter/inter-latin-wght-normal-DIHYUR35.woff2"
+              test -s "$docroot/js/filament/forms/components/text-input/password-reveal.js"
+              test -s "$docroot/sw.js"
+              test -z "$(git status --porcelain)"
+              rm -rf -- "$stage"
+              trap - EXIT
+              echo 'READING_FIX_DEPLOYMENT: PASSED'
+              echo 'No database connection, migrations, backup, or reading creation was performed.'
+              ;;
             refresh-app)
               echo '=== REFRESH APPLICATION RELEASE, ASSETS, PUBLIC WEB, AND SCHEMA ==='
               php84='/opt/alt/php84/usr/bin/php'
@@ -1726,7 +1831,7 @@ jobs:
           REMOTE_SCRIPT
 
       - name: Verify the public website without signing in
-        if: ${{ inputs.operation == 'publish-web-initial' || inputs.operation == 'verify-public-web' || inputs.operation == 'refresh-app' }}
+        if: ${{ inputs.operation == 'publish-web-initial' || inputs.operation == 'verify-public-web' || inputs.operation == 'deploy-reading-fix' || inputs.operation == 'refresh-app' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1741,6 +1846,16 @@ jobs:
           check 200 /up
           check 200 /admin/login
           check 200 /build/manifest.json
+          if [[ "${{ inputs.operation }}" == 'deploy-reading-fix' ]]; then
+            for path in \
+              /css/filament/filament/app.css \
+              /fonts/filament/filament/inter/index.css \
+              /fonts/filament/filament/inter/inter-latin-wght-normal-DIHYUR35.woff2 \
+              /js/filament/forms/components/text-input/password-reveal.js \
+              /sw.js; do
+              check 200 "$path"
+            done
+          fi
           for path in /admin /invoices/1/print /payments/1/print /admin/export/subscribers /admin/export/invoices /admin/export/readings; do
             result="$(curl -sS --connect-timeout 15 --max-time 30 -o /dev/null -w '%{http_code} %{redirect_url}' "$base$path")"
             echo "PUBLIC_GUEST $path: ${result%% *}"

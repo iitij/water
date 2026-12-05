@@ -48,6 +48,8 @@ class ReadingResource extends Resource
                     if (!$state) {
                         $set('meter_id', null);
                         $set('previous_reading', null);
+                        $set('period_start', null);
+                        $set('period_end', null);
                         return;
                     }
 
@@ -57,7 +59,7 @@ class ReadingResource extends Resource
                         $set('previous_reading', $meter->getLastReadingValue());
                         $service = new \App\Services\ReadingService();
                         $period = $service->calculateReadingPeriod($meter->id);
-                        $set('period_start', $period['period_start']);
+                        $set('period_start', $meter->getLatestReading() ? $period['period_start'] : null);
                         $set('period_end', $period['period_end']);
                     } else {
                         $currentMeter = \App\Models\Meter::find($get('meter_id'));
@@ -93,7 +95,7 @@ class ReadingResource extends Resource
                     $set('subscriber_id', (string) $meter->subscriber_id);
                     $set('previous_reading', $meter->getLastReadingValue());
                     $period = app(\App\Services\ReadingService::class)->calculateReadingPeriod($meter->id);
-                    $set('period_start', $period['period_start']);
+                    $set('period_start', $meter->getLatestReading() ? $period['period_start'] : null);
                     $set('period_end', $period['period_end']);
                 })
                 ->getOptionLabelFromRecordUsing(fn ($record) => $record->unique_code)
@@ -114,7 +116,7 @@ class ReadingResource extends Resource
                             $service = new \App\Services\ReadingService();
                             $period = $service->calculateReadingPeriod($state);
                             if ($period['period_start']) {
-                                $set('period_start', $period['period_start']);
+                                $set('period_start', $meter->getLatestReading() ? $period['period_start'] : null);
                                 $set('period_end', $period['period_end']);
                             } else {
                                 $set('period_start', null);
@@ -134,37 +136,22 @@ class ReadingResource extends Resource
                 ->schema([
                     Forms\Components\DatePicker::make('period_start')
                         ->label('من تاريخ القراءة السابقة')
+                        ->native(false)
+                        ->displayFormat('d/m/Y')
                         ->readOnly()
                         ->dehydrated()
-                        ->required(),
+                        ->required(fn (callable $get): bool => filled($get('meter_id'))
+                            && app(\App\Services\ReadingService::class)->latestReading((int) $get('meter_id')) !== null),
 
                     Forms\Components\DatePicker::make('period_end')
                         ->label('إلى تاريخ القراءة الحالية')
+                        ->native(false)
+                        ->displayFormat('d/m/Y')
                         ->readOnly()
                         ->dehydrated()
                         ->required()
-                        ->helperText('يُحسب تلقائياً من تاريخ أخذ القراءة.'),
+                        ->helperText('يُحدد تلقائياً بتاريخ اليوم عند اختيار المشترك أو العداد.'),
                 ]),
-
-            Forms\Components\DatePicker::make('reading_date')
-                ->label('تاريخ أخذ القراءة الفعلي')
-                ->default(now())
-                ->live()
-                ->afterStateUpdated(function ($set, $get, $state, ?Reading $record) {
-                    if (! $state || ! $get('meter_id')) return;
-                    if ($record !== null) {
-                        if ($record->period_basis === 'observation') {
-                            $set('period_end', \Carbon\CarbonImmutable::parse($state)->toDateString());
-                        }
-                        return;
-                    }
-                    $period = app(\App\Services\ReadingService::class)
-                        ->calculateReadingPeriod((int) $get('meter_id'), $state);
-                    $set('period_start', $period['period_start']);
-                    $set('period_end', $period['period_end']);
-                })
-                ->required()
-                ->helperText('تاريخ أخذ القراءة فعلياً، وهو نهاية فترة الاستهلاك.'),
 
             Forms\Components\TextInput::make('current_reading')
                 ->label('القراءة الحالية')

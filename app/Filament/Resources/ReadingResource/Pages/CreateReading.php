@@ -29,7 +29,8 @@ class CreateReading extends CreateRecord
         }
 
         $data['previous_reading'] = $meter->getLastReadingValue();
-        $data['actual_reading_date'] = $data['actual_reading_date'] ?? $data['reading_date'];
+        $data['reading_date'] = now('Asia/Aden')->toDateString();
+        $data['actual_reading_date'] = $data['reading_date'];
         $period = app(\App\Services\ReadingService::class)
             ->calculateReadingPeriod($meter->id, $data['actual_reading_date']);
         $data['period_start'] = $period['period_start'];

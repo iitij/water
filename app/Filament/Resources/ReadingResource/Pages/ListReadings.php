@@ -24,6 +24,7 @@ class ListReadings extends ListRecords
             Actions\CreateAction::make()
                 ->mutateFormDataUsing(function (array $data): array {
                     $data['created_by'] = auth()->id();
+                    $data['reading_date'] = now('Asia/Aden')->toDateString();
                     return $data;
                 })
                 ->using(function (array $data): Reading {
@@ -37,6 +38,13 @@ class ListReadings extends ListRecords
                         $locked = Meter::query()->lockForUpdate()->findOrFail($meter->id);
                         abort_unless((int) $locked->subscriber_id === (int) $meter->subscriber_id, 409);
                         $data['created_by'] = $actor->id;
+                        $data['previous_reading'] = $locked->getLastReadingValue();
+                        $data['actual_reading_date'] = $data['reading_date'];
+                        $period = app(\App\Services\ReadingService::class)
+                            ->calculateReadingPeriod($locked->id, $data['actual_reading_date']);
+                        $data['period_start'] = $period['period_start'];
+                        $data['period_end'] = $period['period_end'];
+                        $data['period_basis'] = 'observation';
                         $reading = Reading::create($data);
                         app(ProspectiveReadingAutoInvoice::class)->capture($reading, $actor, null);
                         return $reading;
